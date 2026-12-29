@@ -1,15 +1,20 @@
 {
   "manifest_version": 3,
-  "name": "Vektor Download Manager Integration",
-  "version": "1.4.0",
-  "description": "Send HTTP, HTTPS, and magnet downloads directly to Vektor Download Manager on Windows.",
-  "permissions": ["contextMenus", "nativeMessaging", "activeTab"],
+  "name": "RJSP Download Manager Integration",
+  "version": "1.5.0",
+  "description": "Auto-intercept browser downloads and send HTTP, HTTPS, FTP, and magnet links directly to RJSP Download Manager.",
+  "permissions": ["contextMenus", "nativeMessaging", "activeTab", "downloads", "storage"],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "rjsp-download-manager@rjsp.local"
+    }
+  },
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Send to Vektor"
+    "default_title": "RJSP Download Manager"
   },
   "icons": {
     "16": "../build/icons/icon-16.png",

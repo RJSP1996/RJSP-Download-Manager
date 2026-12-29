@@ -19,4 +19,6 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   setAutoStart: (enabled: boolean) => ipcRenderer.invoke('autostart:set', enabled),
   readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
   getVersion: () => ipcRenderer.invoke('app:get-version'),
+  registerBrowserHost: (extensionId?: string) => ipcRenderer.invoke('browser:register-host', extensionId),
+  getBrowserHostStatus: () => ipcRenderer.invoke('browser:host-status'),
 });

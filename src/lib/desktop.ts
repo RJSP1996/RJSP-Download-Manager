@@ -1,3 +1,5 @@
+import type { BrowserHostStatus } from '../shared/types';
+
 export const isNativeDesktop = (): boolean => Boolean(window.vektorDesktop?.isNative);
 
 export async function desktopMinimize(): Promise<void> {
@@ -45,6 +47,44 @@ export async function desktopNotify(title: string, body: string): Promise<void> 
   if (window.vektorDesktop) {
     await window.vektorDesktop.showNotification(title, body);
   }
+}
+
+export async function desktopReadClipboardText(): Promise<string> {
+  if (window.vektorDesktop?.readClipboardText) {
+    return window.vektorDesktop.readClipboardText();
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText && document.hasFocus()) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export async function desktopRegisterBrowserHost(extensionId?: string): Promise<{ ok: boolean; browsers: string[]; message: string }> {
+  if (window.vektorDesktop?.registerBrowserHost) {
+    return window.vektorDesktop.registerBrowserHost(extensionId);
+  }
+  return {
+    ok: false,
+    browsers: [],
+    message: 'Registry setup runs inside the Windows desktop app or via scripts\\register-native-host.ps1.',
+  };
+}
+
+export async function desktopGetBrowserHostStatus(): Promise<BrowserHostStatus> {
+  if (window.vektorDesktop?.getBrowserHostStatus) {
+    return window.vektorDesktop.getBrowserHostStatus();
+  }
+  return {
+    supported: false,
+    installed: false,
+    browsers: [],
+    hostPath: '',
+    message: 'Browser host registry inspection requires the Windows desktop app.',
+  };
 }
 
 export function getAppIconSrc(): string {

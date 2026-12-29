@@ -29,10 +29,28 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 export const api = {
   getSnapshot: () => requestJson<AppSnapshot>('/api/snapshot'),
 
-  probeUrl: (url: string) =>
+  probeUrl: (url: string, customHeaders?: Record<string, string> | null) =>
     requestJson<ProbeResult>('/api/downloads/probe', {
       method: 'POST',
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, customHeaders }),
+    }),
+
+  grabLinks: (payload: { sourceUrl?: string; text?: string }) =>
+    requestJson<{ links: Array<{ url: string; filename: string; protocol: string; category: string }> }>('/api/downloads/grab-links', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  addBatchDownloads: (payload: {
+    urls: string[];
+    connections?: number;
+    startImmediately?: boolean;
+    speedLimitKbps?: number;
+    customHeaders?: Record<string, string> | null;
+  }) =>
+    requestJson<{ ok: boolean; addedCount: number; errors: string[] }>('/api/downloads/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   addDownload: (payload: {
@@ -43,10 +61,25 @@ export const api = {
     scheduledAt?: number | null;
     startImmediately?: boolean;
     priority?: number;
+    speedLimitKbps?: number;
+    customHeaders?: Record<string, string> | null;
+    mirrorUrls?: string[];
   }) =>
     requestJson<DownloadItem>('/api/downloads', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  reorderDownload: (id: string, direction: 'up' | 'down') =>
+    requestJson<{ ok: true; changed: boolean }>(`/api/downloads/${encodeURIComponent(id)}/priority`, {
+      method: 'POST',
+      body: JSON.stringify({ direction }),
+    }),
+
+  setDownloadSpeedLimit: (id: string, speedLimitKbps: number) =>
+    requestJson<{ ok: true }>(`/api/downloads/${encodeURIComponent(id)}/speed-limit`, {
+      method: 'POST',
+      body: JSON.stringify({ speedLimitKbps }),
     }),
 
   pauseDownload: (id: string) => requestJson<{ ok: true }>(`/api/downloads/${encodeURIComponent(id)}/pause`, { method: 'POST' }),

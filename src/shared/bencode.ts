@@ -201,7 +201,105 @@ export function parseTorrentBuffer(data: Uint8Array): ParsedTorrentBuffer {
 }
 
 /**
- * Simple BEncode encoder helper (used by unit tests and torrent utilities).
+ * Parse a raw bencoded `info` dictionary buffer (received via BEP-9 ut_metadata).
+ */
+export function parseInfoDict(infoBytes: Uint8Array): {
+  name: string;
+  pieceLength: number;
+  pieceCount: number;
+  totalBytes: number;
+  files: DecodedTorrentFile[];
+  piecesRaw: Uint8Array;
+} {
+  const state: ParseState = { buf: infoBytes, pos: 0, infoStart: -1, infoEnd: -1 };
+  const info = parseValue(state, false);
+  if (!(info instanceof Map)) {
+    throw new Error('Metadata info payload is not a valid bencode dictionary');
+  }
+
+  const name = asString(info.get('name.utf-8')) ?? asString(info.get('name')) ?? 'Unnamed Torrent';
+  const pieceLength = asNumber(info.get('piece length')) ?? 0;
+  const piecesVal = info.get('pieces');
+  const piecesRaw = piecesVal instanceof Uint8Array ? piecesVal : new Uint8Array(0);
+  const pieceCount = Math.floor(piecesRaw.length / 20);
+
+  const files: DecodedTorrentFile[] = [];
+  let totalBytes = 0;
+
+  const multiFiles = info.get('files');
+  if (Array.isArray(multiFiles)) {
+    for (const entry of multiFiles) {
+      if (!(entry instanceof Map)) continue;
+      const sizeBytes = asNumber(entry.get('length')) ?? 0;
+      const pathParts = entry.get('path.utf-8') ?? entry.get('path');
+      const parts: string[] = [];
+      if (Array.isArray(pathParts)) {
+        for (const part of pathParts) {
+          const s = asString(part);
+          if (s) parts.push(s);
+        }
+      }
+      const filePath = parts.length > 0 ? parts.join('/') : `file_${files.length + 1}`;
+      files.push({ path: filePath, sizeBytes });
+      totalBytes += sizeBytes;
+    }
+  } else {
+    const sizeBytes = asNumber(info.get('length')) ?? 0;
+    files.push({ path: name, sizeBytes });
+    totalBytes = sizeBytes;
+  }
+
+  return { name, pieceLength, pieceCount, totalBytes, files, piecesRaw };
+}
+
+/**
+ * Decode any bencode buffer and return both the parsed value and byte offset consumed.
+ */
+export function decodeBencodeWithOffset(data: Uint8Array, startPos = 0): { value: BencodeValue; nextOffset: number } {
+  const state: ParseState = { buf: data, pos: startPos, infoStart: -1, infoEnd: -1 };
+  const value = parseValue(state, false);
+  return { value, nextOffset: state.pos };
+}
+
+export function decodeBencode(data: Uint8Array): BencodeValue {
+  return decodeBencodeWithOffset(data, 0).value;
+}
+
+/**
+ * Parse 6-byte compact IPv4 peers (4-byte IP + 2-byte big-endian port).
+ */
+export function parseCompactPeers(bytes: Uint8Array): Array<{ address: string; port: number }> {
+  const peers: Array<{ address: string; port: number }> = [];
+  for (let i = 0; i + 6 <= bytes.length; i += 6) {
+    const ip = `${bytes[i]}.${bytes[i + 1]}.${bytes[i + 2]}.${bytes[i + 3]}`;
+    const port = (bytes[i + 4] << 8) | bytes[i + 5];
+    if (port > 0 && bytes[i] !== 0) {
+      peers.push({ address: ip, port });
+    }
+  }
+  return peers;
+}
+
+/**
+ * Parse 18-byte compact IPv6 peers (16-byte IPv6 + 2-byte big-endian port).
+ */
+export function parseCompactPeers6(bytes: Uint8Array): Array<{ address: string; port: number }> {
+  const peers: Array<{ address: string; port: number }> = [];
+  for (let i = 0; i + 18 <= bytes.length; i += 18) {
+    const groups: string[] = [];
+    for (let g = 0; g < 16; g += 2) {
+      groups.push(((bytes[i + g] << 8) | bytes[i + g + 1]).toString(16));
+    }
+    const port = (bytes[i + 16] << 8) | bytes[i + 17];
+    if (port > 0) {
+      peers.push({ address: groups.join(':'), port });
+    }
+  }
+  return peers;
+}
+
+/**
+ * Simple BEncode encoder helper (used by unit tests, BEP-10 messages, and torrent utilities).
  */
 export function bencode(value: unknown): Uint8Array {
   const enc = new TextEncoder();
@@ -218,6 +316,14 @@ export function bencode(value: unknown): Uint8Array {
     } else if (Array.isArray(v)) {
       chunks.push(enc.encode('l'));
       for (const item of v) write(item);
+      chunks.push(enc.encode('e'));
+    } else if (v instanceof Map) {
+      chunks.push(enc.encode('d'));
+      const keys = Array.from(v.keys()).sort();
+      for (const k of keys) {
+        write(String(k));
+        write(v.get(k));
+      }
       chunks.push(enc.encode('e'));
     } else if (v && typeof v === 'object') {
       chunks.push(enc.encode('d'));

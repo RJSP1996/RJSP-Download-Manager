@@ -1,8 +1,11 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, screen, shell, Tray } from 'electron';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -195,6 +198,166 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('clipboard:read-text', () => clipboard.readText());
   ipcMain.handle('app:get-version', () => app.getVersion());
+  ipcMain.handle('browser:host-status', () => getBrowserHostStatus());
+  ipcMain.handle('browser:register-host', (_evt, extensionId?: string) => registerBrowserHost(extensionId));
+}
+
+const NATIVE_HOST_NAME = 'com.vektor.downloadmanager';
+const CHROMIUM_REG_TARGETS = [
+  { browser: 'Chrome', key: `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}` },
+  { browser: 'Edge', key: `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${NATIVE_HOST_NAME}` },
+  { browser: 'Brave', key: `HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\${NATIVE_HOST_NAME}` },
+];
+const FIREFOX_REG_KEY = `HKCU\\Software\\Mozilla\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`;
+
+function resolveNativeHostSource(): string {
+  const candidates = [
+    path.join(process.resourcesPath, 'native-host', 'vektor-host.cjs'),
+    path.join(__dirname, '..', 'electron', 'native-host', 'vektor-host.cjs'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[1];
+}
+
+function getNativeHostDir(): string {
+  return path.join(app.getPath('appData'), 'RJSP-Download-Manager', 'native-host');
+}
+
+async function getBrowserHostStatus(): Promise<{
+  supported: boolean;
+  installed: boolean;
+  browsers: string[];
+  hostPath: string;
+  message: string;
+}> {
+  if (process.platform !== 'win32') {
+    return {
+      supported: false,
+      installed: false,
+      browsers: [],
+      hostPath: '',
+      message: 'Windows Registry native host registration is only available on Windows.',
+    };
+  }
+  const hostDir = getNativeHostDir();
+  const cmdPath = path.join(hostDir, 'vektor-host.cmd');
+  const registeredBrowsers: string[] = [];
+
+  for (const target of [...CHROMIUM_REG_TARGETS, { browser: 'Firefox', key: FIREFOX_REG_KEY }]) {
+    try {
+      await execFileAsync('reg.exe', ['QUERY', target.key, '/ve'], { windowsHide: true });
+      registeredBrowsers.push(target.browser);
+    } catch {
+      // Not yet registered for this browser
+    }
+  }
+
+  const installed = registeredBrowsers.length > 0 && fs.existsSync(cmdPath);
+  return {
+    supported: true,
+    installed,
+    browsers: registeredBrowsers,
+    hostPath: cmdPath,
+    message: installed
+      ? `Native messaging host registered for ${registeredBrowsers.join(', ')}.`
+      : 'Native messaging host is not yet registered in HKCU Registry.',
+  };
+}
+
+async function registerBrowserHost(extensionId?: string): Promise<{
+  ok: boolean;
+  browsers: string[];
+  message: string;
+}> {
+  if (process.platform !== 'win32') {
+    return {
+      ok: false,
+      browsers: [],
+      message: 'Native messaging Windows Registry setup requires Windows 10/11.',
+    };
+  }
+  try {
+    const srcScript = resolveNativeHostSource();
+    if (!fs.existsSync(srcScript)) {
+      return { ok: false, browsers: [], message: `Missing native host script at ${srcScript}` };
+    }
+
+    const hostDir = getNativeHostDir();
+    fs.mkdirSync(hostDir, { recursive: true });
+
+    const dstScript = path.join(hostDir, 'vektor-host.cjs');
+    fs.copyFileSync(srcScript, dstScript);
+
+    const cmdPath = path.join(hostDir, 'vektor-host.cmd');
+    const cmdContent = `@echo off\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${process.execPath}" "${dstScript}" %*\r\n`;
+    fs.writeFileSync(cmdPath, cmdContent, 'ascii');
+
+    const cleanId = typeof extensionId === 'string' ? extensionId.trim().toLowerCase() : '';
+    const validChromeId = /^[a-p]{32}$/.test(cleanId) ? cleanId : 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const chromeManifestPath = path.join(hostDir, `${NATIVE_HOST_NAME}.chrome.json`);
+    const firefoxManifestPath = path.join(hostDir, `${NATIVE_HOST_NAME}.firefox.json`);
+
+    fs.writeFileSync(
+      chromeManifestPath,
+      JSON.stringify(
+        {
+          name: NATIVE_HOST_NAME,
+          description: 'RJSP Download Manager Native Messaging Host',
+          path: cmdPath,
+          type: 'stdio',
+          allowed_origins: [`chrome-extension://${validChromeId}/`],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      firefoxManifestPath,
+      JSON.stringify(
+        {
+          name: NATIVE_HOST_NAME,
+          description: 'RJSP Download Manager Native Messaging Host',
+          path: cmdPath,
+          type: 'stdio',
+          allowed_extensions: ['rjsp-download-manager@rjsp.local'],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const browsers: string[] = [];
+    for (const target of CHROMIUM_REG_TARGETS) {
+      await execFileAsync('reg.exe', ['ADD', target.key, '/ve', '/t', 'REG_SZ', '/d', chromeManifestPath, '/f'], {
+        windowsHide: true,
+      });
+      browsers.push(target.browser);
+    }
+    await execFileAsync('reg.exe', ['ADD', FIREFOX_REG_KEY, '/ve', '/t', 'REG_SZ', '/d', firefoxManifestPath, '/f'], {
+      windowsHide: true,
+    });
+    browsers.push('Firefox');
+
+    return {
+      ok: true,
+      browsers,
+      message:
+        cleanId && /^[a-p]{32}$/.test(cleanId)
+          ? `Registered Native Host for ${browsers.join(', ')} with extension ID ${cleanId}.`
+          : `Registered Native Host for ${browsers.join(', ')}. Enter your 32-char unpacked Chrome/Edge ID if needed.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      browsers: [],
+      message: err instanceof Error ? err.message : 'Failed to register native messaging host.',
+    };
+  }
 }
 
 async function createMainWindow(): Promise<void> {

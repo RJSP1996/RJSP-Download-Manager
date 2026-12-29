@@ -1,4 +1,5 @@
-import { ExternalLink, FolderOpen, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ExternalLink, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
 import type { DownloadItem } from '../shared/types';
 import {
   computeOverallProgress,
@@ -14,6 +15,7 @@ interface DownloadDetailDrawerProps {
   onPause: (id: string) => Promise<void>;
   onResume: (id: string) => Promise<void>;
   onRestart: (id: string) => Promise<void>;
+  onSetSpeedLimit?: (id: string, kbps: number) => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
 }
 
@@ -23,8 +25,17 @@ export function DownloadDetailDrawer({
   onPause,
   onResume,
   onRestart,
+  onSetSpeedLimit,
   onRevealFolder,
 }: DownloadDetailDrawerProps) {
+  const [speedCapDraft, setSpeedCapDraft] = useState('0');
+
+  useEffect(() => {
+    if (item) {
+      setSpeedCapDraft(String(item.speedLimitKbps ?? 0));
+    }
+  }, [item?.id, item?.speedLimitKbps]);
+
   if (!item) return null;
 
   const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
@@ -139,6 +150,47 @@ export function DownloadDetailDrawer({
               <dt className="text-[var(--text-muted)] text-[11px]">Destination Folder</dt>
               <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{item.destinationDir}</dd>
             </div>
+            {onSetSpeedLimit && item.status !== 'completed' && (
+              <div className="pt-1">
+                <dt className="text-[var(--text-muted)] text-[11px] flex items-center gap-1">
+                  <Gauge className="w-3 h-3 text-[var(--accent)]" /> Per-Item Speed Cap (KB/s, 0 = unlimited)
+                </dt>
+                <dd className="flex items-center gap-2 mt-1">
+                  <input
+                    type="number"
+                    min={0}
+                    value={speedCapDraft}
+                    onChange={(e) => setSpeedCapDraft(e.target.value)}
+                    className="flex-1 h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void onSetSpeedLimit(item.id, Math.max(0, Number(speedCapDraft) || 0))}
+                    className="vk-btn h-7 px-2.5 rounded bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)]"
+                  >
+                    Apply
+                  </button>
+                </dd>
+              </div>
+            )}
+            {item.mirrorUrls && item.mirrorUrls.length > 0 && (
+              <div>
+                <dt className="text-[var(--text-muted)] text-[11px]">Mirror URLs ({item.mirrorUrls.length})</dt>
+                <dd className="font-mono-tabular text-[11px] text-[var(--text-secondary)] space-y-0.5 mt-0.5">
+                  {item.mirrorUrls.map((m) => (
+                    <div key={m} className="break-all">{m}</div>
+                  ))}
+                </dd>
+              </div>
+            )}
+            {item.customHeaders && Object.keys(item.customHeaders).length > 0 && (
+              <div>
+                <dt className="text-[var(--text-muted)] text-[11px]">Custom HTTP Headers</dt>
+                <dd className="font-mono-tabular text-[11px] text-[var(--text-secondary)] mt-0.5">
+                  {Object.keys(item.customHeaders).join(', ')}
+                </dd>
+              </div>
+            )}
             {item.checksumActual && (
               <div>
                 <dt className="text-[var(--text-muted)] text-[11px]">

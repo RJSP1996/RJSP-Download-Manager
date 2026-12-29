@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   CheckCircle2,
   Download,
@@ -39,9 +41,11 @@ interface DownloadsTableViewProps {
   onRemoveRequest: (item: DownloadItem) => void;
   onBulkAction: (ids: string[], action: 'pause' | 'resume' | 'cancel' | 'restart' | 'remove') => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
+  onReorderQueue?: (id: string, direction: 'up' | 'down') => Promise<void>;
+  defaultQueueOrder?: boolean;
 }
 
-type SortKey = 'date' | 'name' | 'size' | 'status' | 'speed' | 'progress';
+type SortKey = 'queue' | 'date' | 'name' | 'size' | 'status' | 'speed' | 'progress';
 
 export function DownloadsTableView({
   title,
@@ -59,12 +63,20 @@ export function DownloadsTableView({
   onRemoveRequest,
   onBulkAction,
   onRevealFolder,
+  onReorderQueue,
+  defaultQueueOrder = false,
 }: DownloadsTableViewProps) {
-  const [sortBy, setSortBy] = useState<SortKey>('date');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [sortBy, setSortBy] = useState<SortKey>(defaultQueueOrder ? 'queue' : 'date');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>(defaultQueueOrder ? 'asc' : 'desc');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  const sorted = useMemo(() => sortDownloads(items, sortBy, sortDir), [items, sortBy, sortDir]);
+  const sorted = useMemo(() => {
+    if (sortBy === 'queue') {
+      const mult = sortDir === 'asc' ? 1 : -1;
+      return [...items].sort((a, b) => (a.queuePosition - b.queuePosition) * mult);
+    }
+    return sortDownloads(items, sortBy, sortDir);
+  }, [items, sortBy, sortDir]);
 
   const toggleSort = (key: SortKey) => {
     if (sortBy === key) {
@@ -248,6 +260,8 @@ export function DownloadsTableView({
                         >
                           {item.category} · {getProtocolLabel(item.protocol)} ·{' '}
                           {isActive ? `${item.activeConnections}/${item.connections} conns` : `${item.connections} conns`}
+                          {item.speedLimitKbps && item.speedLimitKbps > 0 ? ` · Cap ${item.speedLimitKbps} KB/s` : ''}
+                          {item.mirrorUrls && item.mirrorUrls.length > 0 ? ` · ${item.mirrorUrls.length} mirror${item.mirrorUrls.length > 1 ? 's' : ''}` : ''}
                           {item.checksumVerified === true && item.status === 'completed' ? ' · SHA-256 OK' : ''}
                         </div>
                       </td>
@@ -362,6 +376,28 @@ export function DownloadsTableView({
                             >
                               <Play className="w-3.5 h-3.5" />
                             </button>
+                          )}
+                          {onReorderQueue && item.status !== 'completed' && item.status !== 'cancelled' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void onReorderQueue(item.id, 'up')}
+                                aria-label={`Move ${item.filename} up in queue`}
+                                title="Move queue priority up"
+                                className="vk-btn w-6 h-7 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void onReorderQueue(item.id, 'down')}
+                                aria-label={`Move ${item.filename} down in queue`}
+                                title="Move queue priority down"
+                                className="vk-btn w-6 h-7 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"

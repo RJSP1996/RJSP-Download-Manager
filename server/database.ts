@@ -229,6 +229,20 @@ class VektorDatabase {
       CREATE INDEX IF NOT EXISTS idx_history_completed ON history(completed_at DESC);
       CREATE INDEX IF NOT EXISTS idx_speed_samples_ts ON speed_samples(timestamp DESC);
     `);
+
+    // Idempotent column migrations for pre-existing vektor.db files
+    const dlCols = new Set(
+      (this.db.prepare('PRAGMA table_info(downloads)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!dlCols.has('speed_limit_kbps')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN speed_limit_kbps INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!dlCols.has('custom_headers_json')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN custom_headers_json TEXT;');
+    }
+    if (!dlCols.has('mirror_urls_json')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT;');
+    }
   }
 
   private seedDefaultsIfNeeded(): void {
@@ -319,11 +333,14 @@ class VektorDatabase {
       updatedAt: Number(row.updated_at),
       completedAt: row.completed_at === null ? null : Number(row.completed_at),
       scheduledAt: row.scheduled_at === null ? null : Number(row.scheduled_at),
+      speedLimitKbps: row.speed_limit_kbps !== undefined ? Number(row.speed_limit_kbps) : 0,
+      customHeaders: row.custom_headers_json ? (JSON.parse(String(row.custom_headers_json)) as Record<string, string>) : null,
+      mirrorUrls: row.mirror_urls_json ? (JSON.parse(String(row.mirror_urls_json)) as string[]) : [],
     };
   }
 
   listDownloads(): DownloadItem[] {
-    const rows = this.db.prepare('SELECT * FROM downloads ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+    const rows = this.db.prepare('SELECT * FROM downloads ORDER BY queue_position ASC, created_at DESC').all() as Array<Record<string, unknown>>;
     const segRows = this.db.prepare('SELECT * FROM download_segments ORDER BY download_id, segment_index').all() as Array<Record<string, unknown>>;
     const segMap = new Map<string, DownloadSegment[]>();
     for (const s of segRows) {
@@ -367,8 +384,9 @@ class VektorDatabase {
         total_bytes, downloaded_bytes, speed_bps, eta_seconds, status,
         connections, active_connections, supports_resume, priority, queue_position,
         retries, max_retries, checksum_expected, checksum_actual, checksum_verified,
-        error_message, mime_type, created_at, updated_at, completed_at, scheduled_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        error_message, mime_type, created_at, updated_at, completed_at, scheduled_at,
+        speed_limit_kbps, custom_headers_json, mirror_urls_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       item.id, item.url, item.filename, item.category, item.protocol, item.destinationDir,
       item.totalBytes, item.downloadedBytes, item.speedBps, item.etaSeconds, item.status,
@@ -376,6 +394,9 @@ class VektorDatabase {
       item.retries, item.maxRetries, item.checksumExpected, item.checksumActual,
       item.checksumVerified === null ? null : (item.checksumVerified ? 1 : 0),
       item.errorMessage, item.mimeType, item.createdAt, item.updatedAt, item.completedAt, item.scheduledAt,
+      item.speedLimitKbps ?? 0,
+      item.customHeaders && Object.keys(item.customHeaders).length > 0 ? JSON.stringify(item.customHeaders) : null,
+      item.mirrorUrls && item.mirrorUrls.length > 0 ? JSON.stringify(item.mirrorUrls) : null,
     );
   }
 
@@ -405,6 +426,7 @@ class VektorDatabase {
       mimeType: 'mime_type',
       completedAt: 'completed_at',
       scheduledAt: 'scheduled_at',
+      speedLimitKbps: 'speed_limit_kbps',
     };
 
     for (const [key, col] of Object.entries(map)) {
@@ -415,11 +437,58 @@ class VektorDatabase {
         else values.push((raw as string | number | null) ?? null);
       }
     }
+    if ('customHeaders' in patch) {
+      fields.push('custom_headers_json = ?');
+      const h = patch.customHeaders;
+      values.push(h && Object.keys(h).length > 0 ? JSON.stringify(h) : null);
+    }
+    if ('mirrorUrls' in patch) {
+      fields.push('mirror_urls_json = ?');
+      const m = patch.mirrorUrls;
+      values.push(m && m.length > 0 ? JSON.stringify(m) : null);
+    }
     fields.push('updated_at = ?');
     values.push(Date.now());
     values.push(id);
 
     this.db.prepare(`UPDATE downloads SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  }
+
+  reorderDownloadQueue(id: string, direction: 'up' | 'down'): boolean {
+    const rows = this.db
+      .prepare('SELECT id, queue_position, priority, status FROM downloads ORDER BY queue_position ASC, created_at DESC')
+      .all() as Array<{ id: string; queue_position: number; priority: number; status: string }>;
+    if (rows.length < 2) return false;
+
+    const activeQueue = rows.filter((r) => r.status !== 'completed' && r.status !== 'cancelled');
+    const idx = activeQueue.findIndex((r) => r.id === id);
+    if (idx === -1) return false;
+
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= activeQueue.length) return false;
+
+    const target = activeQueue[idx];
+    const neighbor = activeQueue[swapIdx];
+    const temp = activeQueue[idx];
+    activeQueue[idx] = neighbor;
+    activeQueue[swapIdx] = temp;
+
+    this.db.exec('BEGIN TRANSACTION;');
+    try {
+      const upd = this.db.prepare('UPDATE downloads SET queue_position = ?, priority = ?, updated_at = ? WHERE id = ?');
+      const now = Date.now();
+      activeQueue.forEach((row, i) => {
+        const nextPriority = row.id === target.id
+          ? (direction === 'up' ? Math.max(1, Math.min(10, row.priority - 1)) : Math.max(1, Math.min(10, row.priority + 1)))
+          : row.priority;
+        upd.run(i + 1, nextPriority, now, row.id);
+      });
+      this.db.exec('COMMIT;');
+      return true;
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   deleteDownload(id: string): void {
@@ -606,6 +675,7 @@ class VektorDatabase {
       etaSeconds: 'eta_seconds',
       errorMessage: 'error_message',
       completedAt: 'completed_at',
+      piecesHex: 'pieces_hex',
     };
     for (const [k, col] of Object.entries(map)) {
       if (k in patch) {
@@ -619,6 +689,50 @@ class VektorDatabase {
     values.push(Date.now());
     values.push(id);
     this.db.prepare(`UPDATE torrents SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  }
+
+  updateTorrentMetadata(
+    torrentId: string,
+    meta: {
+      name: string;
+      totalBytes: number;
+      pieceLength: number;
+      pieceCount: number;
+      piecesHex: string;
+      files: Array<{ fileIndex: number; path: string; sizeBytes: number }>;
+    },
+  ): void {
+    this.db.exec('BEGIN TRANSACTION;');
+    try {
+      this.db.prepare(`
+        UPDATE torrents
+        SET name = ?, total_bytes = ?, piece_length = ?, piece_count = ?, pieces_hex = ?, updated_at = ?
+        WHERE id = ?
+      `).run(meta.name, meta.totalBytes, meta.pieceLength, meta.pieceCount, meta.piecesHex, Date.now(), torrentId);
+
+      const existingCount = (
+        this.db.prepare('SELECT COUNT(*) as c FROM torrent_files WHERE torrent_id = ?').get(torrentId) as { c: number }
+      ).c;
+      if (existingCount === 0) {
+        const insFile = this.db.prepare(`
+          INSERT INTO torrent_files (torrent_id, file_index, path, size_bytes, downloaded_bytes, priority)
+          VALUES (?, ?, ?, ?, 0, 'normal')
+        `);
+        for (const f of meta.files) {
+          insFile.run(torrentId, f.fileIndex, f.path, f.sizeBytes);
+        }
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  updateTorrentFileDownloaded(torrentId: string, fileIndex: number, downloadedBytes: number): void {
+    this.db.prepare(`
+      UPDATE torrent_files SET downloaded_bytes = ? WHERE torrent_id = ? AND file_index = ?
+    `).run(downloadedBytes, torrentId, fileIndex);
   }
 
   updateTorrentFilePriority(torrentId: string, fileIndex: number, priority: FilePriority): void {

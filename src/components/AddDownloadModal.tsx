@@ -1,11 +1,27 @@
-import { useState, type FormEvent } from 'react';
-import { Download, Search, Upload, X } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { ChevronDown, ChevronRight, Download, Globe, Layers, Search, Upload, X } from 'lucide-react';
 import type { ProbeResult } from '../shared/types';
-import { detectLinkType, formatBytes, getProtocolLabel, INTERNAL_TEST_SCHEME } from '../shared/utils';
+import {
+  detectLinkType,
+  extractDownloadLinksFromText,
+  formatBytes,
+  getProtocolLabel,
+  INTERNAL_TEST_SCHEME,
+  parseCustomHeadersText,
+  parseMirrorUrlsText,
+} from '../shared/utils';
 import { api } from '../lib/api';
+
+interface GrabCandidate {
+  url: string;
+  filename: string;
+  protocol: string;
+  category: string;
+}
 
 interface AddDownloadModalProps {
   open: boolean;
+  initialUrl?: string;
   defaultConnections: number;
   onClose: () => void;
   onAddDirect: (payload: {
@@ -15,6 +31,16 @@ interface AddDownloadModalProps {
     checksumExpected?: string;
     scheduledAt?: number | null;
     startImmediately: boolean;
+    speedLimitKbps?: number;
+    customHeaders?: Record<string, string> | null;
+    mirrorUrls?: string[];
+  }) => Promise<void>;
+  onAddBatch: (payload: {
+    urls: string[];
+    connections: number;
+    startImmediately: boolean;
+    speedLimitKbps?: number;
+    customHeaders?: Record<string, string> | null;
   }) => Promise<void>;
   onAddMagnet: (magnetUri: string, sequential: boolean) => Promise<void>;
   onUploadTorrent: (file: File) => Promise<void>;
@@ -22,12 +48,15 @@ interface AddDownloadModalProps {
 
 export function AddDownloadModal({
   open,
+  initialUrl,
   defaultConnections,
   onClose,
   onAddDirect,
+  onAddBatch,
   onAddMagnet,
   onUploadTorrent,
 }: AddDownloadModalProps) {
+  const [mode, setMode] = useState<'single' | 'batch'>('single');
   const [url, setUrl] = useState('');
   const [filename, setFilename] = useState('');
   const [connections, setConnections] = useState(defaultConnections);
@@ -35,10 +64,40 @@ export function AddDownloadModal({
   const [scheduleTime, setScheduleTime] = useState('');
   const [startImmediately, setStartImmediately] = useState(true);
   const [sequential, setSequential] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [speedLimitKbps, setSpeedLimitKbps] = useState(0);
+  const [headersText, setHeadersText] = useState('');
+  const [mirrorsText, setMirrorsText] = useState('');
+
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Batch & Link Grabber state
+  const [grabPageUrl, setGrabPageUrl] = useState('');
+  const [batchRawText, setBatchRawText] = useState('');
+  const [grabbing, setGrabbing] = useState(false);
+  const [grabbedLinks, setGrabbedLinks] = useState<GrabCandidate[]>([]);
+  const [selectedBatchUrls, setSelectedBatchUrls] = useState<Set<string>>(new Set());
+  const [batchFilter, setBatchFilter] = useState<string>('All');
+
+  useEffect(() => {
+    if (open && initialUrl) {
+      setMode('single');
+      setUrl(initialUrl);
+      setProbe(null);
+      setError(null);
+    }
+  }, [open, initialUrl]);
+
+  const parsedHeaders = useMemo(() => parseCustomHeadersText(headersText), [headersText]);
+  const parsedMirrors = useMemo(() => parseMirrorUrlsText(mirrorsText), [mirrorsText]);
+
+  const filteredBatchLinks = useMemo(() => {
+    if (batchFilter === 'All') return grabbedLinks;
+    return grabbedLinks.filter((l) => l.category === batchFilter);
+  }, [grabbedLinks, batchFilter]);
 
   if (!open) return null;
 
@@ -49,7 +108,8 @@ export function AddDownloadModal({
     setProbing(true);
     setError(null);
     try {
-      const result = await api.probeUrl(url.trim());
+      const headers = Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null;
+      const result = await api.probeUrl(url.trim(), headers);
       setProbe(result);
       if (result.filename && !filename) setFilename(result.filename);
       if (!result.valid && result.error) setError(result.error);
@@ -60,8 +120,64 @@ export function AddDownloadModal({
     }
   };
 
+  const handleGrabFromPage = async () => {
+    const trimmed = grabPageUrl.trim();
+    if (!trimmed) return;
+    setGrabbing(true);
+    setError(null);
+    try {
+      const res = await api.grabLinks({ sourceUrl: trimmed });
+      setGrabbedLinks(res.links);
+      setSelectedBatchUrls(new Set(res.links.map((l) => l.url)));
+      if (res.links.length === 0) {
+        setError('No downloadable HTTP, HTTPS, FTP, or magnet links found on that page.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to grab links from page.');
+    } finally {
+      setGrabbing(false);
+    }
+  };
+
+  const handleExtractPastedText = (text: string) => {
+    setBatchRawText(text);
+    const extracted = extractDownloadLinksFromText(text);
+    setGrabbedLinks(extracted);
+    setSelectedBatchUrls(new Set(extracted.map((l) => l.url)));
+    setError(null);
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (mode === 'batch') {
+      const urls = Array.from(selectedBatchUrls);
+      if (urls.length === 0) {
+        setError('Select or paste at least one valid download link.');
+        return;
+      }
+      setSubmitting(true);
+      setError(null);
+      try {
+        await onAddBatch({
+          urls,
+          connections,
+          startImmediately,
+          speedLimitKbps,
+          customHeaders: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null,
+        });
+        setGrabPageUrl('');
+        setBatchRawText('');
+        setGrabbedLinks([]);
+        setSelectedBatchUrls(new Set());
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Batch import failed.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     const trimmed = url.trim();
     if (!trimmed) {
       setError('Enter a download URL or magnet link.');
@@ -85,12 +201,18 @@ export function AddDownloadModal({
           checksumExpected: checksum.trim() || undefined,
           scheduledAt: scheduledAt && Number.isFinite(scheduledAt) ? scheduledAt : null,
           startImmediately,
+          speedLimitKbps,
+          customHeaders: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null,
+          mirrorUrls: parsedMirrors,
         });
       }
       setUrl('');
       setFilename('');
       setChecksum('');
       setScheduleTime('');
+      setHeadersText('');
+      setMirrorsText('');
+      setSpeedLimitKbps(0);
       setProbe(null);
       onClose();
     } catch (err) {
@@ -107,9 +229,41 @@ export function AddDownloadModal({
       aria-modal="true"
       aria-label="Add new download"
     >
-      <div className="w-full max-w-lg rounded-xl bg-[var(--bg-card)] border border-[var(--border)] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-xl rounded-xl bg-[var(--bg-card)] border border-[var(--border)] shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
         <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[var(--text-main)]">Add Download</h2>
+          <div className="flex items-center gap-3">
+            <h2 className="text-sm font-semibold text-[var(--text-main)]">Add Download</h2>
+            <div className="inline-flex rounded-lg bg-[var(--bg-secondary)] p-0.5 border border-[var(--border-subtle)] text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('single');
+                  setError(null);
+                }}
+                className={`vk-btn px-2.5 py-1 rounded-md font-medium ${
+                  mode === 'single'
+                    ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                }`}
+              >
+                Single URL
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('batch');
+                  setError(null);
+                }}
+                className={`vk-btn px-2.5 py-1 rounded-md font-medium flex items-center gap-1 ${
+                  mode === 'batch'
+                    ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                }`}
+              >
+                <Layers className="w-3 h-3" /> Batch / Grabber
+              </button>
+            </div>
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -120,163 +274,330 @@ export function AddDownloadModal({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="p-4 space-y-4 text-xs">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label htmlFor="modal-url-input" className="text-[11px] font-medium text-[var(--text-secondary)]">
-                URL or Magnet Link
-              </label>
-              {url.trim() && (
-                <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
-                  {getProtocolLabel(detected)}
-                </span>
-              )}
-            </div>
-            <div className="flex gap-2">
-              <input
-                id="modal-url-input"
-                type="text"
-                autoFocus
-                value={url}
-                onChange={(e) => {
-                  setUrl(e.target.value);
-                  setProbe(null);
-                  setError(null);
-                }}
-                placeholder="https://example.com/file.zip or magnet:?xt=urn:btih:..."
-                className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
-              />
-              <button
-                type="button"
-                onClick={() => void handleProbe()}
-                disabled={probing || !url.trim()}
-                className="vk-btn h-9 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1 disabled:opacity-50"
-              >
-                <Search className="w-3.5 h-3.5" />
-                <span>{probing ? 'Probing…' : 'Probe'}</span>
-              </button>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)] pt-0.5">
-              <span>Quick fill:</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setUrl(`${INTERNAL_TEST_SCHEME}vektor-verify-24mb.bin?mb=24&speed=4`);
-                  setFilename('vektor-verify-24mb.bin');
-                  setProbe(null);
-                }}
-                className="vk-btn text-[var(--accent)] hover:underline"
-              >
-                24 MB Local Segmented Test
-              </button>
-              <span aria-hidden="true">·</span>
-              <label className="vk-btn text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:underline cursor-pointer inline-flex items-center gap-1">
-                <Upload className="w-3 h-3" /> Upload .torrent
-                <input
-                  type="file"
-                  accept=".torrent"
-                  className="sr-only"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      void onUploadTorrent(file).then(onClose).catch((err) => setError(err instanceof Error ? err.message : 'Invalid .torrent file.'));
-                    }
-                  }}
-                />
-              </label>
-            </div>
-          </div>
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-4 space-y-4 text-xs overflow-y-auto">
+          {mode === 'single' ? (
+            <>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="modal-url-input" className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    URL or Magnet Link (HTTP, HTTPS, FTP, Magnet)
+                  </label>
+                  {url.trim() && (
+                    <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
+                      {getProtocolLabel(detected)}
+                    </span>
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    id="modal-url-input"
+                    type="text"
+                    autoFocus
+                    value={url}
+                    onChange={(e) => {
+                      setUrl(e.target.value);
+                      setProbe(null);
+                      setError(null);
+                    }}
+                    placeholder="https://example.com/file.zip, ftp://..., or magnet:?xt=urn:btih:..."
+                    className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleProbe()}
+                    disabled={probing || !url.trim()}
+                    className="vk-btn h-9 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{probing ? 'Probing…' : 'Probe'}</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)] pt-0.5">
+                  <span>Quick fill:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrl(`${INTERNAL_TEST_SCHEME}vektor-verify-24mb.bin?mb=24&speed=4`);
+                      setFilename('vektor-verify-24mb.bin');
+                      setProbe(null);
+                    }}
+                    className="vk-btn text-[var(--accent)] hover:underline"
+                  >
+                    24 MB Local Segmented Test
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <label className="vk-btn text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:underline cursor-pointer inline-flex items-center gap-1">
+                    <Upload className="w-3 h-3" /> Upload .torrent
+                    <input
+                      type="file"
+                      accept=".torrent"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          void onUploadTorrent(file).then(onClose).catch((err) => setError(err instanceof Error ? err.message : 'Invalid .torrent file.'));
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
 
-          {probe && (
-            <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3 space-y-1 text-[11px] font-mono-tabular">
-              <div className="flex justify-between">
-                <span className="text-[var(--text-muted)]">Detected File</span>
-                <span className="text-[var(--text-main)] truncate max-w-[260px]">{probe.filename || '—'}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[var(--text-muted)]">Size / Resume</span>
-                <span className="text-[var(--text-main)]">
-                  {probe.totalBytes > 0 ? formatBytes(probe.totalBytes) : 'Unknown'} · {probe.supportsResume ? 'Resumable' : 'Single stream'}
-                </span>
-              </div>
-              {probe.isDuplicate && (
-                <div className="text-[var(--warning)] pt-0.5">
-                  Warning: this URL or hash already exists in your downloads list.
+              {probe && (
+                <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3 space-y-1 text-[11px] font-mono-tabular">
+                  <div className="flex justify-between">
+                    <span className="text-[var(--text-muted)]">Detected File</span>
+                    <span className="text-[var(--text-main)] truncate max-w-[260px]">{probe.filename || '—'}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[var(--text-muted)]">Size / Resume</span>
+                    <span className="text-[var(--text-main)]">
+                      {probe.totalBytes > 0 ? formatBytes(probe.totalBytes) : 'Unknown'} · {probe.supportsResume ? 'Resumable' : 'Single stream'}
+                    </span>
+                  </div>
+                  {probe.isDuplicate && (
+                    <div className="text-[var(--warning)] pt-0.5">
+                      Warning: this URL or hash already exists in your downloads list.
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
-          )}
 
-          {detected !== 'magnet' ? (
-            <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Save As (optional)</span>
-                  <input
-                    type="text"
-                    value={filename}
-                    onChange={(e) => setFilename(e.target.value)}
-                    placeholder="Auto-detected from URL"
-                    className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">
-                    Parallel Connections ({connections})
-                  </span>
-                  <input
-                    type="range"
-                    min={1}
-                    max={16}
-                    value={connections}
-                    onChange={(e) => setConnections(Number(e.target.value))}
-                    className="w-full accent-[var(--accent)] mt-2"
-                  />
-                </label>
-              </div>
+              {detected !== 'magnet' ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-[var(--text-secondary)]">Save As (optional)</span>
+                      <input
+                        type="text"
+                        value={filename}
+                        onChange={(e) => setFilename(e.target.value)}
+                        placeholder="Auto-detected from URL"
+                        className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-[var(--text-secondary)]">
+                        Parallel Connections ({connections})
+                      </span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={16}
+                        value={connections}
+                        onChange={(e) => setConnections(Number(e.target.value))}
+                        className="w-full accent-[var(--accent)] mt-2"
+                      />
+                    </label>
+                  </div>
 
-              <label className="space-y-1 block">
-                <span className="text-[11px] text-[var(--text-secondary)]">Expected SHA-256 Checksum (optional)</span>
-                <input
-                  type="text"
-                  value={checksum}
-                  onChange={(e) => setChecksum(e.target.value)}
-                  placeholder="64-character hex digest for post-download verification"
-                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
-                />
-              </label>
+                  <label className="space-y-1 block">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Expected SHA-256 Checksum (optional)</span>
+                    <input
+                      type="text"
+                      value={checksum}
+                      onChange={(e) => setChecksum(e.target.value)}
+                      placeholder="64-character hex digest for post-download verification"
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                    />
+                  </label>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  {/* Collapsible Headers, Cookies, Mirrors & Speed Cap */}
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)]/50">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvanced((v) => !v)}
+                      className="w-full px-3 py-2 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)]"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {showAdvanced ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                        <span>Headers, Cookies, Mirrors &amp; Speed Limit</span>
+                      </span>
+                      <span className="font-mono-tabular text-[var(--text-muted)]">
+                        {Object.keys(parsedHeaders).length > 0 ? `${Object.keys(parsedHeaders).length} hdr ` : ''}
+                        {parsedMirrors.length > 0 ? `${parsedMirrors.length} mirror ` : ''}
+                        {speedLimitKbps > 0 ? `${speedLimitKbps} KB/s` : ''}
+                      </span>
+                    </button>
+
+                    {showAdvanced && (
+                      <div className="px-3 pb-3 pt-1 space-y-3 border-t border-[var(--border-subtle)]">
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-[var(--text-secondary)]">Per-Item Speed Cap (KB/s, 0 = unlimited)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            value={speedLimitKbps}
+                            onChange={(e) => setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))}
+                            className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                          />
+                        </label>
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-[var(--text-secondary)]">Custom HTTP Headers / Cookies (one per line: Key: Value)</span>
+                          <textarea
+                            rows={2}
+                            value={headersText}
+                            onChange={(e) => setHeadersText(e.target.value)}
+                            placeholder={'Cookie: session=...\nReferer: https://example.com/\nAuthorization: Bearer ...'}
+                            className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
+                          />
+                        </label>
+                        <label className="space-y-1 block">
+                          <span className="text-[11px] text-[var(--text-secondary)]">Mirror URLs (failover &amp; multi-source segment balancing)</span>
+                          <textarea
+                            rows={2}
+                            value={mirrorsText}
+                            onChange={(e) => setMirrorsText(e.target.value)}
+                            placeholder={'https://mirror1.example.org/file.zip\nftp://mirror2.example.org/file.zip'}
+                            className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={startImmediately}
+                        onChange={(e) => setStartImmediately(e.target.checked)}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>Start download immediately</span>
+                    </label>
+                    {!startImmediately && (
+                      <input
+                        type="datetime-local"
+                        value={scheduleTime}
+                        onChange={(e) => setScheduleTime(e.target.value)}
+                        aria-label="Scheduled start date and time"
+                        className="h-8 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                      />
+                    )}
+                  </div>
+                </>
+              ) : (
                 <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={startImmediately}
-                    onChange={(e) => setStartImmediately(e.target.checked)}
+                    checked={sequential}
+                    onChange={(e) => setSequential(e.target.checked)}
                     className="accent-[var(--accent)]"
                   />
-                  <span>Start download immediately</span>
+                  <span>Download pieces sequentially</span>
                 </label>
-                {!startImmediately && (
-                  <input
-                    type="datetime-local"
-                    value={scheduleTime}
-                    onChange={(e) => setScheduleTime(e.target.value)}
-                    aria-label="Scheduled start date and time"
-                    className="h-8 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
-                  />
-                )}
-              </div>
+              )}
             </>
           ) : (
-            <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={sequential}
-                onChange={(e) => setSequential(e.target.checked)}
-                className="accent-[var(--accent)]"
-              />
-              <span>Download pieces sequentially</span>
-            </label>
+            <div className="space-y-3">
+              {/* Grab from web page */}
+              <div className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Grab Links from Web Page URL</span>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={grabPageUrl}
+                    onChange={(e) => setGrabPageUrl(e.target.value)}
+                    placeholder="https://releases.example.org/downloads/"
+                    className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={grabbing || !grabPageUrl.trim()}
+                    onClick={() => void handleGrabFromPage()}
+                    className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>{grabbing ? 'Scanning…' : 'Grab Links'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Paste multi-line URLs or HTML */}
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-[var(--text-secondary)]">Or Paste Multiple URLs / HTML Markup</span>
+                <textarea
+                  rows={3}
+                  value={batchRawText}
+                  onChange={(e) => handleExtractPastedText(e.target.value)}
+                  placeholder="Paste one URL per line, magnet links, or raw HTML snippet..."
+                  className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
+                />
+              </label>
+
+              {grabbedLinks.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                      {['All', 'Compressed', 'Programs', 'Videos', 'Documents', 'Torrents'].map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setBatchFilter(cat)}
+                          className={`px-2 py-0.5 rounded border ${
+                            batchFilter === cat
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-[var(--border-subtle)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBatchUrls(new Set(filteredBatchLinks.map((l) => l.url)))}
+                        className="text-[var(--accent)] hover:underline"
+                      >
+                        Select all ({filteredBatchLinks.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBatchUrls(new Set())}
+                        className="text-[var(--text-muted)] hover:underline"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] divide-y divide-[var(--border-subtle)]">
+                    {filteredBatchLinks.map((link) => {
+                      const checked = selectedBatchUrls.has(link.url);
+                      return (
+                        <label
+                          key={link.url}
+                          className="flex items-center gap-2 px-2.5 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)]/40"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setSelectedBatchUrls((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(link.url)) next.delete(link.url);
+                                else next.add(link.url);
+                                return next;
+                              });
+                            }}
+                            className="accent-[var(--accent)] shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium text-[var(--text-main)] truncate">{link.filename}</div>
+                            <div className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate">{link.url}</div>
+                          </div>
+                          <span className="text-[10px] font-mono-tabular text-[var(--accent)] shrink-0">
+                            {link.category}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {error && (
@@ -295,11 +616,19 @@ export function AddDownloadModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || (mode === 'batch' && selectedBatchUrls.size === 0)}
               className="vk-btn h-8 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>{submitting ? 'Adding…' : startImmediately || detected === 'magnet' ? 'Add & Start' : 'Schedule'}</span>
+              <span>
+                {submitting
+                  ? 'Adding…'
+                  : mode === 'batch'
+                  ? `Add ${selectedBatchUrls.size} Selected`
+                  : startImmediately || detected === 'magnet'
+                  ? 'Add & Start'
+                  : 'Schedule'}
+              </span>
             </button>
           </div>
         </form>

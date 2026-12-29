@@ -449,12 +449,41 @@ export function TorrentsView({
             )}
 
             {tab === 'peers' && (
-              <div className="py-4 text-[var(--text-secondary)] space-y-1">
-                <p className="font-medium text-[var(--text-main)]">No active peer connections</p>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Real peers are never simulated. Connect via the native Windows desktop build with an open TCP/UDP BitTorrent port to join live DHT/PEX swarms.
-                </p>
-              </div>
+              selected.peerList.length === 0 ? (
+                <div className="py-4 text-[var(--text-secondary)] space-y-1">
+                  <p className="font-medium text-[var(--text-main)]">No active peer connections yet</p>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Real peers appear here as soon as trackers return reachable endpoints and TCP handshakes complete.
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                        <th className="py-2 pr-3">IP : Port</th>
+                        <th className="py-2 px-3">Client</th>
+                        <th className="py-2 px-3 w-20 text-right">Progress</th>
+                        <th className="py-2 px-3 w-24 text-right">Down</th>
+                        <th className="py-2 px-3 w-24 text-right">Up</th>
+                        <th className="py-2 pl-3 w-24 text-right">Flags</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)] font-mono-tabular">
+                      {selected.peerList.map((peer) => (
+                        <tr key={`${peer.address}:${peer.port}`}>
+                          <td className="py-2 pr-3 text-[var(--text-main)]">{peer.address}:{peer.port}</td>
+                          <td className="py-2 px-3 text-[var(--text-secondary)]">{peer.client}</td>
+                          <td className="py-2 px-3 text-right text-[var(--text-secondary)]">{peer.progress.toFixed(0)}%</td>
+                          <td className="py-2 px-3 text-right text-[var(--accent)]">{peer.downSpeedBps > 0 ? formatSpeed(peer.downSpeedBps) : '—'}</td>
+                          <td className="py-2 px-3 text-right text-[var(--success)]">{peer.upSpeedBps > 0 ? formatSpeed(peer.upSpeedBps) : '—'}</td>
+                          <td className="py-2 pl-3 text-right text-[var(--text-muted)]">{peer.flags}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
             )}
 
             {tab === 'trackers' && (
@@ -514,13 +543,25 @@ export function TorrentsView({
                 </div>
                 {selected.pieceCount > 0 ? (
                   <div className="grid grid-cols-16 sm:grid-cols-32 gap-1">
-                    {Array.from({ length: Math.min(selected.pieceCount, 96) }).map((_, i) => (
-                      <div
-                        key={i}
-                        title={`Piece #${i}`}
-                        className="h-3 rounded-[2px] bg-[var(--bg-secondary)] border border-[var(--border-subtle)]"
-                      />
-                    ))}
+                    {Array.from({ length: Math.min(selected.pieceCount, 96) }).map((_, i) => {
+                      const hex = selected.piecesHex || '';
+                      const byteIndex = Math.floor(i / 8);
+                      const byteVal = hex.length >= (byteIndex + 1) * 2
+                        ? parseInt(hex.slice(byteIndex * 2, byteIndex * 2 + 2), 16)
+                        : 0;
+                      const isHave = (byteVal & (1 << (7 - (i % 8)))) !== 0;
+                      return (
+                        <div
+                          key={i}
+                          title={`Piece #${i} · ${isHave ? 'Verified' : 'Pending'}`}
+                          className={`h-3 rounded-[2px] border ${
+                            isHave
+                              ? 'bg-[var(--accent)] border-[var(--accent)]'
+                              : 'bg-[var(--bg-secondary)] border-[var(--border-subtle)]'
+                          }`}
+                        />
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="text-[var(--text-muted)]">Piece bitfield appears once .torrent metadata is loaded.</p>

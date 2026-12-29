@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Vektor Download Manager — Chrome / Edge / Firefox Native Messaging Host
- * Reads length-prefixed JSON messages from stdin and forwards valid HTTP/HTTPS/magnet
- * URLs to the local Vektor desktop server on port 37419.
+ * RJSP Download Manager — Chrome / Edge / Brave / Firefox Native Messaging Host
+ * Reads length-prefixed JSON messages from stdin and forwards valid HTTP/HTTPS/FTP/magnet
+ * URLs (with optional filename & Referer header) to the local desktop server on port 37419.
  */
 const http = require('node:http');
 
@@ -35,14 +35,36 @@ function sendMessage(obj) {
 }
 
 readMessage((msg) => {
+  if (msg && msg.ping === true) {
+    const pingReq = http.get(
+      { hostname: '127.0.0.1', port: 37419, path: '/api/health', timeout: 2500 },
+      (res) => {
+        res.resume();
+        sendMessage({ ok: res.statusCode >= 200 && res.statusCode < 300, ping: true });
+      },
+    );
+    pingReq.on('error', () => sendMessage({ ok: false, error: 'RJSP desktop app is not running' }));
+    return;
+  }
+
   const url = typeof msg?.url === 'string' ? msg.url.trim() : '';
-  if (!/^(https?:\/\/|magnet:\?)/i.test(url)) {
+  if (!/^(https?:\/\/|ftp:\/\/|magnet:\?)/i.test(url)) {
     sendMessage({ ok: false, error: 'Unsupported URL scheme' });
     return;
   }
 
-  const endpoint = url.toLowerCase().startsWith('magnet:?') ? '/api/torrents/magnet' : '/api/downloads';
-  const payload = JSON.stringify(endpoint.includes('torrents') ? { magnetUri: url } : { url });
+  const isMagnet = url.toLowerCase().startsWith('magnet:?');
+  const endpoint = isMagnet ? '/api/torrents/magnet' : '/api/downloads';
+  const bodyObj = isMagnet
+    ? { magnetUri: url }
+    : {
+        url,
+        filename: typeof msg?.filename === 'string' && msg.filename.trim() ? msg.filename.trim() : undefined,
+        customHeaders: typeof msg?.referrer === 'string' && /^https?:\/\//i.test(msg.referrer)
+          ? { Referer: msg.referrer.trim() }
+          : undefined,
+      };
+  const payload = JSON.stringify(bodyObj);
 
   const req = http.request(
     {
@@ -61,7 +83,7 @@ readMessage((msg) => {
       sendMessage({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode });
     },
   );
-  req.on('error', () => sendMessage({ ok: false, error: 'Vektor desktop app is not running' }));
+  req.on('error', () => sendMessage({ ok: false, error: 'RJSP desktop app is not running' }));
   req.write(payload);
   req.end();
 });

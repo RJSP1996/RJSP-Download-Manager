@@ -89,6 +89,47 @@ export async function validateExternalHttpUrl(rawUrl: string): Promise<URL> {
 }
 
 /**
+ * Validates an external FTP URL and verifies DNS resolution does not
+ * target loopback, private, or link-local metadata endpoints.
+ */
+export async function validateExternalFtpUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Malformed FTP URL.');
+  }
+
+  if (parsed.protocol !== 'ftp:') {
+    throw new Error(`Unsupported protocol "${parsed.protocol}". Expected ftp:.`);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    throw new Error('Blocked FTP target: local hostnames are not permitted.');
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('Blocked FTP target: private or loopback IP addresses are not permitted.');
+    }
+    return parsed;
+  }
+
+  const records = await dns.lookup(host, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error(`Could not resolve FTP hostname "${host}".`);
+  }
+  for (const record of records) {
+    if (isPrivateOrReservedIp(record.address)) {
+      throw new Error('Blocked FTP target: hostname resolves to a private or reserved address.');
+    }
+  }
+
+  return parsed;
+}
+
+/**
  * Strictly confines a relative filename or path inside baseDir, blocking path traversal.
  */
 export function resolveSafeChildPath(baseDir: string, rawFilename: string): string {

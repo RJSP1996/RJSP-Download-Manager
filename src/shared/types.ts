@@ -90,6 +90,9 @@ export interface DownloadItem {
   updatedAt: number;
   completedAt: number | null;
   scheduledAt: number | null;
+  speedLimitKbps?: number;
+  customHeaders?: Record<string, string> | null;
+  mirrorUrls?: string[];
   segments?: DownloadSegment[];
 }
 
@@ -258,6 +261,7 @@ export interface RuntimeInfo {
   memoryRssBytes: number;
   memoryHeapUsedBytes: number;
   buildKit?: BuildKitInfo;
+  browserHostDetails?: BrowserHostStatus;
 }
 
 export interface AppSnapshot {
@@ -317,6 +321,16 @@ export interface VektorDesktopAPI {
   setAutoStart: (enabled: boolean) => Promise<boolean>;
   readClipboardText: () => Promise<string>;
   getVersion: () => Promise<string>;
+  registerBrowserHost: (extensionId?: string) => Promise<{ ok: boolean; browsers: string[]; message: string }>;
+  getBrowserHostStatus: () => Promise<BrowserHostStatus>;
+}
+
+export interface BrowserHostStatus {
+  supported: boolean;
+  installed: boolean;
+  browsers: string[];
+  hostPath: string;
+  message: string;
 }
 
 export interface BuildKitInfo {

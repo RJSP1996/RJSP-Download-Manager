@@ -299,3 +299,112 @@ export function buildMagnetUri(infoHash: string, name: string, trackers: string[
 export function normalizeHexPrefix(input: string): string {
   return input.trim().toLowerCase().replace(/[^a-f0-9]/g, '');
 }
+
+export interface ExtractedLink {
+  url: string;
+  filename: string;
+  protocol: LinkType;
+  category: DownloadCategory;
+}
+
+/**
+ * Extracts valid HTTP/HTTPS/FTP/magnet/.torrent download links from raw multi-line text or HTML markup.
+ */
+export function extractDownloadLinksFromText(rawText: string, baseUrl?: string): ExtractedLink[] {
+  const candidates = new Set<string>();
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+
+  // 1. Extract href/src attributes from HTML if present
+  const attrRegex = /\b(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>`]+))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = attrRegex.exec(trimmed)) !== null) {
+    const rawAttr = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (!rawAttr || rawAttr.startsWith('#') || /^(javascript|mailto|tel|data|blob):/i.test(rawAttr)) {
+      continue;
+    }
+    if (/^(https?|ftp):\/\//i.test(rawAttr) || /^magnet:\?/i.test(rawAttr)) {
+      candidates.add(rawAttr);
+    } else if (baseUrl) {
+      try {
+        const resolved = new URL(rawAttr, baseUrl).toString();
+        candidates.add(resolved);
+      } catch {
+        // Ignore unresolvable relative URL
+      }
+    }
+  }
+
+  // 2. Extract standalone URLs & magnet URIs from plain text / lines
+  const urlRegex = /(?:https?:\/\/|ftp:\/\/|vektor-test:\/\/)[^\s"'<>`)\]]+|magnet:\?[^\s"'<>`]+/gi;
+  while ((match = urlRegex.exec(trimmed)) !== null) {
+    const cleaned = match[0].replace(/[.,;]+$/, '');
+    if (cleaned) candidates.add(cleaned);
+  }
+
+  const results: ExtractedLink[] = [];
+  const seen = new Set<string>();
+
+  for (const candidate of candidates) {
+    const check = validateDownloadUrl(candidate);
+    if (!check.valid || check.protocol === 'unknown') continue;
+    const normalized = candidate.trim();
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+
+    let filename = 'download.bin';
+    if (check.protocol === 'magnet') {
+      const m = parseMagnetUri(normalized);
+      filename = m?.name ?? 'magnet-torrent';
+    } else {
+      filename = extractFilenameFromUrl(normalized);
+    }
+
+    results.push({
+      url: normalized,
+      filename,
+      protocol: check.protocol,
+      category: check.protocol === 'magnet' || check.protocol === 'torrent' ? 'Torrents' : categorizeFile(filename),
+    });
+  }
+
+  return results;
+}
+
+export function parseCustomHeadersText(raw: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+    const value = trimmed.slice(colon + 1).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+    if (key && value && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) {
+      headers[key] = value;
+    }
+  }
+  return headers;
+}
+
+export function formatCustomHeadersText(headers: Record<string, string> | null | undefined): string {
+  if (!headers) return '';
+  return Object.entries(headers)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\n');
+}
+
+export function parseMirrorUrlsText(raw: string): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const proto = detectLinkType(trimmed);
+    if ((proto === 'http' || proto === 'https' || proto === 'ftp') && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      urls.push(trimmed);
+    }
+  }
+  return urls;
+}

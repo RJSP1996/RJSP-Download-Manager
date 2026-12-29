@@ -14,7 +14,8 @@ import {
   sanitizeFilename,
 } from '../src/shared/utils';
 import { db, DEFAULT_DOWNLOADS_DIR } from './database';
-import { assertInsideDirectory, resolveSafeChildPath, validateExternalHttpUrl } from './security';
+import { downloadFtpRange, probeFtp } from './ftpClient';
+import { assertInsideDirectory, resolveSafeChildPath, validateExternalFtpUrl, validateExternalHttpUrl } from './security';
 
 interface ActiveJob {
   id: string;
@@ -102,7 +103,7 @@ export class DirectDownloadEngine {
     return this.activeJobs.size;
   }
 
-  async probe(rawUrl: string): Promise<ProbeResult> {
+  async probe(rawUrl: string, customHeaders?: Record<string, string> | null): Promise<ProbeResult> {
     const url = rawUrl.trim();
     const protocol = detectLinkType(url);
 
@@ -148,18 +149,36 @@ export class DirectDownloadEngine {
     }
 
     if (protocol === 'ftp') {
-      const filename = extractFilenameFromUrl(url);
-      return {
-        url,
-        protocol,
-        valid: true,
-        filename,
-        totalBytes: 0,
-        supportsResume: false,
-        mimeType: 'application/octet-stream',
-        category: categorizeFile(filename),
-        error: 'FTP links are validated and queued; direct FTP stream fetching requires the native Windows build with FTP socket transport.',
-      };
+      try {
+        const validated = await validateExternalFtpUrl(url);
+        const info = await probeFtp(validated);
+        const dup = db.findDownloadByUrl(url);
+        return {
+          url,
+          protocol,
+          valid: true,
+          filename: info.filename,
+          totalBytes: info.totalBytes,
+          supportsResume: info.supportsResume,
+          mimeType: info.mimeType,
+          category: categorizeFile(info.filename),
+          isDuplicate: Boolean(dup),
+          duplicateId: dup?.id,
+        };
+      } catch (err) {
+        const filename = extractFilenameFromUrl(url);
+        return {
+          url,
+          protocol,
+          valid: false,
+          filename,
+          totalBytes: 0,
+          supportsResume: false,
+          mimeType: 'application/octet-stream',
+          category: categorizeFile(filename),
+          error: err instanceof Error ? err.message : 'Unable to probe FTP server.',
+        };
+      }
     }
 
     if (protocol !== 'http' && protocol !== 'https' && protocol !== 'torrent') {
@@ -178,7 +197,7 @@ export class DirectDownloadEngine {
 
     try {
       const validated = await validateExternalHttpUrl(url);
-      const info = await this.probeHttpWithRedirects(validated, 0);
+      const info = await this.probeHttpWithRedirects(validated, 0, customHeaders);
       const dup = db.findDownloadByUrl(url);
       return {
         url,
@@ -208,17 +227,39 @@ export class DirectDownloadEngine {
     }
   }
 
+  private buildRequestHeaders(
+    customHeaders: Record<string, string> | null | undefined,
+    extra: Record<string, string>,
+    stripSensitive = false,
+  ): Record<string, string> {
+    const out: Record<string, string> = { 'User-Agent': USER_AGENT };
+    if (customHeaders) {
+      for (const [k, v] of Object.entries(customHeaders)) {
+        const lower = k.toLowerCase();
+        if (lower === 'host' || lower === 'content-length' || lower === 'connection') continue;
+        if (stripSensitive && (lower === 'authorization' || lower === 'cookie')) continue;
+        out[k] = v;
+      }
+    }
+    return { ...out, ...extra };
+  }
+
   private async probeHttpWithRedirects(
     url: URL,
     redirectCount: number,
+    customHeaders?: Record<string, string> | null,
+    originHost?: string,
   ): Promise<{ filename: string; totalBytes: number; supportsResume: boolean; mimeType: string | null }> {
     if (redirectCount > MAX_REDIRECTS) throw new Error('Too many redirects while probing URL.');
+    const initialHost = originHost ?? url.origin;
+    const crossOrigin = url.origin !== initialHost;
     return new Promise((resolve, reject) => {
       const client = url.protocol === 'https:' ? https : http;
       const agent = url.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
+      const headers = this.buildRequestHeaders(customHeaders, {}, crossOrigin);
       const req = client.request(
         url,
-        { method: 'HEAD', agent, headers: { 'User-Agent': USER_AGENT }, timeout: 10000 },
+        { method: 'HEAD', agent, headers, timeout: 10000 },
         async (res) => {
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400 && res.headers.location) {
@@ -226,7 +267,7 @@ export class DirectDownloadEngine {
             try {
               const nextUrl = new URL(res.headers.location, url);
               const checked = await validateExternalHttpUrl(nextUrl.toString());
-              resolve(await this.probeHttpWithRedirects(checked, redirectCount + 1));
+              resolve(await this.probeHttpWithRedirects(checked, redirectCount + 1, customHeaders, initialHost));
             } catch (e) {
               reject(e);
             }
@@ -237,7 +278,7 @@ export class DirectDownloadEngine {
             res.resume();
             // Fallback to a single-byte Range GET probe
             try {
-              resolve(await this.probeRangeFallback(url));
+              resolve(await this.probeRangeFallback(url, customHeaders, crossOrigin));
             } catch (e) {
               reject(e);
             }
@@ -276,13 +317,16 @@ export class DirectDownloadEngine {
 
   private async probeRangeFallback(
     url: URL,
+    customHeaders?: Record<string, string> | null,
+    stripSensitive = false,
   ): Promise<{ filename: string; totalBytes: number; supportsResume: boolean; mimeType: string | null }> {
     return new Promise((resolve, reject) => {
       const client = url.protocol === 'https:' ? https : http;
       const agent = url.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
+      const headers = this.buildRequestHeaders(customHeaders, { Range: 'bytes=0-0' }, stripSensitive);
       const req = client.request(
         url,
-        { method: 'GET', agent, headers: { 'User-Agent': USER_AGENT, Range: 'bytes=0-0' }, timeout: 10000 },
+        { method: 'GET', agent, headers, timeout: 10000 },
         (res) => {
           const contentRange = String(res.headers['content-range'] ?? '');
           const match = contentRange.match(/\/(\d+)$/);
@@ -314,6 +358,9 @@ export class DirectDownloadEngine {
     scheduledAt?: number | null;
     startImmediately?: boolean;
     priority?: number;
+    speedLimitKbps?: number;
+    customHeaders?: Record<string, string> | null;
+    mirrorUrls?: string[];
   }): Promise<DownloadItem> {
     const url = input.url.trim();
     const protocol = detectLinkType(url);
@@ -325,6 +372,33 @@ export class DirectDownloadEngine {
 
     if (protocol === 'http' || protocol === 'https') {
       await validateExternalHttpUrl(url);
+    } else if (protocol === 'ftp') {
+      await validateExternalFtpUrl(url);
+    }
+
+    const validatedMirrors: string[] = [];
+    for (const rawMirror of input.mirrorUrls ?? []) {
+      const m = rawMirror.trim();
+      if (!m || m === url) continue;
+      const mProto = detectLinkType(m);
+      if (mProto === 'http' || mProto === 'https') {
+        await validateExternalHttpUrl(m);
+        validatedMirrors.push(m);
+      } else if (mProto === 'ftp') {
+        await validateExternalFtpUrl(m);
+        validatedMirrors.push(m);
+      }
+    }
+
+    const cleanHeaders: Record<string, string> = {};
+    if (input.customHeaders) {
+      for (const [k, v] of Object.entries(input.customHeaders)) {
+        const key = k.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+        const val = String(v).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+        if (key && val && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) {
+          cleanHeaders[key] = val;
+        }
+      }
     }
 
     const rawName = input.filename?.trim() || extractFilenameFromUrl(url);
@@ -367,6 +441,9 @@ export class DirectDownloadEngine {
       updatedAt: now,
       completedAt: null,
       scheduledAt: input.scheduledAt ?? null,
+      speedLimitKbps: Math.max(0, Math.round(input.speedLimitKbps ?? 0)),
+      customHeaders: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : null,
+      mirrorUrls: validatedMirrors,
     };
 
     if (protocol === 'internal-test') {
@@ -388,19 +465,35 @@ export class DirectDownloadEngine {
     return db.getDownload(id) ?? item;
   }
 
+  setSpeedLimit(id: string, speedLimitKbps: number): void {
+    const clean = Math.max(0, Math.round(speedLimitKbps));
+    db.updateDownload(id, { speedLimitKbps: clean });
+    this.onChange();
+  }
+
+  reorderQueue(id: string, direction: 'up' | 'down'): boolean {
+    const changed = db.reorderDownloadQueue(id, direction);
+    if (changed) this.onChange();
+    return changed;
+  }
+
+  private getEffectivePerConnectionCapBps(itemId: string, job: ActiveJob): number {
+    const latest = db.getDownload(itemId);
+    const itemCapBps = latest?.speedLimitKbps && latest.speedLimitKbps > 0 ? latest.speedLimitKbps * 1024 : 0;
+    const globalCapBps = this.effectiveDownloadLimitBps;
+
+    let combined = 0;
+    if (globalCapBps > 0 && itemCapBps > 0) combined = Math.min(globalCapBps, itemCapBps);
+    else combined = globalCapBps > 0 ? globalCapBps : itemCapBps;
+
+    if (combined <= 0) return 0;
+    return Math.max(16 * 1024, Math.floor(combined / Math.max(1, job.activeSegments.size)));
+  }
+
   async startDownload(id: string): Promise<void> {
     if (this.activeJobs.has(id)) return;
     const item = db.getDownload(id);
     if (!item || item.status === 'completed') return;
-
-    if (item.protocol === 'ftp') {
-      db.updateDownload(id, {
-        status: 'failed',
-        errorMessage: 'Direct FTP transport requires the native Windows build. HTTP/HTTPS and local speed-test downloads run directly here.',
-      });
-      this.onChange();
-      return;
-    }
 
     const job: ActiveJob = {
       id,
@@ -422,6 +515,8 @@ export class DirectDownloadEngine {
     try {
       if (item.protocol === 'internal-test') {
         await this.runInternalTestDownload(item, job);
+      } else if (item.protocol === 'ftp') {
+        await this.runFtpDownload(item, job);
       } else {
         await this.runHttpDownload(item, job);
       }
@@ -563,10 +658,10 @@ export class DirectDownloadEngine {
     const timer = this.attachProgressTicker(item, job);
 
     const perConnLimit = () => {
-      const globalCap = this.effectiveDownloadLimitBps > 0 ? this.effectiveDownloadLimitBps : spec.rateCapBps;
-      const effCap = Math.min(spec.rateCapBps, globalCap);
+      const cap = this.getEffectivePerConnectionCapBps(item.id, job);
+      if (cap > 0) return Math.min(spec.rateCapBps, cap);
       const activeCount = Math.max(1, job.activeSegments.size);
-      return Math.max(64 * 1024, effCap / activeCount);
+      return Math.max(64 * 1024, spec.rateCapBps / activeCount);
     };
 
     const runSegment = async (seg: DownloadSegment) => {
@@ -626,6 +721,102 @@ export class DirectDownloadEngine {
     await this.assembleAndVerify(item, segments, job);
   }
 
+  private async runFtpDownload(item: DownloadItem, job: ActiveJob): Promise<void> {
+    const validatedUrl = await validateExternalFtpUrl(item.url);
+    let totalBytes = item.totalBytes;
+    let supportsResume = item.supportsResume;
+    let filename = item.filename;
+    let mimeType = item.mimeType;
+
+    if (totalBytes <= 0) {
+      const probed = await probeFtp(validatedUrl);
+      totalBytes = probed.totalBytes;
+      supportsResume = probed.supportsResume;
+      mimeType = probed.mimeType;
+      if (!item.filename || item.filename === 'download.bin') {
+        filename = probed.filename;
+      }
+      db.updateDownload(item.id, { totalBytes, supportsResume, mimeType, filename });
+    }
+
+    let segments = db.getSegments(item.id);
+    if (segments.length === 0) {
+      const segCount = supportsResume && totalBytes > 0 ? Math.min(4, item.connections) : 1;
+      const created = totalBytes > 0
+        ? this.buildInitialSegments(totalBytes, segCount)
+        : [{ segmentIndex: 0, startByte: 0, endByte: -1, downloadedBytes: 0, status: 'pending' as const }];
+      db.replaceSegments(item.id, created);
+      segments = db.getSegments(item.id);
+    }
+
+    for (const seg of segments) {
+      job.segmentBytes.set(seg.segmentIndex, seg.downloadedBytes);
+    }
+
+    db.updateDownload(item.id, { status: 'downloading' });
+    const timer = this.attachProgressTicker(item, job);
+
+    const runFtpSegment = async (seg: DownloadSegment) => {
+      const partPath = this.getSegmentPartPath(item.id, seg.segmentIndex);
+      const isRange = seg.endByte >= 0 && supportsResume;
+      const segTotal = isRange ? seg.endByte - seg.startByte + 1 : 0;
+      const existingSize = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+
+      if (isRange && existingSize >= segTotal) {
+        job.segmentBytes.set(seg.segmentIndex, segTotal);
+        db.updateSegment(item.id, seg.segmentIndex, segTotal, 'completed');
+        return;
+      }
+
+      const startOffset = isRange ? seg.startByte + existingSize : 0;
+      let downloaded = isRange ? existingSize : 0;
+      job.activeSegments.add(seg.segmentIndex);
+      job.segmentBytes.set(seg.segmentIndex, downloaded);
+      db.updateSegment(item.id, seg.segmentIndex, downloaded, 'active');
+
+      const controller = new AbortController();
+      job.controllers.add(controller);
+      const out = fs.createWriteStream(partPath, { flags: isRange && existingSize > 0 ? 'a' : 'w' });
+
+      try {
+        await downloadFtpRange({
+          url: validatedUrl,
+          startOffset,
+          endByte: isRange ? seg.endByte : -1,
+          outStream: out,
+          signal: controller.signal,
+          onData: (len) => {
+            downloaded += len;
+            job.bytesSinceLastTick += len;
+            job.segmentBytes.set(seg.segmentIndex, downloaded);
+          },
+          getRateLimitBps: () => this.getEffectivePerConnectionCapBps(item.id, job),
+        });
+        if (job.aborted || job.paused) {
+          db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
+        } else {
+          db.updateSegment(item.id, seg.segmentIndex, downloaded, 'completed');
+        }
+      } catch (err) {
+        if (job.aborted || job.paused) {
+          db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
+        } else {
+          throw err;
+        }
+      } finally {
+        job.controllers.delete(controller);
+        job.activeSegments.delete(seg.segmentIndex);
+      }
+    };
+
+    await Promise.all(segments.map((s) => runFtpSegment(s)));
+    clearInterval(timer);
+
+    if (job.aborted || job.paused) return;
+
+    await this.assembleAndVerify(item, segments, job);
+  }
+
   private async runHttpDownload(item: DownloadItem, job: ActiveJob): Promise<void> {
     const validatedUrl = await validateExternalHttpUrl(item.url);
     let totalBytes = item.totalBytes;
@@ -634,7 +825,7 @@ export class DirectDownloadEngine {
     let mimeType = item.mimeType;
 
     if (totalBytes <= 0) {
-      const probed = await this.probeHttpWithRedirects(validatedUrl, 0);
+      const probed = await this.probeHttpWithRedirects(validatedUrl, 0, item.customHeaders);
       totalBytes = probed.totalBytes;
       supportsResume = probed.supportsResume;
       mimeType = probed.mimeType;
@@ -661,6 +852,112 @@ export class DirectDownloadEngine {
     db.updateDownload(item.id, { status: 'downloading' });
     const timer = this.attachProgressTicker(item, job);
 
+    const candidateUrls = [item.url, ...(item.mirrorUrls ?? [])].filter(Boolean);
+
+    const downloadHttpUrlRange = async (
+      targetUrl: URL,
+      seg: DownloadSegment,
+      startOffset: number,
+      existingSize: number,
+      isRange: boolean,
+      controller: AbortController,
+      partPath: string,
+      onDownloaded: (bytes: number) => void,
+    ): Promise<void> => {
+      const runWithRedirects = async (currentUrl: URL, redirectCount: number): Promise<void> => {
+        if (redirectCount > MAX_REDIRECTS) throw new Error('Too many redirects while downloading.');
+        const crossOrigin = currentUrl.origin !== targetUrl.origin;
+        await new Promise<void>((resolve, reject) => {
+          const client = currentUrl.protocol === 'https:' ? https : http;
+          const agent = currentUrl.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
+          const extra: Record<string, string> = isRange ? { Range: `bytes=${startOffset}-${seg.endByte}` } : {};
+          const headers = this.buildRequestHeaders(item.customHeaders, extra, crossOrigin);
+
+          const req = client.request(
+            currentUrl,
+            { method: 'GET', agent, headers, signal: controller.signal, timeout: 20000 },
+            async (res) => {
+              const status = res.statusCode ?? 0;
+              if (status >= 300 && status < 400 && res.headers.location) {
+                res.resume();
+                try {
+                  const nextUrl = new URL(res.headers.location, currentUrl);
+                  const checked = await validateExternalHttpUrl(nextUrl.toString());
+                  await runWithRedirects(checked, redirectCount + 1);
+                  resolve();
+                } catch (e) {
+                  reject(e);
+                }
+                return;
+              }
+              if (status >= 400) {
+                res.resume();
+                reject(new Error(`HTTP ${status} while downloading segment ${seg.segmentIndex + 1}.`));
+                return;
+              }
+              let downloaded = isRange && existingSize > 0 && status === 206 ? existingSize : 0;
+              const writeFlags = isRange && existingSize > 0 && status === 206 ? 'a' : 'w';
+              onDownloaded(downloaded);
+              const out = fs.createWriteStream(partPath, { flags: writeFlags });
+              let throttleTimer: NodeJS.Timeout | null = null;
+
+              res.on('data', (chunk: Buffer) => {
+                if (job.aborted || job.paused) {
+                  if (throttleTimer) clearTimeout(throttleTimer);
+                  req.destroy();
+                  return;
+                }
+                downloaded += chunk.length;
+                job.bytesSinceLastTick += chunk.length;
+                onDownloaded(downloaded);
+
+                const capBps = this.getEffectivePerConnectionCapBps(item.id, job);
+                if (capBps > 0 && !throttleTimer) {
+                  const delayMs = Math.min(250, Math.round((chunk.length / capBps) * 1000));
+                  if (delayMs >= 8) {
+                    res.pause();
+                    throttleTimer = setTimeout(() => {
+                      throttleTimer = null;
+                      if (!job.aborted && !job.paused) res.resume();
+                    }, delayMs);
+                  }
+                }
+              });
+              res.pipe(out);
+              out.on('finish', () => {
+                if (throttleTimer) clearTimeout(throttleTimer);
+                if (job.aborted || job.paused) {
+                  db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
+                } else {
+                  db.updateSegment(item.id, seg.segmentIndex, downloaded, 'completed');
+                }
+                resolve();
+              });
+              out.on('error', (e) => {
+                if (throttleTimer) clearTimeout(throttleTimer);
+                reject(e);
+              });
+              res.on('error', (e) => {
+                if (throttleTimer) clearTimeout(throttleTimer);
+                reject(e);
+              });
+            },
+          );
+          req.on('timeout', () => req.destroy(new Error('Download connection timed out.')));
+          req.on('error', (err) => {
+            if (job.paused || job.aborted) {
+              resolve();
+            } else {
+              reject(err);
+            }
+          });
+          req.end();
+        });
+      };
+
+      await runWithRedirects(targetUrl, 0);
+    };
+
     const runHttpSegment = async (seg: DownloadSegment) => {
       const partPath = this.getSegmentPartPath(item.id, seg.segmentIndex);
       const isRange = seg.endByte >= 0 && supportsResume;
@@ -682,64 +979,60 @@ export class DirectDownloadEngine {
       const controller = new AbortController();
       job.controllers.add(controller);
 
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const client = validatedUrl.protocol === 'https:' ? https : http;
-          const agent = validatedUrl.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
-          const headers: Record<string, string> = { 'User-Agent': USER_AGENT };
-          if (isRange) {
-            headers.Range = `bytes=${startOffset}-${seg.endByte}`;
-          }
+      // Rotate primary/mirrors per segment with automatic failover on error
+      const orderedMirrors: string[] = [];
+      for (let i = 0; i < candidateUrls.length; i++) {
+        orderedMirrors.push(candidateUrls[(seg.segmentIndex + i) % candidateUrls.length]);
+      }
 
-          const req = client.request(
-            validatedUrl,
-            { method: 'GET', agent, headers, signal: controller.signal, timeout: 20000 },
-            (res) => {
-              const status = res.statusCode ?? 0;
-              if (status >= 400) {
-                res.resume();
-                reject(new Error(`HTTP ${status} while downloading segment ${seg.segmentIndex + 1}.`));
-                return;
-              }
-              const writeFlags = isRange && existingSize > 0 && status === 206 ? 'a' : 'w';
-              if (writeFlags === 'w') {
-                downloaded = 0;
-                job.segmentBytes.set(seg.segmentIndex, 0);
-              }
-              const out = fs.createWriteStream(partPath, { flags: writeFlags });
-              res.on('data', (chunk: Buffer) => {
-                if (job.aborted || job.paused) {
-                  req.destroy();
-                  return;
-                }
-                downloaded += chunk.length;
-                job.bytesSinceLastTick += chunk.length;
-                job.segmentBytes.set(seg.segmentIndex, downloaded);
+      let lastErr: Error | null = null;
+      try {
+        for (const candidate of orderedMirrors) {
+          if (job.aborted || job.paused) break;
+          try {
+            const proto = detectLinkType(candidate);
+            if (proto === 'ftp') {
+              const ftpUrl = await validateExternalFtpUrl(candidate);
+              const out = fs.createWriteStream(partPath, { flags: isRange && existingSize > 0 ? 'a' : 'w' });
+              await downloadFtpRange({
+                url: ftpUrl,
+                startOffset,
+                endByte: isRange ? seg.endByte : -1,
+                outStream: out,
+                signal: controller.signal,
+                onData: (len) => {
+                  downloaded += len;
+                  job.bytesSinceLastTick += len;
+                  job.segmentBytes.set(seg.segmentIndex, downloaded);
+                },
+                getRateLimitBps: () => this.getEffectivePerConnectionCapBps(item.id, job),
               });
-              res.pipe(out);
-              out.on('finish', () => {
-                if (job.aborted || job.paused) {
-                  db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
-                } else {
-                  db.updateSegment(item.id, seg.segmentIndex, downloaded, 'completed');
-                }
-                resolve();
-              });
-              out.on('error', reject);
-              res.on('error', reject);
-            },
-          );
-          req.on('timeout', () => req.destroy(new Error('Download connection timed out.')));
-          req.on('error', (err) => {
-            if (job.paused || job.aborted) {
-              db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
-              resolve();
+              db.updateSegment(item.id, seg.segmentIndex, downloaded, job.aborted || job.paused ? 'paused' : 'completed');
             } else {
-              reject(err);
+              const httpUrl = await validateExternalHttpUrl(candidate);
+              await downloadHttpUrlRange(
+                httpUrl,
+                seg,
+                startOffset,
+                existingSize,
+                isRange,
+                controller,
+                partPath,
+                (val) => {
+                  downloaded = val;
+                  job.segmentBytes.set(seg.segmentIndex, val);
+                },
+              );
             }
-          });
-          req.end();
-        });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err instanceof Error ? err : new Error('Mirror transfer failed.');
+          }
+        }
+        if (lastErr && !job.aborted && !job.paused) {
+          throw lastErr;
+        }
       } finally {
         job.controllers.delete(controller);
         job.activeSegments.delete(seg.segmentIndex);

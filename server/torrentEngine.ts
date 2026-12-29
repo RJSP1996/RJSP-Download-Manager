@@ -2,36 +2,234 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
-import { parseTorrentBuffer } from '../src/shared/bencode';
-import type { FilePriority, TorrentItem, TorrentTracker } from '../src/shared/types';
+import { decodeBencode, parseCompactPeers, parseCompactPeers6, parseTorrentBuffer } from '../src/shared/bencode';
+import type { FilePriority, SpeedSample, TorrentItem, TorrentPeer, TorrentTracker } from '../src/shared/types';
 import { buildMagnetUri, parseMagnetUri, sanitizeFilename } from '../src/shared/utils';
-import { db, DEFAULT_DOWNLOADS_DIR } from './database';
+import { db, DATA_DIR, DEFAULT_DOWNLOADS_DIR } from './database';
 import { assertInsideDirectory, validateExternalHttpUrl } from './security';
+import { announceUdpTracker, type DiscoveredPeer, TorrentSwarmSession } from './torrentSwarm';
+
+const TORRENT_META_CACHE_DIR = path.join(DATA_DIR, 'torrent-meta');
 
 /**
- * BitTorrent metadata & tracker engine.
- * - Real BEncode .torrent file parsing + SHA-1 info hash calculation.
- * - Real Magnet URI parsing.
- * - Real HTTP/HTTPS BEP-3 tracker scrape/announce attempts (zero simulated peers or fake speeds).
- * - Selective file priority persistence, sequential toggle, seeding ratio/time policies.
- * - Full peer-wire / DHT / PEX / LPD transfer requires the native desktop runtime
- *   (or outbound TCP/UDP port access); statuses are reported honestly.
+ * Full BitTorrent Swarm Engine (BEP-3, BEP-9, BEP-10, BEP-15).
+ * - Real BEncode .torrent file & Magnet URI parsing.
+ * - Real HTTP/HTTPS (BEP-3) and UDP (BEP-15) tracker announces with compact peer extraction.
+ * - Pure-Node TCP peer-wire swarm with BEP-9 ut_metadata fetching, SHA-1 piece verification,
+ *   disk read/write, BEP-10 PEX, selective file priorities, sequential mode, and seeding policies.
  */
 export class TorrentEngine {
   private onChange: () => void;
   private peerId: Buffer;
+  private sessions = new Map<string, TorrentSwarmSession>();
+  private incomingServer: net.Server | null = null;
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK0100-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1500-'), crypto.randomBytes(12)]);
+    fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
+    this.startIncomingListener();
+    this.restoreActiveSessions();
+  }
+
+  private getMetaCachePaths(infoHash: string): { infoPath: string; piecesPath: string } {
+    const clean = infoHash.toLowerCase().replace(/[^a-f0-9]/g, '');
+    return {
+      infoPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.info`),
+      piecesPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.pieces`),
+    };
+  }
+
+  private restoreActiveSessions(): void {
+    const settings = db.getSettings();
+    if (!settings.resumeIncompleteOnStartup) return;
+    for (const t of db.listTorrents()) {
+      if (t.status === 'downloading' || t.status === 'metadata' || t.status === 'seeding' || t.status === 'queued') {
+        this.ensureSession(t);
+        void this.announceTrackers(t.id);
+      }
+    }
+  }
+
+  private startIncomingListener(): void {
+    try {
+      const settings = db.getSettings();
+      const server = net.createServer((socket) => {
+        let buf = Buffer.alloc(0);
+        const timer = setTimeout(() => socket.destroy(), 5000);
+        const onData = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (buf.length < 68) return;
+          clearTimeout(timer);
+          socket.removeListener('data', onData);
+          const pstrlen = buf[0];
+          const proto = buf.subarray(1, 20).toString('ascii');
+          if (pstrlen !== 19 || proto !== 'BitTorrent protocol') {
+            socket.destroy();
+            return;
+          }
+          const infoHashHex = buf.subarray(28, 48).toString('hex').toLowerCase();
+          const remoteExt = (buf[25] & 0x10) !== 0;
+          const remotePeerId = Buffer.from(buf.subarray(48, 68));
+          const remainder = buf.subarray(68);
+
+          for (const session of this.sessions.values()) {
+            if (session.infoHashHex === infoHashHex) {
+              session.attachIncomingSocket(socket, remainder, remotePeerId, remoteExt);
+              return;
+            }
+          }
+          socket.destroy();
+        };
+        socket.on('data', onData);
+        socket.on('error', () => {
+          clearTimeout(timer);
+          socket.destroy();
+        });
+      });
+
+      server.on('error', () => {
+        // Port already in use or restricted in sandboxed preview; outbound peer connections still operate
+        this.incomingServer = null;
+      });
+      server.listen(settings.incomingPort || 6881, '0.0.0.0');
+      this.incomingServer = server;
+    } catch {
+      this.incomingServer = null;
+    }
+  }
+
+  private ensureSession(torrent: TorrentItem, rawInfoBytes?: Buffer, rawPiecesBytes?: Buffer): TorrentSwarmSession {
+    const existing = this.sessions.get(torrent.id);
+    if (existing) return existing;
+
+    const cache = this.getMetaCachePaths(torrent.infoHash);
+    let infoBytes = rawInfoBytes ?? null;
+    let piecesRaw = rawPiecesBytes ?? Buffer.alloc(0);
+
+    if (infoBytes) {
+      try {
+        fs.writeFileSync(cache.infoPath, infoBytes);
+      } catch {
+        // ignore cache error
+      }
+    } else if (fs.existsSync(cache.infoPath)) {
+      infoBytes = fs.readFileSync(cache.infoPath);
+    }
+
+    if (piecesRaw.length > 0) {
+      try {
+        fs.writeFileSync(cache.piecesPath, piecesRaw);
+      } catch {
+        // ignore cache error
+      }
+    } else if (fs.existsSync(cache.piecesPath)) {
+      piecesRaw = fs.readFileSync(cache.piecesPath);
+    }
+
+    const session = new TorrentSwarmSession({
+      torrentId: torrent.id,
+      infoHash: torrent.infoHash,
+      peerId: this.peerId,
+      savePath: torrent.savePath,
+      totalBytes: torrent.totalBytes,
+      pieceLength: torrent.pieceLength,
+      pieceCount: torrent.pieceCount,
+      piecesRaw,
+      infoBytes,
+      files: torrent.files,
+      sequential: torrent.sequential,
+      ratioLimit: torrent.ratioLimit,
+      seedTimeLimitMinutes: torrent.seedTimeLimitMinutes,
+      completedAt: torrent.completedAt,
+      downloadedBytes: torrent.downloadedBytes,
+      uploadedBytes: torrent.uploadedBytes,
+      callbacks: {
+        getSettings: () => {
+          const s = db.getSettings();
+          return {
+            maxGlobalConnections: s.maxGlobalConnections,
+            lowResourceMode: s.lowResourceMode,
+            pexEnabled: s.pexEnabled,
+            globalUploadLimitKbps: s.globalUploadLimitKbps,
+            incomingPort: s.incomingPort,
+          };
+        },
+        onMetadataResolved: (meta) => {
+          db.updateTorrentMetadata(torrent.id, meta);
+          db.updateTorrent(torrent.id, { status: 'downloading' });
+          this.onChange();
+        },
+        onProgress: (patch) => {
+          const cur = db.getTorrent(torrent.id);
+          if (!cur || cur.status === 'paused') return;
+          const ratio = patch.downloadedBytes > 0 ? Math.round((patch.uploadedBytes / patch.downloadedBytes) * 100) / 100 : 0;
+          db.updateTorrent(torrent.id, {
+            downloadedBytes: patch.downloadedBytes,
+            uploadedBytes: patch.uploadedBytes,
+            downSpeedBps: patch.downSpeedBps,
+            upSpeedBps: patch.upSpeedBps,
+            etaSeconds: patch.etaSeconds,
+            seeds: Math.max(cur.seeds, patch.seeds),
+            peers: Math.max(patch.peers, cur.peers),
+            availability: patch.availability,
+            piecesHex: patch.piecesHex,
+            ratio,
+            status: patch.status ?? cur.status,
+            completedAt: patch.completedAt ?? cur.completedAt,
+          });
+          for (const [fIdx, dlBytes] of patch.fileDownloadedBytes.entries()) {
+            db.updateTorrentFileDownloaded(torrent.id, fIdx, dlBytes);
+          }
+          if (patch.status === 'completed') {
+            this.sessions.delete(torrent.id);
+          }
+          this.onChange();
+        },
+        onPeersDiscovered: () => {
+          this.onChange();
+        },
+        onCompletedHistory: () => {
+          const t = db.getTorrent(torrent.id);
+          if (!t) return;
+          db.addHistory({
+            id: `hist_${crypto.randomUUID().slice(0, 12)}`,
+            itemId: t.id,
+            engine: 'torrent',
+            name: t.name,
+            urlOrHash: t.infoHash,
+            category: 'Torrents',
+            sizeBytes: t.totalBytes,
+            status: 'completed',
+            destination: t.savePath,
+            checksum: t.infoHash,
+            completedAt: Date.now(),
+          });
+          this.onChange();
+        },
+      },
+    });
+
+    this.sessions.set(torrent.id, session);
+    session.start();
+    return session;
   }
 
   getEngineAvailability(): { available: boolean; note: string } {
     return {
       available: true,
-      note: 'Metadata parser (.torrent / Magnet) and HTTP/HTTPS tracker client active. Full TCP/UDP DHT/PEX peer swarm transport operates in the native Windows desktop build with open listening port.',
+      note: 'Full BitTorrent swarm engine active: BEP-3 HTTP/HTTPS & BEP-15 UDP trackers, BEP-9 magnet metadata, BEP-10 PEX, SHA-1 piece verification, and TCP peer seeding.',
     };
+  }
+
+  getLivePeerList(torrentId: string): TorrentPeer[] {
+    return this.sessions.get(torrentId)?.getPeerList() ?? [];
+  }
+
+  getLiveSpeedHistory(torrentId: string): SpeedSample[] {
+    return this.sessions.get(torrentId)?.getSpeedHistory() ?? [];
   }
 
   getTotalDownSpeedBps(): number {
@@ -88,7 +286,7 @@ export class TorrentEngine {
       availability: 0,
       etaSeconds: null,
       status: 'metadata',
-      trackerStatus: trackers.length > 0 ? 'Contacting trackers…' : 'No trackers specified (DHT required)',
+      trackerStatus: trackers.length > 0 ? 'Contacting trackers…' : 'No trackers specified',
       sequential: Boolean(options?.sequential),
       ratioLimit: options?.ratioLimit ?? settings.defaultSeedingRatio,
       seedTimeLimitMinutes: options?.seedTimeLimitMinutes ?? settings.defaultSeedingTimeMinutes,
@@ -104,12 +302,12 @@ export class TorrentEngine {
     };
 
     db.insertTorrent(item);
+    const inserted = db.getTorrent(id)!;
+    this.ensureSession(inserted);
     this.onChange();
 
-    // Perform real tracker announce attempts in the background (no fake data!)
     void this.announceTrackers(id);
-
-    return db.getTorrent(id)!;
+    return inserted;
   }
 
   async addTorrentBuffer(buffer: Buffer, options?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number }): Promise<TorrentItem> {
@@ -120,6 +318,14 @@ export class TorrentEngine {
     const existing = db.findTorrentByHash(infoHash);
     if (existing) {
       throw new Error(`Torrent "${existing.name}" is already in your list.`);
+    }
+
+    // Extract raw 20-byte SHA-1 piece hashes from info dict
+    const decodedInfo = decodeBencode(new Uint8Array(infoSlice));
+    let piecesRaw = Buffer.alloc(0);
+    if (decodedInfo instanceof Map) {
+      const p = decodedInfo.get('pieces');
+      if (p instanceof Uint8Array) piecesRaw = Buffer.from(p);
     }
 
     const settings = db.getSettings();
@@ -169,7 +375,7 @@ export class TorrentEngine {
       peers: 0,
       availability: 0,
       etaSeconds: null,
-      status: 'queued',
+      status: 'downloading',
       trackerStatus: trackers.length > 0 ? 'Contacting trackers…' : 'No trackers listed',
       sequential: Boolean(options?.sequential),
       ratioLimit: options?.ratioLimit ?? settings.defaultSeedingRatio,
@@ -186,82 +392,127 @@ export class TorrentEngine {
     };
 
     db.insertTorrent(item);
+    const inserted = db.getTorrent(id)!;
+    this.ensureSession(inserted, Buffer.from(infoSlice), piecesRaw);
     this.onChange();
 
     void this.announceTrackers(id);
-    return db.getTorrent(id)!;
+    return inserted;
   }
 
   async announceTrackers(torrentId: string): Promise<void> {
     const torrent = db.getTorrent(torrentId);
     if (!torrent || torrent.status === 'paused') return;
 
+    const session = this.ensureSession(torrent);
     const settings = db.getSettings();
+    const infoHashBytes = Buffer.from(torrent.infoHash, 'hex');
+    const left = Math.max(0, torrent.totalBytes - torrent.downloadedBytes);
+
     let workingCount = 0;
     let totalSeeds = 0;
     let totalPeers = 0;
+    const allDiscoveredPeers: DiscoveredPeer[] = [];
 
-    for (const tracker of torrent.trackers) {
-      if (tracker.url.startsWith('http://') || tracker.url.startsWith('https://')) {
-        db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'Announcing…' });
-        try {
-          const checkedUrl = await validateExternalHttpUrl(tracker.url);
-          const announceUrl = new URL(checkedUrl.toString());
-          const infoHashBytes = Buffer.from(torrent.infoHash, 'hex');
-          const encodedHash = Array.from(infoHashBytes)
-            .map((b) => `%${b.toString(16).padStart(2, '0')}`)
-            .join('');
-          const encodedPeer = Array.from(this.peerId)
-            .map((b) => `%${b.toString(16).padStart(2, '0')}`)
-            .join('');
+    await Promise.all(
+      torrent.trackers.map(async (tracker) => {
+        if (tracker.url.startsWith('http://') || tracker.url.startsWith('https://')) {
+          db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'Announcing…' });
+          try {
+            const checkedUrl = await validateExternalHttpUrl(tracker.url);
+            const announceUrl = new URL(checkedUrl.toString());
+            const encodedHash = Array.from(infoHashBytes)
+              .map((b) => `%${b.toString(16).padStart(2, '0')}`)
+              .join('');
+            const encodedPeer = Array.from(this.peerId)
+              .map((b) => `%${b.toString(16).padStart(2, '0')}`)
+              .join('');
 
-          const query = `info_hash=${encodedHash}&peer_id=${encodedPeer}&port=${settings.incomingPort}&uploaded=0&downloaded=0&left=${Math.max(0, torrent.totalBytes)}&compact=1&event=started`;
-          const fullUrl = `${announceUrl.origin}${announceUrl.pathname}?${query}`;
-          const res = await this.fetchHttpTracker(fullUrl);
-          workingCount++;
-          totalSeeds = Math.max(totalSeeds, res.seeds);
-          totalPeers = Math.max(totalPeers, res.peers);
-          db.updateTorrentTracker(torrentId, tracker.url, {
-            status: 'working',
-            seeds: res.seeds,
-            leechers: res.leechers,
-            peers: res.peers,
-            lastAnnounce: Date.now(),
-            message: res.message,
-          });
-        } catch (err) {
-          db.updateTorrentTracker(torrentId, tracker.url, {
-            status: 'error',
-            lastAnnounce: Date.now(),
-            message: err instanceof Error ? err.message.slice(0, 120) : 'Tracker unreachable',
-          });
+            const query = `info_hash=${encodedHash}&peer_id=${encodedPeer}&port=${settings.incomingPort}&uploaded=${torrent.uploadedBytes}&downloaded=${torrent.downloadedBytes}&left=${left}&compact=1&numwant=50&event=started`;
+            const sep = announceUrl.search ? '&' : '?';
+            const fullUrl = `${announceUrl.origin}${announceUrl.pathname}${announceUrl.search}${sep}${query}`;
+            const res = await this.fetchHttpTracker(fullUrl);
+            workingCount++;
+            totalSeeds = Math.max(totalSeeds, res.seeds);
+            totalPeers = Math.max(totalPeers, res.peers);
+            allDiscoveredPeers.push(...res.peerList);
+            db.updateTorrentTracker(torrentId, tracker.url, {
+              status: 'working',
+              seeds: res.seeds,
+              leechers: res.leechers,
+              peers: res.peerList.length || res.peers,
+              lastAnnounce: Date.now(),
+              message: res.message,
+            });
+          } catch (err) {
+            db.updateTorrentTracker(torrentId, tracker.url, {
+              status: 'error',
+              lastAnnounce: Date.now(),
+              message: err instanceof Error ? err.message.slice(0, 120) : 'Tracker unreachable',
+            });
+          }
+        } else if (tracker.url.startsWith('udp://')) {
+          db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'UDP Announcing…' });
+          try {
+            const udpRes = await announceUdpTracker(
+              tracker.url,
+              infoHashBytes,
+              this.peerId,
+              torrent.downloadedBytes,
+              left,
+              torrent.uploadedBytes,
+              settings.incomingPort || 6881,
+            );
+            workingCount++;
+            totalSeeds = Math.max(totalSeeds, udpRes.seeds);
+            totalPeers = Math.max(totalPeers, udpRes.seeds + udpRes.leechers, udpRes.peers.length);
+            allDiscoveredPeers.push(...udpRes.peers);
+            db.updateTorrentTracker(torrentId, tracker.url, {
+              status: 'working',
+              seeds: udpRes.seeds,
+              leechers: udpRes.leechers,
+              peers: udpRes.peers.length || (udpRes.seeds + udpRes.leechers),
+              lastAnnounce: Date.now(),
+              message: `UDP Announced (${udpRes.seeds}S / ${udpRes.leechers}L · ${udpRes.peers.length} endpoints)`,
+            });
+          } catch (err) {
+            db.updateTorrentTracker(torrentId, tracker.url, {
+              status: 'error',
+              lastAnnounce: Date.now(),
+              message: err instanceof Error ? err.message.slice(0, 120) : 'UDP tracker unreachable',
+            });
+          }
         }
-      } else if (tracker.url.startsWith('udp://')) {
-        db.updateTorrentTracker(torrentId, tracker.url, {
-          status: 'idle',
-          lastAnnounce: Date.now(),
-          message: 'UDP BEP-15 tracker requires native Windows desktop socket access',
-        });
-      }
+      }),
+    );
+
+    if (allDiscoveredPeers.length > 0) {
+      session.addPeers(allDiscoveredPeers);
     }
 
     const trackerStatus = workingCount > 0
-      ? `Working (${workingCount}/${torrent.trackers.length})`
-      : 'Waiting for peers (native port / outbound UDP required)';
+      ? `Working (${workingCount}/${torrent.trackers.length}) · ${allDiscoveredPeers.length} endpoints`
+      : 'Searching for reachable trackers / peers';
 
     db.updateTorrent(torrentId, {
       seeds: totalSeeds,
-      peers: totalPeers,
+      peers: Math.max(totalPeers, allDiscoveredPeers.length),
       trackerStatus,
-      status: torrent.status === 'metadata' ? 'queued' : torrent.status,
+      status: torrent.status === 'metadata' && torrent.pieceCount > 0 ? 'downloading' : torrent.status,
     });
     this.onChange();
   }
 
-  private async fetchHttpTracker(urlStr: string): Promise<{ seeds: number; leechers: number; peers: number; message: string }> {
+  private async fetchHttpTracker(urlStr: string): Promise<{
+    seeds: number;
+    leechers: number;
+    peers: number;
+    peerList: DiscoveredPeer[];
+    message: string;
+  }> {
     return new Promise((resolve, reject) => {
       const client = urlStr.startsWith('https://') ? https : http;
-      const req = client.get(urlStr, { timeout: 6000 }, (res) => {
+      const req = client.get(urlStr, { timeout: 7000 }, (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
         res.on('end', () => {
@@ -269,17 +520,52 @@ export class TorrentEngine {
             reject(new Error(`HTTP ${res.statusCode}`));
             return;
           }
-          const body = Buffer.concat(chunks).toString('latin1');
-          const completeMatch = body.match(/8:completei(\d+)e/);
-          const incompleteMatch = body.match(/10:incompletei(\d+)e/);
-          const seeds = completeMatch ? Number(completeMatch[1]) : 0;
-          const leechers = incompleteMatch ? Number(incompleteMatch[1]) : 0;
-          resolve({
-            seeds,
-            leechers,
-            peers: seeds + leechers,
-            message: seeds + leechers > 0 ? `Announced (${seeds}S / ${leechers}L)` : 'Announced (0 peers reported)',
-          });
+          const raw = Buffer.concat(chunks);
+          try {
+            const decoded = decodeBencode(new Uint8Array(raw));
+            if (!(decoded instanceof Map)) {
+              throw new Error('Invalid tracker response');
+            }
+            const failure = decoded.get('failure reason');
+            if (failure instanceof Uint8Array) {
+              throw new Error(new TextDecoder().decode(failure));
+            }
+            const seeds = typeof decoded.get('complete') === 'number' ? Number(decoded.get('complete')) : 0;
+            const leechers = typeof decoded.get('incomplete') === 'number' ? Number(decoded.get('incomplete')) : 0;
+
+            const peerList: DiscoveredPeer[] = [];
+            const peersVal = decoded.get('peers');
+            if (peersVal instanceof Uint8Array) {
+              peerList.push(...parseCompactPeers(peersVal));
+            } else if (Array.isArray(peersVal)) {
+              for (const entry of peersVal) {
+                if (entry instanceof Map) {
+                  const ipVal = entry.get('ip');
+                  const portVal = entry.get('port');
+                  if (ipVal instanceof Uint8Array && typeof portVal === 'number') {
+                    peerList.push({ address: new TextDecoder().decode(ipVal), port: portVal });
+                  }
+                }
+              }
+            }
+            const peers6Val = decoded.get('peers6');
+            if (peers6Val instanceof Uint8Array) {
+              peerList.push(...parseCompactPeers6(peers6Val));
+            }
+
+            const total = Math.max(seeds + leechers, peerList.length);
+            resolve({
+              seeds,
+              leechers,
+              peers: total,
+              peerList,
+              message: total > 0
+                ? `Announced (${seeds}S / ${leechers}L · ${peerList.length} endpoints)`
+                : 'Announced (0 peers reported)',
+            });
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error('Failed to parse tracker response'));
+          }
         });
       });
       req.on('timeout', () => req.destroy(new Error('Tracker timeout')));
@@ -288,6 +574,11 @@ export class TorrentEngine {
   }
 
   pauseTorrent(id: string): void {
+    const session = this.sessions.get(id);
+    if (session) {
+      session.stop();
+      this.sessions.delete(id);
+    }
     db.updateTorrent(id, { status: 'paused', downSpeedBps: 0, upSpeedBps: 0, etaSeconds: null });
     this.onChange();
   }
@@ -295,26 +586,38 @@ export class TorrentEngine {
   resumeTorrent(id: string): void {
     const t = db.getTorrent(id);
     if (!t) return;
-    db.updateTorrent(id, { status: t.downloadedBytes >= t.totalBytes && t.totalBytes > 0 ? 'seeding' : 'queued' });
+    const nextStatus = t.pieceCount === 0
+      ? 'metadata'
+      : t.downloadedBytes >= t.totalBytes && t.totalBytes > 0
+      ? 'seeding'
+      : 'downloading';
+    db.updateTorrent(id, { status: nextStatus });
+    const updated = db.getTorrent(id)!;
+    this.ensureSession(updated);
     this.onChange();
     void this.announceTrackers(id);
   }
 
   setFilePriority(torrentId: string, fileIndex: number, priority: FilePriority): void {
     db.updateTorrentFilePriority(torrentId, fileIndex, priority);
+    this.sessions.get(torrentId)?.setFilePriority(fileIndex, priority);
     this.onChange();
   }
 
   setSequential(torrentId: string, sequential: boolean): void {
     db.updateTorrent(torrentId, { sequential });
+    this.sessions.get(torrentId)?.setSequential(sequential);
     this.onChange();
   }
 
   setSeedingLimits(torrentId: string, ratioLimit: number, seedTimeLimitMinutes: number): void {
+    const cleanRatio = Math.max(0, ratioLimit);
+    const cleanMins = Math.max(0, Math.round(seedTimeLimitMinutes));
     db.updateTorrent(torrentId, {
-      ratioLimit: Math.max(0, ratioLimit),
-      seedTimeLimitMinutes: Math.max(0, Math.round(seedTimeLimitMinutes)),
+      ratioLimit: cleanRatio,
+      seedTimeLimitMinutes: cleanMins,
     });
+    this.sessions.get(torrentId)?.setSeedingLimits(cleanRatio, cleanMins);
     this.onChange();
   }
 
@@ -329,13 +632,23 @@ export class TorrentEngine {
   }
 
   removeTorrent(id: string, deleteFiles: boolean): void {
+    const session = this.sessions.get(id);
+    if (session) {
+      session.stop();
+      this.sessions.delete(id);
+    }
     const t = db.getTorrent(id);
-    if (t && deleteFiles && t.savePath) {
-      try {
-        const safe = assertInsideDirectory(DEFAULT_DOWNLOADS_DIR, t.savePath);
-        if (fs.existsSync(safe)) fs.rmSync(safe, { recursive: true, force: true });
-      } catch {
-        // Refuse to delete paths outside downloads root
+    if (t) {
+      const cache = this.getMetaCachePaths(t.infoHash);
+      fs.rmSync(cache.infoPath, { force: true });
+      fs.rmSync(cache.piecesPath, { force: true });
+      if (deleteFiles && t.savePath) {
+        try {
+          const safe = assertInsideDirectory(DEFAULT_DOWNLOADS_DIR, t.savePath);
+          if (fs.existsSync(safe)) fs.rmSync(safe, { recursive: true, force: true });
+        } catch {
+          // Refuse to delete paths outside downloads root
+        }
       }
     }
     db.deleteTorrent(id);
@@ -346,5 +659,13 @@ export class TorrentEngine {
     for (const t of db.listTorrents()) {
       if (t.status !== 'paused') this.pauseTorrent(t.id);
     }
+  }
+
+  shutdown(): void {
+    for (const session of this.sessions.values()) {
+      session.stop();
+    }
+    this.sessions.clear();
+    this.incomingServer?.close();
   }
 }

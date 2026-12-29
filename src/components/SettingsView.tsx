@@ -1,16 +1,23 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
   Download,
   FolderOpen,
+  Globe,
   Monitor,
   Package,
   RefreshCw,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AccentPreset, AppSettings, LayoutDensity, RuntimeInfo, ThemeMode } from '../shared/types';
+import type { AccentPreset, AppSettings, BrowserHostStatus, LayoutDensity, RuntimeInfo, ThemeMode } from '../shared/types';
 import { formatBytes } from '../shared/utils';
-import { desktopSelectFolder, isNativeDesktop } from '../lib/desktop';
+import {
+  desktopGetBrowserHostStatus,
+  desktopRegisterBrowserHost,
+  desktopSelectFolder,
+  isNativeDesktop,
+} from '../lib/desktop';
 import { api, downloadBuildKitZip } from '../lib/api';
 
 interface SettingsViewProps {
@@ -36,11 +43,37 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
   const [rebuildingKit, setRebuildingKit] = useState(false);
   const [downloadingKit, setDownloadingKit] = useState(false);
   const [kitProgress, setKitProgress] = useState(0);
+  const [extensionId, setExtensionId] = useState('');
+  const [registeringHost, setRegisteringHost] = useState(false);
+  const [hostStatus, setHostStatus] = useState<BrowserHostStatus | null>(runtime.browserHostDetails ?? null);
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.1.0';
+  const appVersion = runtime.appVersion || '1.5.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
+
+  useEffect(() => {
+    if (tab === 'desktop' && native) {
+      void desktopGetBrowserHostStatus().then((st) => setHostStatus(st));
+    }
+  }, [tab, native]);
+
+  const handleRegisterBrowserHost = async () => {
+    if (registeringHost) return;
+    setRegisteringHost(true);
+    try {
+      const res = await desktopRegisterBrowserHost(extensionId.trim() || undefined);
+      onNotify(res.message, res.ok ? 'success' : 'error');
+      if (native) {
+        const st = await desktopGetBrowserHostStatus();
+        setHostStatus(st);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Native host registration failed.', 'error');
+    } finally {
+      setRegisteringHost(false);
+    }
+  };
 
   const handleDownloadBuildKit = async () => {
     if (downloadingKit) return;
@@ -634,6 +667,66 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
                 </div>
               </div>
             )}
+
+            {/* Browser Extension Auto-Interception & Windows Registry Setup */}
+            <div className="rounded-xl bg-[var(--bg-secondary)] border border-[var(--border)] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/35 flex items-center justify-center shrink-0">
+                    <Globe className="w-4 h-4 text-indigo-400" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--text-main)]">
+                      Browser Auto-Interception &amp; Registry Setup
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      Capture Chrome, Edge, Brave &amp; Firefox downloads directly into RJSP Download Manager
+                    </div>
+                  </div>
+                </div>
+                {hostStatus?.installed ? (
+                  <span className="text-[11px] font-medium text-emerald-400 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Registered ({hostStatus.browsers.join(', ')})
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2 items-end">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    Unpacked Chrome / Edge Extension ID (32 characters, optional)
+                  </span>
+                  <input
+                    type="text"
+                    value={extensionId}
+                    onChange={(e) => setExtensionId(e.target.value)}
+                    placeholder="e.g. abcdefghijklmnopabcdefghijklmnop (from chrome://extensions)"
+                    className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
+                  />
+                </label>
+                {native ? (
+                  <button
+                    type="button"
+                    disabled={registeringHost}
+                    onClick={() => void handleRegisterBrowserHost()}
+                    className="vk-btn h-8 px-3.5 rounded-md bg-indigo-500 text-white font-semibold text-xs hover:bg-indigo-400 transition-colors disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {registeringHost ? 'Registering…' : 'Register Native Host (Windows Registry)'}
+                  </button>
+                ) : (
+                  <div className="h-8 px-3 rounded-md bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)] flex items-center">
+                    Available in Windows app or PowerShell
+                  </div>
+                )}
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-black/25 border border-black/25 text-[11px] text-[var(--text-secondary)] space-y-1">
+                <div>1. Load <code className="text-indigo-300 font-mono">browser-extension/</code> unpacked in <code className="text-[var(--text-main)] font-mono">chrome://extensions</code> (or <code className="text-[var(--text-main)] font-mono">edge://extensions</code>) with Developer Mode on.</div>
+                <div>2. {native ? 'Paste the 32-character Extension ID above and click Register Native Host.' : <>Run <code className="text-emerald-400 font-mono">powershell -ExecutionPolicy Bypass -File scripts\register-native-host.ps1 -ExtensionId &lt;32-char-id&gt;</code> in the extracted Build Kit folder.</>}</div>
+                <div>3. Toggle <span className="text-[var(--text-main)] font-medium">Auto-intercept browser downloads</span> inside the extension popup.</div>
+              </div>
+            </div>
 
             <dl className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
               <div className="py-2.5 flex justify-between gap-4">

@@ -9,9 +9,9 @@ import type {
   ScheduleRule,
   TorrentItem,
 } from './shared/types';
-import { detectLinkType } from './shared/utils';
+import { detectLinkType, extractFilenameFromUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
-import { desktopNotify, desktopShowInFolder } from './lib/desktop';
+import { desktopNotify, desktopReadClipboardText, desktopShowInFolder, isNativeDesktop } from './lib/desktop';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
@@ -47,6 +47,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDownloadId, setSelectedDownloadId] = useState<string | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [modalInitialUrl, setModalInitialUrl] = useState<string | undefined>(undefined);
+  const [clipboardOffer, setClipboardOffer] = useState<{ url: string; label: string } | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<{
@@ -67,6 +69,7 @@ export default function App() {
 
   const completedIdsRef = useRef<Set<string>>(new Set());
   const firstSnapshotRef = useRef(true);
+  const seenClipboardRef = useRef<Set<string>>(new Set());
 
   const notify = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -153,11 +156,60 @@ export default function App() {
     }
   }, [snapshot?.settings.theme, snapshot?.settings.accent]);
 
+  // Clipboard link monitoring (opt-in via Settings -> General)
+  useEffect(() => {
+    const enabled = Boolean(snapshot?.settings.clipboardMonitoring);
+    if (!enabled) {
+      setClipboardOffer(null);
+      return;
+    }
+
+    const inspectClipboard = async () => {
+      try {
+        const text = (await desktopReadClipboardText()).trim();
+        if (!text || text.length > 2048 || seenClipboardRef.current.has(text)) return;
+        const check = validateDownloadUrl(text);
+        if (!check.valid || check.protocol === 'unknown' || check.protocol === 'internal-test') return;
+        // Skip if already present in downloads or torrents
+        const exists =
+          snapshot?.downloads.some((d) => d.url === text) ||
+          snapshot?.torrents.some((t) => t.magnetUri === text);
+        if (exists) {
+          seenClipboardRef.current.add(text);
+          return;
+        }
+        seenClipboardRef.current.add(text);
+        setClipboardOffer({
+          url: text,
+          label: check.protocol === 'magnet' ? 'Magnet link' : extractFilenameFromUrl(text),
+        });
+      } catch {
+        // Ignore clipboard permission errors
+      }
+    };
+
+    const onFocus = () => {
+      void inspectClipboard();
+    };
+    window.addEventListener('focus', onFocus);
+    void inspectClipboard();
+    const pollMs = isNativeDesktop() ? 1800 : 3500;
+    const timer = window.setInterval(() => {
+      if (document.hasFocus()) void inspectClipboard();
+    }, pollMs);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [snapshot?.settings.clipboardMonitoring, snapshot?.downloads, snapshot?.torrents]);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
+        setModalInitialUrl(undefined);
         setAddModalOpen(true);
       } else if (e.key === 'Escape') {
         setAddModalOpen(false);
@@ -359,7 +411,10 @@ export default function App() {
             density={snapshot.settings.density}
             emptyTitle="No downloads found"
             emptySubtitle="Add a new download URL or adjust your search filter."
-            onOpenAddModal={() => setAddModalOpen(true)}
+            onOpenAddModal={() => {
+              setModalInitialUrl(undefined);
+              setAddModalOpen(true);
+            }}
             onSelectDownload={(item) => setSelectedDownloadId(item.id)}
             onPause={(id) => api.pauseDownload(id).then(() => {})}
             onResume={(id) => api.resumeDownload(id).then(() => {})}
@@ -369,6 +424,7 @@ export default function App() {
             onBulkAction={(ids, action) =>
               api.bulkDownloads(ids, action).then(() => notify(`Applied "${action}" to ${ids.length} item(s).`, 'info'))
             }
+            onReorderQueue={(id, dir) => api.reorderDownload(id, dir).then(() => {})}
             onRevealFolder={handleRevealFolder}
           />
         );
@@ -462,11 +518,15 @@ export default function App() {
           <DownloadsTableView
             title="Download Queue"
             subtitle={`Queued transfers respecting max ${snapshot.settings.maxSimultaneousDownloads} simultaneous downloads`}
-            items={filteredDownloads.filter((d) => d.status === 'queued' || d.status === 'scheduled')}
+            items={filteredDownloads.filter((d) => d.status === 'queued' || d.status === 'scheduled' || d.status === 'paused')}
             density={snapshot.settings.density}
+            defaultQueueOrder
             emptyTitle="Queue is empty"
             emptySubtitle="Downloads waiting for concurrency slots appear here in priority order."
-            onOpenAddModal={() => setAddModalOpen(true)}
+            onOpenAddModal={() => {
+              setModalInitialUrl(undefined);
+              setAddModalOpen(true);
+            }}
             onSelectDownload={(item) => setSelectedDownloadId(item.id)}
             onPause={(id) => api.pauseDownload(id).then(() => {})}
             onResume={(id) => api.resumeDownload(id).then(() => {})}
@@ -474,6 +534,7 @@ export default function App() {
             onRestart={(id) => api.restartDownload(id).then(() => {})}
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onReorderQueue={(id, dir) => api.reorderDownload(id, dir).then(() => {})}
             onRevealFolder={handleRevealFolder}
           />
         );
@@ -616,6 +677,46 @@ export default function App() {
         />
 
         <main className="flex-1 min-w-0 h-full overflow-y-auto px-5 py-5 bg-[var(--bg-main)]">
+          {clipboardOffer && (
+            <div className="mb-4 rounded-xl bg-[var(--bg-card)] border border-[var(--accent)]/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
+              <div className="min-w-0 flex-1">
+                <span className="font-semibold text-[var(--accent)]">Clipboard link detected: </span>
+                <span className="font-medium text-[var(--text-main)]">{clipboardOffer.label}</span>
+                <div className="text-[11px] font-mono-tabular text-[var(--text-muted)] truncate">{clipboardOffer.url}</div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = clipboardOffer.url;
+                    setClipboardOffer(null);
+                    void handleQuickAdd(target);
+                  }}
+                  className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold hover:brightness-110"
+                >
+                  Download Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalInitialUrl(clipboardOffer.url);
+                    setClipboardOffer(null);
+                    setAddModalOpen(true);
+                  }}
+                  className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                >
+                  Configure…
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClipboardOffer(null)}
+                  className="vk-btn h-7 px-2 rounded-md text-[var(--text-muted)] hover:text-[var(--text-main)]"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           {renderMainContent()}
         </main>
       </div>
@@ -626,16 +727,29 @@ export default function App() {
         onPause={(id) => api.pauseDownload(id).then(() => {})}
         onResume={(id) => api.resumeDownload(id).then(() => {})}
         onRestart={(id) => api.restartDownload(id).then(() => {})}
+        onSetSpeedLimit={(id, kbps) =>
+          api.setDownloadSpeedLimit(id, kbps).then(() =>
+            notify(kbps > 0 ? `Per-item speed cap set to ${kbps} KB/s.` : 'Per-item speed cap removed.', 'info'),
+          )
+        }
         onRevealFolder={handleRevealFolder}
       />
 
       <AddDownloadModal
         open={addModalOpen}
+        initialUrl={modalInitialUrl}
         defaultConnections={snapshot.settings.defaultConnectionsPerDownload}
-        onClose={() => setAddModalOpen(false)}
+        onClose={() => {
+          setAddModalOpen(false);
+          setModalInitialUrl(undefined);
+        }}
         onAddDirect={async (payload) => {
           const item = await api.addDownload(payload);
           notify(payload.startImmediately ? `Started: ${item.filename}` : `Scheduled: ${item.filename}`, 'success');
+        }}
+        onAddBatch={async (payload) => {
+          const res = await api.addBatchDownloads(payload);
+          notify(`Queued ${res.addedCount} download(s) from batch.`, 'success');
         }}
         onAddMagnet={async (uri, sequential) => {
           await api.addMagnet(uri, { sequential });

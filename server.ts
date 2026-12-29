@@ -5,9 +5,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
+import http from 'node:http';
+import https from 'node:https';
 import type { AppSettings, AppSnapshot, BuildKitInfo, FilePriority, ScheduleRule, StorageInfo } from './src/shared/types';
+import { extractDownloadLinksFromText } from './src/shared/utils';
 import { db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
+import { validateExternalHttpUrl } from './server/security';
 import { TorrentEngine } from './server/torrentEngine';
 import { DownloadScheduler } from './server/scheduler';
 
@@ -29,7 +33,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.4.0';
+  return '1.5.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -190,7 +194,11 @@ function readStorageInfo(): StorageInfo {
 
 function buildSnapshot(): AppSnapshot {
   const downloads = db.listDownloads();
-  const torrents = db.listTorrents();
+  const torrents = db.listTorrents().map((t) => ({
+    ...t,
+    peerList: torrentEngine.getLivePeerList(t.id),
+    speedHistory: torrentEngine.getLiveSpeedHistory(t.id),
+  }));
   const history = db.listHistory(250);
   const schedules = db.listSchedules();
   const settings = db.getSettings();
@@ -212,6 +220,21 @@ function buildSnapshot(): AppSnapshot {
     totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
   };
 
+  const appDataDir = process.env.APPDATA || '';
+  const nativeHostDir = appDataDir ? path.join(appDataDir, 'RJSP-Download-Manager', 'native-host') : '';
+  const chromeManifestExists = Boolean(
+    nativeHostDir && fs.existsSync(path.join(nativeHostDir, 'com.vektor.downloadmanager.chrome.json')),
+  );
+  const firefoxManifestExists = Boolean(
+    nativeHostDir && fs.existsSync(path.join(nativeHostDir, 'com.vektor.downloadmanager.firefox.json')),
+  );
+  const hostCmdPath = nativeHostDir ? path.join(nativeHostDir, 'vektor-host.cmd') : '';
+  const hostCmdExists = Boolean(hostCmdPath && fs.existsSync(hostCmdPath));
+  const detectedBrowsers: string[] = [];
+  if (chromeManifestExists) detectedBrowsers.push('Chrome', 'Edge', 'Brave');
+  if (firefoxManifestExists) detectedBrowsers.push('Firefox');
+  const browserIntegrationInstalled = process.platform === 'win32' && hostCmdExists && detectedBrowsers.length > 0;
+
   return {
     downloads,
     torrents,
@@ -230,14 +253,25 @@ function buildSnapshot(): AppSnapshot {
       downloadsDir: settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR,
       torrentEngineAvailable: torrentAvail.available,
       torrentEngineNote: torrentAvail.note,
-      browserIntegrationInstalled: false,
-      browserIntegrationNote: IS_ELECTRON
-        ? 'Native messaging host ready to register from Windows Build Kit.'
-        : 'WebExtension and Native Messaging Host are packaged inside the Windows Build Kit (browser-extension/ & electron/native-host/).',
+      browserIntegrationInstalled,
+      browserIntegrationNote: browserIntegrationInstalled
+        ? `Native messaging host registered for ${detectedBrowsers.join(', ')}.`
+        : IS_ELECTRON
+          ? 'Click Register Native Host in Desktop & Browser settings to enable browser interception.'
+          : 'WebExtension (browser-extension/) + scripts/register-native-host.ps1 are packaged in the Windows Build Kit.',
       uptimeSeconds: Math.round(process.uptime()),
       memoryRssBytes: mem.rss,
       memoryHeapUsedBytes: mem.heapUsed,
       buildKit: getBuildKitPaths().meta,
+      browserHostDetails: {
+        supported: process.platform === 'win32',
+        installed: browserIntegrationInstalled,
+        browsers: detectedBrowsers,
+        hostPath: hostCmdPath,
+        message: browserIntegrationInstalled
+          ? `Registered for ${detectedBrowsers.join(', ')}`
+          : 'Not yet registered in Windows HKCU Registry.',
+      },
     },
     stats,
   };
@@ -332,8 +366,90 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'URL is required.' });
       return;
     }
-    const result = await directEngine.probe(url);
+    const customHeaders = req.body?.customHeaders && typeof req.body.customHeaders === 'object'
+      ? (req.body.customHeaders as Record<string, string>)
+      : null;
+    const result = await directEngine.probe(url, customHeaders);
     res.json(result);
+  });
+
+  app.post('/api/downloads/grab-links', async (req, res) => {
+    try {
+      const sourceUrl = typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl.trim() : '';
+      const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+      if (sourceUrl) {
+        const validated = await validateExternalHttpUrl(sourceUrl);
+        const body = await new Promise<string>((resolve, reject) => {
+          const client = validated.protocol === 'https:' ? https : http;
+          const request = client.get(
+            validated,
+            { timeout: 10000, headers: { 'User-Agent': 'RJSPDownloadManager/1.5' } },
+            (resp) => {
+              if ((resp.statusCode ?? 0) >= 400) {
+                resp.resume();
+                reject(new Error(`Page returned HTTP ${resp.statusCode}.`));
+                return;
+              }
+              const chunks: Buffer[] = [];
+              let total = 0;
+              resp.on('data', (c: Buffer) => {
+                total += c.length;
+                if (total <= 2 * 1024 * 1024) chunks.push(c);
+                else resp.destroy();
+              });
+              resp.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+              resp.on('error', reject);
+            },
+          );
+          request.on('timeout', () => request.destroy(new Error('Timed out fetching page links.')));
+          request.on('error', reject);
+        });
+        res.json({ links: extractDownloadLinksFromText(body, validated.toString()) });
+        return;
+      }
+      res.json({ links: extractDownloadLinksFromText(rawText) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to grab links.' });
+    }
+  });
+
+  app.post('/api/downloads/batch', async (req, res) => {
+    const urls = Array.isArray(req.body?.urls)
+      ? req.body.urls.filter((u: unknown): u is string => typeof u === 'string' && Boolean(u.trim()))
+      : [];
+    if (urls.length === 0) {
+      res.status(400).json({ error: 'Provide at least one URL.' });
+      return;
+    }
+    const connections = typeof req.body?.connections === 'number' ? req.body.connections : undefined;
+    const startImmediately = req.body?.startImmediately !== false;
+    const speedLimitKbps = typeof req.body?.speedLimitKbps === 'number' ? req.body.speedLimitKbps : 0;
+    const customHeaders = req.body?.customHeaders && typeof req.body.customHeaders === 'object'
+      ? (req.body.customHeaders as Record<string, string>)
+      : null;
+
+    let addedCount = 0;
+    const errors: string[] = [];
+    for (const rawUrl of urls.slice(0, 100)) {
+      const trimmed = rawUrl.trim();
+      try {
+        if (trimmed.toLowerCase().startsWith('magnet:?')) {
+          await torrentEngine.addMagnet(trimmed);
+        } else {
+          await directEngine.addDownload({
+            url: trimmed,
+            connections,
+            startImmediately,
+            speedLimitKbps,
+            customHeaders,
+          });
+        }
+        addedCount++;
+      } catch (err) {
+        errors.push(`${trimmed}: ${err instanceof Error ? err.message : 'failed'}`);
+      }
+    }
+    res.status(addedCount > 0 ? 201 : 400).json({ ok: addedCount > 0, addedCount, errors });
   });
 
   app.post('/api/downloads', async (req, res) => {
@@ -351,11 +467,34 @@ async function startServer(): Promise<void> {
         scheduledAt: typeof req.body?.scheduledAt === 'number' ? req.body.scheduledAt : null,
         startImmediately: req.body?.startImmediately !== false,
         priority: typeof req.body?.priority === 'number' ? req.body.priority : 5,
+        speedLimitKbps: typeof req.body?.speedLimitKbps === 'number' ? req.body.speedLimitKbps : 0,
+        customHeaders: req.body?.customHeaders && typeof req.body.customHeaders === 'object'
+          ? (req.body.customHeaders as Record<string, string>)
+          : null,
+        mirrorUrls: Array.isArray(req.body?.mirrorUrls)
+          ? req.body.mirrorUrls.filter((x: unknown): x is string => typeof x === 'string')
+          : [],
       });
       res.status(201).json(item);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not add download.' });
     }
+  });
+
+  app.post('/api/downloads/:id/priority', (req, res) => {
+    const direction = req.body?.direction === 'up' ? 'up' : req.body?.direction === 'down' ? 'down' : null;
+    if (!direction) {
+      res.status(400).json({ error: 'Invalid direction.' });
+      return;
+    }
+    const changed = directEngine.reorderQueue(req.params.id, direction);
+    res.json({ ok: true, changed });
+  });
+
+  app.post('/api/downloads/:id/speed-limit', (req, res) => {
+    const kbps = Number(req.body?.speedLimitKbps ?? 0);
+    directEngine.setSpeedLimit(req.params.id, Number.isFinite(kbps) ? kbps : 0);
+    res.json({ ok: true });
   });
 
   app.post('/api/downloads/:id/pause', (req, res) => {
@@ -708,6 +847,7 @@ async function startServer(): Promise<void> {
   const cleanShutdown = () => {
     scheduler.stop();
     directEngine.shutdown();
+    torrentEngine.shutdown();
     db.close();
     server.close(() => process.exit(0));
   };
