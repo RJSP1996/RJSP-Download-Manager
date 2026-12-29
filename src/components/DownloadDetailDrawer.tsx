@@ -1,0 +1,207 @@
+import { ExternalLink, FolderOpen, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import type { DownloadItem } from '../shared/types';
+import {
+  computeOverallProgress,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  getProtocolLabel,
+} from '../shared/utils';
+
+interface DownloadDetailDrawerProps {
+  item: DownloadItem | null;
+  onClose: () => void;
+  onPause: (id: string) => Promise<void>;
+  onResume: (id: string) => Promise<void>;
+  onRestart: (id: string) => Promise<void>;
+  onRevealFolder: (item: DownloadItem) => void;
+}
+
+export function DownloadDetailDrawer({
+  item,
+  onClose,
+  onPause,
+  onResume,
+  onRestart,
+  onRevealFolder,
+}: DownloadDetailDrawerProps) {
+  if (!item) return null;
+
+  const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
+  const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
+  const segments = item.segments ?? [];
+
+  return (
+    <div
+      className="fixed inset-y-0 right-0 z-40 w-full max-w-md bg-[var(--bg-secondary)] border-l border-[var(--border)] shadow-2xl flex flex-col"
+      role="dialog"
+      aria-label={`Details for ${item.filename}`}
+    >
+      <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-[var(--text-main)] truncate" title={item.filename}>
+            {item.filename}
+          </h2>
+          <p className="text-[11px] text-[var(--text-muted)] font-mono-tabular mt-0.5">
+            {getProtocolLabel(item.protocol)} · {item.category} · {item.status}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close download details"
+          className="vk-btn p-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-5 text-xs">
+        {/* Progress */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between font-mono-tabular">
+            <span className="text-[var(--text-secondary)]">
+              {formatBytes(item.downloadedBytes)} / {item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}
+            </span>
+            <span className="text-[var(--text-main)] font-semibold">{pct.toFixed(1)}%</span>
+          </div>
+          <div className="h-2 w-full rounded-full bg-[var(--bg-card)] overflow-hidden">
+            <div
+              className="h-full rounded-full transition-all duration-200"
+              style={{
+                width: `${pct}%`,
+                backgroundColor: item.status === 'completed' ? 'var(--success)' : item.status === 'failed' ? 'var(--error)' : 'var(--accent)',
+              }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[var(--text-muted)]">
+            <span>Speed: {isActive ? formatSpeed(item.speedBps) : '0 B/s'}</span>
+            <span>ETA: {isActive ? formatEta(item.etaSeconds) : '—'}</span>
+          </div>
+        </div>
+
+        {/* Multi-connection Segments */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="font-semibold text-[var(--text-main)]">
+              Segments ({segments.length || item.connections})
+            </h3>
+            <span className="text-[11px] text-[var(--text-muted)] font-mono-tabular">
+              {item.supportsResume ? 'Byte-range resume supported' : 'Single stream'}
+            </span>
+          </div>
+
+          {segments.length === 0 ? (
+            <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-3 text-[var(--text-muted)]">
+              Segments will appear once the server responds with byte-range headers.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {segments.map((seg) => {
+                const segSize = seg.endByte >= seg.startByte ? seg.endByte - seg.startByte + 1 : 0;
+                const segPct = segSize > 0 ? Math.min(100, (seg.downloadedBytes / segSize) * 100) : 0;
+                return (
+                  <div key={seg.segmentIndex} className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+                      <span className="text-[var(--text-secondary)]">
+                        #{seg.segmentIndex + 1} · {formatBytes(seg.downloadedBytes)} / {segSize > 0 ? formatBytes(segSize) : '—'}
+                      </span>
+                      <span className="text-[var(--text-muted)] capitalize">{seg.status}</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-[var(--bg-card)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-150"
+                        style={{
+                          width: `${segPct}%`,
+                          backgroundColor: seg.status === 'completed' ? 'var(--success)' : seg.status === 'paused' ? 'var(--warning)' : 'var(--accent)',
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Integrity & Metadata */}
+        <div className="border-t border-[var(--border-subtle)] pt-4 space-y-2.5">
+          <h3 className="font-semibold text-[var(--text-main)] flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>Integrity & Destination</span>
+          </h3>
+          <dl className="space-y-2">
+            <div>
+              <dt className="text-[var(--text-muted)] text-[11px]">Source URL</dt>
+              <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{item.url}</dd>
+            </div>
+            <div>
+              <dt className="text-[var(--text-muted)] text-[11px]">Destination Folder</dt>
+              <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{item.destinationDir}</dd>
+            </div>
+            {item.checksumActual && (
+              <div>
+                <dt className="text-[var(--text-muted)] text-[11px]">
+                  SHA-256 Checksum ({item.checksumVerified ? 'Verified' : 'Mismatch'})
+                </dt>
+                <dd className={`font-mono-tabular break-all mt-0.5 text-[11px] ${item.checksumVerified ? 'text-[var(--success)]' : 'text-[var(--error)]'}`}>
+                  {item.checksumActual}
+                </dd>
+              </div>
+            )}
+            {item.errorMessage && (
+              <div className="rounded-lg bg-[var(--error)]/10 border border-[var(--error)]/30 p-2.5 text-[var(--error)]">
+                {item.errorMessage}
+              </div>
+            )}
+          </dl>
+        </div>
+      </div>
+
+      {/* Footer Actions */}
+      <div className="p-3 border-t border-[var(--border-subtle)] flex items-center gap-2">
+        {isActive ? (
+          <button
+            type="button"
+            onClick={() => void onPause(item.id)}
+            className="vk-btn flex-1 h-8 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center justify-center gap-1.5"
+          >
+            <Pause className="w-3.5 h-3.5 text-[var(--warning)]" /> Pause
+          </button>
+        ) : item.status === 'completed' ? (
+          <>
+            <a
+              href={`/api/downloads/${encodeURIComponent(item.id)}/file`}
+              download={item.filename}
+              className="vk-btn flex-1 h-8 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] text-xs font-semibold flex items-center justify-center gap-1.5 hover:brightness-110"
+            >
+              <ExternalLink className="w-3.5 h-3.5" /> Save / Open
+            </a>
+            <button
+              type="button"
+              onClick={() => onRevealFolder(item)}
+              className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
+            >
+              <FolderOpen className="w-3.5 h-3.5" /> Folder
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void onResume(item.id)}
+            className="vk-btn flex-1 h-8 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] text-xs font-semibold flex items-center justify-center gap-1.5 hover:brightness-110"
+          >
+            <Play className="w-3.5 h-3.5" /> Resume
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => void onRestart(item.id)}
+          className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
+        >
+          <RotateCcw className="w-3.5 h-3.5" /> Restart
+        </button>
+      </div>
+    </div>
+  );
+}

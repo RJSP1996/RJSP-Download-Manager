@@ -1,0 +1,396 @@
+import { useMemo, useState } from 'react';
+import {
+  ArrowUpDown,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Pause,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  Square,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import type { DownloadItem, LayoutDensity } from '../shared/types';
+import {
+  computeOverallProgress,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  getProtocolLabel,
+  sortDownloads,
+} from '../shared/utils';
+
+interface DownloadsTableViewProps {
+  title: string;
+  subtitle: string;
+  items: DownloadItem[];
+  density: LayoutDensity;
+  emptyTitle: string;
+  emptySubtitle: string;
+  onOpenAddModal: () => void;
+  onSelectDownload: (item: DownloadItem) => void;
+  onPause: (id: string) => Promise<void>;
+  onResume: (id: string) => Promise<void>;
+  onCancel: (id: string) => Promise<void>;
+  onRestart: (id: string) => Promise<void>;
+  onRemoveRequest: (item: DownloadItem) => void;
+  onBulkAction: (ids: string[], action: 'pause' | 'resume' | 'cancel' | 'restart' | 'remove') => Promise<void>;
+  onRevealFolder: (item: DownloadItem) => void;
+}
+
+type SortKey = 'date' | 'name' | 'size' | 'status' | 'speed' | 'progress';
+
+export function DownloadsTableView({
+  title,
+  subtitle,
+  items,
+  density,
+  emptyTitle,
+  emptySubtitle,
+  onOpenAddModal,
+  onSelectDownload,
+  onPause,
+  onResume,
+  onCancel,
+  onRestart,
+  onRemoveRequest,
+  onBulkAction,
+  onRevealFolder,
+}: DownloadsTableViewProps) {
+  const [sortBy, setSortBy] = useState<SortKey>('date');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  const sorted = useMemo(() => sortDownloads(items, sortBy, sortDir), [items, sortBy, sortDir]);
+
+  const toggleSort = (key: SortKey) => {
+    if (sortBy === key) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(key);
+      setSortDir(key === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const allSelected = sorted.length > 0 && sorted.every((i) => selectedIds.has(i.id));
+
+  const toggleAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(sorted.map((i) => i.id)));
+    }
+  };
+
+  const toggleOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedArray = Array.from(selectedIds).filter((id) => sorted.some((s) => s.id === id));
+  const rowPad = density === 'compact' ? 'py-2' : 'py-3';
+
+  return (
+    <div className="space-y-4 pb-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--text-main)]">{title}</h1>
+          <p className="text-xs text-[var(--text-secondary)] mt-0.5">{subtitle}</p>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenAddModal}
+          className="vk-btn h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap hover:brightness-110"
+        >
+          <Download className="w-3.5 h-3.5" />
+          <span>Add Download</span>
+        </button>
+      </div>
+
+      {/* Bulk action toolbar */}
+      {selectedArray.length > 0 && (
+        <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--accent)]/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-medium text-[var(--text-main)] font-mono-tabular">
+            {selectedArray.length} selected
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void onBulkAction(selectedArray, 'resume')}
+              className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1"
+            >
+              <Play className="w-3 h-3 text-[var(--success)]" /> Resume
+            </button>
+            <button
+              type="button"
+              onClick={() => void onBulkAction(selectedArray, 'pause')}
+              className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1"
+            >
+              <Pause className="w-3 h-3 text-[var(--warning)]" /> Pause
+            </button>
+            <button
+              type="button"
+              onClick={() => void onBulkAction(selectedArray, 'restart')}
+              className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1"
+            >
+              <RotateCcw className="w-3 h-3" /> Restart
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void onBulkAction(selectedArray, 'remove');
+                setSelectedIds(new Set());
+              }}
+              className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--error)]/40 hover:bg-[var(--error)]/15 text-[var(--error)] flex items-center gap-1"
+            >
+              <Trash2 className="w-3 h-3" /> Remove
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Table */}
+      <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+        {sorted.length === 0 ? (
+          <div className="px-6 py-14 text-center space-y-2.5">
+            <p className="text-sm font-medium text-[var(--text-main)]">{emptyTitle}</p>
+            <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">{emptySubtitle}</p>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={onOpenAddModal}
+                className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+              >
+                Add Download
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse min-w-[820px]">
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[11px] font-medium text-[var(--text-secondary)]">
+                  <th className="w-10 pl-4 pr-2 py-2.5">
+                    <input
+                      type="checkbox"
+                      checked={allSelected}
+                      onChange={toggleAll}
+                      aria-label="Select all downloads"
+                      className="rounded border-[var(--border)] accent-[var(--accent)]"
+                    />
+                  </th>
+                  <th className="px-2 py-2.5">
+                    <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      File <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-28">
+                    <button type="button" onClick={() => toggleSort('size')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      Size <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-44">
+                    <button type="button" onClick={() => toggleSort('progress')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      Progress <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-28 text-right">
+                    <button type="button" onClick={() => toggleSort('speed')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)] ml-auto">
+                      Speed <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-20 text-right">ETA</th>
+                  <th className="px-2 py-2.5 w-28">
+                    <button type="button" onClick={() => toggleSort('status')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      Status <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-4 py-2.5 w-40 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)] text-xs">
+                {sorted.map((item) => {
+                  const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
+                  const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
+                  const checked = selectedIds.has(item.id);
+                  return (
+                    <tr
+                      key={item.id}
+                      onClick={() => onSelectDownload(item)}
+                      className={`transition-colors cursor-pointer ${
+                        checked ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-hover)]/40'
+                      }`}
+                    >
+                      <td className={`pl-4 pr-2 ${rowPad}`} onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleOne(item.id)}
+                          aria-label={`Select ${item.filename}`}
+                          className="rounded border-[var(--border)] accent-[var(--accent)]"
+                        />
+                      </td>
+                      <td className={`px-2 ${rowPad} max-w-[320px]`}>
+                        <div className="font-medium text-[var(--text-main)] truncate" title={item.filename}>
+                          {item.filename}
+                        </div>
+                        <div
+                          className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 font-mono-tabular"
+                          title={`${item.category} · ${getProtocolLabel(item.protocol)} · ${item.connections} connections`}
+                        >
+                          {item.category} · {getProtocolLabel(item.protocol)} ·{' '}
+                          {isActive ? `${item.activeConnections}/${item.connections} conns` : `${item.connections} conns`}
+                          {item.checksumVerified === true && item.status === 'completed' ? ' · SHA-256 OK' : ''}
+                        </div>
+                      </td>
+                      <td className={`px-2 ${rowPad} font-mono-tabular text-[var(--text-secondary)] whitespace-nowrap`}>
+                        {item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}
+                      </td>
+                      <td className={`px-2 ${rowPad}`}>
+                        <div className="flex items-center gap-2">
+                          <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-secondary)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-200"
+                              style={{
+                                width: `${pct}%`,
+                                backgroundColor:
+                                  item.status === 'completed'
+                                    ? 'var(--success)'
+                                    : item.status === 'failed' || item.status === 'cancelled'
+                                    ? 'var(--error)'
+                                    : item.status === 'paused'
+                                    ? 'var(--warning)'
+                                    : 'var(--accent)',
+                              }}
+                            />
+                          </div>
+                          <span className="font-mono-tabular text-[11px] text-[var(--text-secondary)] w-11 text-right">
+                            {pct.toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)] font-mono-tabular mt-0.5">
+                          {formatBytes(item.downloadedBytes)} downloaded
+                        </div>
+                      </td>
+                      <td className={`px-2 ${rowPad} font-mono-tabular text-right whitespace-nowrap ${
+                        isActive ? 'text-[var(--accent)] font-medium' : 'text-[var(--text-muted)]'
+                      }`}>
+                        {isActive ? formatSpeed(item.speedBps) : '—'}
+                      </td>
+                      <td className={`px-2 ${rowPad} font-mono-tabular text-right text-[var(--text-secondary)] whitespace-nowrap`}>
+                        {isActive ? formatEta(item.etaSeconds) : '—'}
+                      </td>
+                      <td className={`px-2 ${rowPad} whitespace-nowrap`}>
+                        <span
+                          className={`inline-flex items-center gap-1 font-medium capitalize ${
+                            item.status === 'completed'
+                              ? 'text-[var(--success)]'
+                              : item.status === 'failed' || item.status === 'cancelled'
+                              ? 'text-[var(--error)]'
+                              : item.status === 'paused'
+                              ? 'text-[var(--warning)]'
+                              : isActive
+                              ? 'text-[var(--accent)]'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {item.status === 'completed' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                          {item.status === 'verifying' && <ShieldCheck className="w-3.5 h-3.5" />}
+                          {(item.status === 'failed' || item.status === 'cancelled') && <XCircle className="w-3.5 h-3.5" />}
+                          {item.status}
+                        </span>
+                      </td>
+                      <td className={`px-4 ${rowPad}`} onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-1">
+                          {isActive ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void onPause(item.id)}
+                                aria-label={`Pause ${item.filename}`}
+                                title="Pause"
+                                className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
+                              >
+                                <Pause className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void onCancel(item.id)}
+                                aria-label={`Cancel ${item.filename}`}
+                                title="Cancel"
+                                className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--error)]"
+                              >
+                                <Square className="w-3 h-3" />
+                              </button>
+                            </>
+                          ) : item.status === 'completed' ? (
+                            <>
+                              <a
+                                href={`/api/downloads/${encodeURIComponent(item.id)}/file`}
+                                download={item.filename}
+                                aria-label={`Open or save ${item.filename}`}
+                                title="Open / Save file"
+                                className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => onRevealFolder(item)}
+                                aria-label={`Show ${item.filename} in folder`}
+                                title="Show in folder"
+                                className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                              >
+                                <FolderOpen className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void onResume(item.id)}
+                              aria-label={`Resume ${item.filename}`}
+                              title="Resume / Start"
+                              className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void onRestart(item.id)}
+                            aria-label={`Restart ${item.filename}`}
+                            title="Restart"
+                            className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveRequest(item)}
+                            aria-label={`Remove ${item.filename}`}
+                            title="Remove"
+                            className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--error)]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

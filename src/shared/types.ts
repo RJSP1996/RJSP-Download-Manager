@@ -1,0 +1,343 @@
+export type LinkType = 'http' | 'https' | 'ftp' | 'magnet' | 'torrent' | 'internal-test' | 'unknown';
+
+export type DownloadCategory =
+  | 'Documents'
+  | 'Compressed'
+  | 'Videos'
+  | 'Audio'
+  | 'Programs'
+  | 'Images'
+  | 'Torrents'
+  | 'Other';
+
+export type DownloadStatus =
+  | 'queued'
+  | 'connecting'
+  | 'downloading'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'scheduled';
+
+export type TorrentStatus =
+  | 'metadata'
+  | 'downloading'
+  | 'seeding'
+  | 'paused'
+  | 'checking'
+  | 'error'
+  | 'queued'
+  | 'completed';
+
+export type NavSection =
+  | 'dashboard'
+  | 'all'
+  | 'downloading'
+  | 'completed'
+  | 'paused'
+  | 'failed'
+  | 'torrents'
+  | 'seeding'
+  | 'queue'
+  | 'scheduled'
+  | 'categories'
+  | 'history'
+  | 'settings';
+
+export type ThemeMode = 'charcoal' | 'amoled' | 'light';
+
+export type AccentPreset = 'sky' | 'emerald' | 'violet' | 'amber' | 'rose';
+
+export type LayoutDensity = 'comfortable' | 'compact';
+
+export interface DownloadSegment {
+  id: number;
+  downloadId: string;
+  segmentIndex: number;
+  startByte: number;
+  endByte: number;
+  downloadedBytes: number;
+  status: 'pending' | 'active' | 'paused' | 'completed' | 'failed';
+}
+
+export interface DownloadItem {
+  id: string;
+  url: string;
+  filename: string;
+  category: DownloadCategory;
+  protocol: LinkType;
+  destinationDir: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  speedBps: number;
+  etaSeconds: number | null;
+  status: DownloadStatus;
+  connections: number;
+  activeConnections: number;
+  supportsResume: boolean;
+  priority: number;
+  queuePosition: number;
+  retries: number;
+  maxRetries: number;
+  checksumExpected: string | null;
+  checksumActual: string | null;
+  checksumVerified: boolean | null;
+  errorMessage: string | null;
+  mimeType: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  scheduledAt: number | null;
+  segments?: DownloadSegment[];
+}
+
+export type FilePriority = 'skip' | 'low' | 'normal' | 'high';
+
+export interface TorrentFileItem {
+  id: number;
+  torrentId: string;
+  fileIndex: number;
+  path: string;
+  sizeBytes: number;
+  downloadedBytes: number;
+  priority: FilePriority;
+}
+
+export interface TorrentTracker {
+  url: string;
+  tier: number;
+  status: 'working' | 'updating' | 'idle' | 'error';
+  peers: number;
+  seeds: number;
+  leechers: number;
+  lastAnnounce: number | null;
+  message: string;
+}
+
+export interface TorrentPeer {
+  address: string;
+  port: number;
+  client: string;
+  progress: number;
+  downSpeedBps: number;
+  upSpeedBps: number;
+  flags: string;
+}
+
+export interface TorrentItem {
+  id: string;
+  infoHash: string;
+  name: string;
+  magnetUri: string | null;
+  sourceType: 'magnet' | 'torrent-file' | 'torrent-url';
+  savePath: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  uploadedBytes: number;
+  downSpeedBps: number;
+  upSpeedBps: number;
+  ratio: number;
+  seeds: number;
+  peers: number;
+  availability: number;
+  etaSeconds: number | null;
+  status: TorrentStatus;
+  trackerStatus: string;
+  sequential: boolean;
+  ratioLimit: number;
+  seedTimeLimitMinutes: number;
+  pieceLength: number;
+  pieceCount: number;
+  piecesHex: string;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  files: TorrentFileItem[];
+  trackers: TorrentTracker[];
+  peerList: TorrentPeer[];
+  speedHistory: SpeedSample[];
+}
+
+export interface SpeedSample {
+  timestamp: number;
+  downloadBps: number;
+  uploadBps: number;
+}
+
+export interface HistoryEntry {
+  id: string;
+  itemId: string;
+  engine: 'direct' | 'torrent';
+  name: string;
+  urlOrHash: string;
+  category: DownloadCategory;
+  sizeBytes: number;
+  status: string;
+  destination: string;
+  checksum: string | null;
+  completedAt: number;
+}
+
+export interface ScheduleRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  type: 'bandwidth' | 'queue-window';
+  startTime: string; // HH:mm
+  endTime: string;   // HH:mm
+  days: number[];    // 0-6 (Sun-Sat)
+  maxDownloadKbps: number;
+  maxUploadKbps: number;
+  action: 'limit' | 'pause-all' | 'resume-all';
+}
+
+export interface AppSettings {
+  // General
+  startWithWindows: boolean;
+  minimizeToTray: boolean;
+  confirmBeforeDelete: boolean;
+  clipboardMonitoring: boolean;
+  notificationsEnabled: boolean;
+  language: string;
+  // Downloads
+  defaultDownloadDir: string;
+  categoryFoldersEnabled: boolean;
+  maxSimultaneousDownloads: number;
+  defaultConnectionsPerDownload: number;
+  autoRetry: boolean;
+  maxRetries: number;
+  resumeIncompleteOnStartup: boolean;
+  globalDownloadLimitKbps: number; // 0 = unlimited
+  // BitTorrent
+  defaultTorrentDir: string;
+  maxActiveTorrents: number;
+  maxGlobalConnections: number;
+  dhtEnabled: boolean;
+  pexEnabled: boolean;
+  lpdEnabled: boolean;
+  encryptionMode: 'preferred' | 'required' | 'disabled';
+  defaultSeedingRatio: number;
+  defaultSeedingTimeMinutes: number;
+  globalUploadLimitKbps: number; // 0 = unlimited
+  incomingPort: number;
+  // Performance
+  lowResourceMode: boolean;
+  diskCacheMb: number;
+  uiRefreshIntervalMs: number;
+  maxMemoryBudgetMb: number;
+  // Appearance
+  theme: ThemeMode;
+  accent: AccentPreset;
+  density: LayoutDensity;
+}
+
+export interface StorageInfo {
+  downloadDir: string;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  available: boolean;
+}
+
+export interface RuntimeInfo {
+  mode: 'web-preview' | 'electron-native';
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  dbPath: string;
+  downloadsDir: string;
+  torrentEngineAvailable: boolean;
+  torrentEngineNote: string;
+  browserIntegrationInstalled: boolean;
+  browserIntegrationNote: string;
+  uptimeSeconds: number;
+  memoryRssBytes: number;
+  memoryHeapUsedBytes: number;
+}
+
+export interface AppSnapshot {
+  downloads: DownloadItem[];
+  torrents: TorrentItem[];
+  history: HistoryEntry[];
+  schedules: ScheduleRule[];
+  settings: AppSettings;
+  speedHistory: SpeedSample[];
+  storage: StorageInfo;
+  runtime: RuntimeInfo;
+  stats: {
+    activeDownloads: number;
+    completedDownloads: number;
+    pausedDownloads: number;
+    failedDownloads: number;
+    queuedDownloads: number;
+    scheduledDownloads: number;
+    activeTorrents: number;
+    seedingTorrents: number;
+    totalDownloadBps: number;
+    totalUploadBps: number;
+  };
+}
+
+export interface ProbeResult {
+  url: string;
+  protocol: LinkType;
+  valid: boolean;
+  filename: string;
+  totalBytes: number;
+  supportsResume: boolean;
+  mimeType: string | null;
+  category: DownloadCategory;
+  error?: string;
+  isDuplicate?: boolean;
+  duplicateId?: string;
+  magnetInfo?: {
+    infoHash: string;
+    name: string;
+    trackers: string[];
+  };
+}
+
+export interface VektorDesktopAPI {
+  isNative: true;
+  platform: string;
+  minimize: () => Promise<void>;
+  maximizeOrRestore: () => Promise<boolean>;
+  isMaximized: () => Promise<boolean>;
+  close: () => Promise<void>;
+  onWindowStateChange: (cb: (state: { maximized: boolean }) => void) => () => void;
+  selectFolder: (defaultPath?: string) => Promise<string | null>;
+  openPath: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
+  showItemInFolder: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
+  showNotification: (title: string, body: string) => Promise<void>;
+  setAutoStart: (enabled: boolean) => Promise<boolean>;
+  readClipboardText: () => Promise<string>;
+  getVersion: () => Promise<string>;
+}
+
+export interface BuildKitInfo {
+  appName: string;
+  author: string;
+  version: string;
+  fileName: string;
+  fileSizeBytes: number;
+  fileSizeFormatted: string;
+  uncompressedSizeBytes?: number;
+  uncompressedSizeFormatted?: string;
+  fileCount?: number;
+  sha256?: string;
+  generatedAt?: string;
+  downloadUrl: string;
+  staticUrl: string;
+  instructions?: string[];
+  exists?: boolean;
+}
+
+declare global {
+  interface Window {
+    vektorDesktop?: VektorDesktopAPI;
+  }
+}
+

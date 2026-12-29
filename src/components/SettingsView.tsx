@@ -1,0 +1,665 @@
+import { useState } from 'react';
+import {
+  Download,
+  FolderOpen,
+  Monitor,
+  Package,
+  RefreshCw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type { AccentPreset, AppSettings, LayoutDensity, RuntimeInfo, ThemeMode } from '../shared/types';
+import { formatBytes } from '../shared/utils';
+import { desktopSelectFolder, isNativeDesktop } from '../lib/desktop';
+import { api, downloadBuildKitZip } from '../lib/api';
+
+interface SettingsViewProps {
+  settings: AppSettings;
+  runtime: RuntimeInfo;
+  onUpdate: (patch: Partial<AppSettings>) => Promise<void>;
+  onCleanupTemp: () => Promise<void>;
+  onNotify: (msg: string, tone?: 'success' | 'info' | 'error') => void;
+}
+
+type SettingsTab = 'general' | 'downloads' | 'bittorrent' | 'performance' | 'appearance' | 'desktop';
+
+const ACCENT_OPTIONS: Array<{ id: AccentPreset; label: string; swatch: string }> = [
+  { id: 'sky', label: 'Sky', swatch: '#38BDF8' },
+  { id: 'emerald', label: 'Emerald', swatch: '#22C55E' },
+  { id: 'violet', label: 'Violet', swatch: '#A78BFA' },
+  { id: 'amber', label: 'Amber', swatch: '#F59E0B' },
+  { id: 'rose', label: 'Rose', swatch: '#FB7185' },
+];
+
+export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNotify }: SettingsViewProps) {
+  const [tab, setTab] = useState<SettingsTab>('general');
+  const [rebuildingKit, setRebuildingKit] = useState(false);
+  const [downloadingKit, setDownloadingKit] = useState(false);
+  const [kitProgress, setKitProgress] = useState(0);
+  const native = isNativeDesktop();
+
+  const handleDownloadBuildKit = async () => {
+    if (downloadingKit) return;
+    setDownloadingKit(true);
+    setKitProgress(0);
+    try {
+      await downloadBuildKitZip((pct) => setKitProgress(pct));
+      onNotify('Windows Build Kit (.zip) downloaded successfully! Check your downloads folder.', 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to download Windows Build Kit.', 'error');
+    } finally {
+      setDownloadingKit(false);
+    }
+  };
+
+  const handleRebuildKit = async () => {
+    setRebuildingKit(true);
+    try {
+      await api.rebuildBuildKit();
+      onNotify('Windows Build Kit (.zip) updated successfully!', 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update Build Kit', 'error');
+    } finally {
+      setRebuildingKit(false);
+    }
+  };
+
+  const tabs: Array<{ id: SettingsTab; label: string; color: string; border: string }> = [
+    { id: 'general', label: 'General', color: 'text-sky-400', border: 'border-sky-400' },
+    { id: 'downloads', label: 'Downloads', color: 'text-amber-400', border: 'border-amber-400' },
+    { id: 'bittorrent', label: 'BitTorrent', color: 'text-purple-400', border: 'border-purple-400' },
+    { id: 'performance', label: 'Performance', color: 'text-emerald-400', border: 'border-emerald-400' },
+    { id: 'appearance', label: 'Appearance', color: 'text-fuchsia-400', border: 'border-fuchsia-400' },
+    { id: 'desktop', label: 'Desktop & Browser', color: 'text-indigo-400', border: 'border-indigo-400' },
+  ];
+
+  const handleBrowseFolder = async (key: 'defaultDownloadDir' | 'defaultTorrentDir') => {
+    const picked = await desktopSelectFolder(settings[key]);
+    if (picked) {
+      await onUpdate({ [key]: picked });
+      onNotify('Download folder updated.', 'success');
+    } else if (!native) {
+      onNotify('Native folder picker is available in the installed Windows desktop app.', 'info');
+    }
+  };
+
+  const handleImport = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      await api.importSettings(parsed);
+      onNotify('Settings backup restored.', 'success');
+    } catch {
+      onNotify('Invalid JSON settings backup file.', 'error');
+    }
+  };
+
+  const SwitchRow = ({
+    label,
+    desc,
+    checked,
+    onChange,
+  }: {
+    label: string;
+    desc: string;
+    checked: boolean;
+    onChange: (next: boolean) => void;
+  }) => (
+    <div className="flex items-center justify-between gap-4 py-3 border-b border-[var(--border-subtle)] last:border-b-0">
+      <div>
+        <div className="text-xs font-medium text-[var(--text-main)]">{label}</div>
+        <div className="text-[11px] text-[var(--text-muted)] mt-0.5">{desc}</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={() => onChange(!checked)}
+        className={`vk-btn w-10 h-5 rounded-full relative shrink-0 transition-colors ${
+          checked ? 'bg-[var(--accent)]' : 'bg-[var(--bg-hover)]'
+        }`}
+      >
+        <span
+          className={`w-4 h-4 rounded-full bg-white absolute top-0.5 transition-transform ${
+            checked ? 'translate-x-5' : 'translate-x-0.5'
+          }`}
+        />
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="space-y-4 pb-6">
+      <div>
+        <h1 className="text-lg font-semibold tracking-tight text-[var(--text-main)]">Settings</h1>
+        <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+          All preferences are persisted automatically in local SQLite storage
+        </p>
+      </div>
+
+      {/* Horizontal tabs with distinct tab colors */}
+      <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] overflow-x-auto">
+        {tabs.map((t) => {
+          const isSelected = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              onClick={() => setTab(t.id)}
+              className={`vk-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors ${
+                isSelected
+                  ? `${t.border} ${t.color} font-semibold`
+                  : `${t.color} opacity-75 hover:opacity-100 border-transparent`
+              }`}
+            >
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-5 max-w-3xl">
+        {tab === 'general' && (
+          <div>
+            <SwitchRow
+              label="Start with Windows"
+              desc="Launch RJSP Download Manager automatically when signing into Windows (native build)"
+              checked={settings.startWithWindows}
+              onChange={(v) => void onUpdate({ startWithWindows: v })}
+            />
+            <SwitchRow
+              label="Minimize to system tray"
+              desc="Keep downloads active in the background when closing the main window"
+              checked={settings.minimizeToTray}
+              onChange={(v) => void onUpdate({ minimizeToTray: v })}
+            />
+            <SwitchRow
+              label="Confirm before deleting"
+              desc="Show confirmation dialog before removing items or deleting files"
+              checked={settings.confirmBeforeDelete}
+              onChange={(v) => void onUpdate({ confirmBeforeDelete: v })}
+            />
+            <SwitchRow
+              label="Clipboard link monitoring"
+              desc="Prompt to capture copied HTTP/HTTPS/magnet links (opt-in)"
+              checked={settings.clipboardMonitoring}
+              onChange={(v) => void onUpdate({ clipboardMonitoring: v })}
+            />
+            <SwitchRow
+              label="Desktop notifications"
+              desc="Notify when downloads finish or integrity verification fails"
+              checked={settings.notificationsEnabled}
+              onChange={(v) => void onUpdate({ notificationsEnabled: v })}
+            />
+            <div className="pt-4 flex flex-wrap items-center gap-2">
+              <a
+                href={api.exportSettingsUrl}
+                download="vektor-settings-backup.json"
+                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> Export Backup
+              </a>
+              <label className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" /> Import Backup
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  className="sr-only"
+                  onChange={(e) => {
+                    void handleImport(e.target.files?.[0] ?? null);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {tab === 'downloads' && (
+          <div className="space-y-4 text-xs">
+            <div className="space-y-1.5">
+              <label className="text-[11px] text-[var(--text-secondary)]">Default Download Folder</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={settings.defaultDownloadDir}
+                  onChange={(e) => void onUpdate({ defaultDownloadDir: e.target.value })}
+                  className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleBrowseFolder('defaultDownloadDir')}
+                  className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" /> Browse
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Simultaneous Downloads</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={settings.maxSimultaneousDownloads}
+                  onChange={(e) => void onUpdate({ maxSimultaneousDownloads: Math.max(1, Math.min(16, Number(e.target.value) || 1)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Connections / Download</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={settings.defaultConnectionsPerDownload}
+                  onChange={(e) => void onUpdate({ defaultConnectionsPerDownload: Math.max(1, Math.min(16, Number(e.target.value) || 1)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Speed Limit (KB/s, 0 = off)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={settings.globalDownloadLimitKbps}
+                  onChange={(e) => void onUpdate({ globalDownloadLimitKbps: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+            </div>
+
+            <div className="pt-2">
+              <SwitchRow
+                label="Sort files into category folders"
+                desc="Automatically create Programs, Compressed, Videos, Documents, etc."
+                checked={settings.categoryFoldersEnabled}
+                onChange={(v) => void onUpdate({ categoryFoldersEnabled: v })}
+              />
+              <SwitchRow
+                label="Automatic retry on transient errors"
+                desc={`Retry failed HTTP segments with exponential backoff (max ${settings.maxRetries} attempts)`}
+                checked={settings.autoRetry}
+                onChange={(v) => void onUpdate({ autoRetry: v })}
+              />
+              <SwitchRow
+                label="Recover incomplete downloads on startup"
+                desc="Preserve partial byte-range segments across restarts via SQLite"
+                checked={settings.resumeIncompleteOnStartup}
+                onChange={(v) => void onUpdate({ resumeIncompleteOnStartup: v })}
+              />
+            </div>
+
+            <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">
+              <span className="text-[11px] text-[var(--text-muted)]">Remove orphaned temporary .part segment folders</span>
+              <button
+                type="button"
+                onClick={() => void onCleanupTemp()}
+                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clean Temp Files
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'bittorrent' && (
+          <div className="space-y-4 text-xs">
+            <div className="space-y-1.5">
+              <label className="text-[11px] text-[var(--text-secondary)]">Default Torrent Folder</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={settings.defaultTorrentDir}
+                  onChange={(e) => void onUpdate({ defaultTorrentDir: e.target.value })}
+                  className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleBrowseFolder('defaultTorrentDir')}
+                  className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" /> Browse
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Incoming Port</span>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  value={settings.incomingPort}
+                  onChange={(e) => void onUpdate({ incomingPort: Math.max(1024, Math.min(65535, Number(e.target.value) || 6881)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Seed Ratio Limit</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0}
+                  value={settings.defaultSeedingRatio}
+                  onChange={(e) => void onUpdate({ defaultSeedingRatio: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Seed Time (min)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={settings.defaultSeedingTimeMinutes}
+                  onChange={(e) => void onUpdate({ defaultSeedingTimeMinutes: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Upload Limit (KB/s)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={settings.globalUploadLimitKbps}
+                  onChange={(e) => void onUpdate({ globalUploadLimitKbps: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+            </div>
+
+            <div>
+              <SwitchRow
+                label="DHT (Distributed Hash Table)"
+                desc="Discover peers without centralized trackers"
+                checked={settings.dhtEnabled}
+                onChange={(v) => void onUpdate({ dhtEnabled: v })}
+              />
+              <SwitchRow
+                label="PEX (Peer Exchange)"
+                desc="Share peer lists directly with connected swarm peers"
+                checked={settings.pexEnabled}
+                onChange={(v) => void onUpdate({ pexEnabled: v })}
+              />
+              <SwitchRow
+                label="LPD (Local Peer Discovery)"
+                desc="Find peers on the same local area network"
+                checked={settings.lpdEnabled}
+                onChange={(v) => void onUpdate({ lpdEnabled: v })}
+              />
+            </div>
+          </div>
+        )}
+
+        {tab === 'performance' && (
+          <div className="space-y-4 text-xs">
+            <SwitchRow
+              label="Low Resource Mode"
+              desc="Caps simultaneous transfers to 2, segments to 4, and slows telemetry updates for older PCs"
+              checked={settings.lowResourceMode}
+              onChange={(v) => void onUpdate({ lowResourceMode: v })}
+            />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Disk Cache (MB)</span>
+                <input
+                  type="number"
+                  min={16}
+                  max={1024}
+                  value={settings.diskCacheMb}
+                  onChange={(e) => void onUpdate({ diskCacheMb: Math.max(16, Math.min(1024, Number(e.target.value) || 64)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Memory Budget (MB)</span>
+                <input
+                  type="number"
+                  min={64}
+                  max={2048}
+                  value={settings.maxMemoryBudgetMb}
+                  onChange={(e) => void onUpdate({ maxMemoryBudgetMb: Math.max(64, Math.min(2048, Number(e.target.value) || 256)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">UI Update Cadence (ms)</span>
+                <input
+                  type="number"
+                  min={250}
+                  max={2000}
+                  step={50}
+                  value={settings.uiRefreshIntervalMs}
+                  onChange={(e) => void onUpdate({ uiRefreshIntervalMs: Math.max(250, Math.min(2000, Number(e.target.value) || 500)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+            </div>
+            <div className="pt-3 border-t border-[var(--border-subtle)] grid grid-cols-2 sm:grid-cols-3 gap-4 font-mono-tabular">
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">RSS Memory</div>
+                <div className="text-[var(--text-main)] font-semibold mt-0.5">{formatBytes(runtime.memoryRssBytes, 1)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">JS Heap Used</div>
+                <div className="text-[var(--text-main)] font-semibold mt-0.5">{formatBytes(runtime.memoryHeapUsedBytes, 1)}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">Runtime Uptime</div>
+                <div className="text-[var(--text-main)] font-semibold mt-0.5">{runtime.uptimeSeconds}s</div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'appearance' && (
+          <div className="space-y-5 text-xs">
+            <div className="space-y-2">
+              <div className="font-medium text-[var(--text-main)]">Theme</div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'charcoal', label: 'Charcoal Dark', preview: '#17191D' },
+                    { id: 'amoled', label: 'AMOLED Dark', preview: '#090A0C' },
+                    { id: 'light', label: 'Light Mode', preview: '#F3F4F6' },
+                  ] as Array<{ id: ThemeMode; label: string; preview: string }>
+                ).map((themeOpt) => (
+                  <button
+                    key={themeOpt.id}
+                    type="button"
+                    onClick={() => void onUpdate({ theme: themeOpt.id })}
+                    className={`vk-btn p-3 rounded-lg border text-left space-y-2 ${
+                      settings.theme === themeOpt.id
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <div
+                      className="h-6 w-full rounded border border-black/20"
+                      style={{ backgroundColor: themeOpt.preview }}
+                    />
+                    <div className="font-medium text-[var(--text-main)]">{themeOpt.label}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-medium text-[var(--text-main)]">Accent Color</div>
+              <div className="flex flex-wrap gap-2">
+                {ACCENT_OPTIONS.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => void onUpdate({ accent: a.id })}
+                    className={`vk-btn h-8 px-3 rounded-lg border flex items-center gap-2 ${
+                      settings.accent === a.id
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-main)] font-medium'
+                        : 'border-[var(--border)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <span className="w-3 h-3 rounded-full" style={{ backgroundColor: a.swatch }} />
+                    <span>{a.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-medium text-[var(--text-main)]">Table Density</div>
+              <div className="flex gap-2">
+                {(['comfortable', 'compact'] as LayoutDensity[]).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => void onUpdate({ density: d })}
+                    className={`vk-btn h-8 px-4 rounded-lg border capitalize ${
+                      settings.density === d
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-main)] font-medium'
+                        : 'border-[var(--border)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    {d}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'desktop' && (
+          <div className="space-y-4 text-xs">
+            <div className="flex items-start gap-3">
+              <Monitor className="w-5 h-5 text-[var(--accent)] shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-[var(--text-main)]">
+                  {runtime.mode === 'electron-native' ? 'Running in Native Windows Shell' : 'Running in Shared Web UI Preview'}
+                </div>
+                <p className="text-[var(--text-secondary)] leading-relaxed">
+                  Both the Web UI Preview and the installed Windows application render this exact same React + Tailwind interface. Packaging assets, Electron main/preload scripts, multi-resolution ICO icons, NSIS installer configuration, and the Chrome/Edge/Firefox companion extension are included inside the repository.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-main)]">Project Information</span>
+                <span className="text-[10px] font-mono-tabular text-[var(--accent)]">v1.0.0</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <div>
+                  <span className="text-[11px] text-[var(--text-muted)]">Project Name:</span>
+                  <div className="font-medium text-[var(--text-main)] mt-0.5">RJSP Download Manager</div>
+                </div>
+                <div>
+                  <span className="text-[11px] text-[var(--text-muted)]">Author / Creator:</span>
+                  <div className="font-medium text-[var(--accent)] mt-0.5">RJSP (Rodney Jan S. Parian)</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Standalone Windows Installer Build Kit Package - Available ONLY in Web Version */}
+            {!native ? (
+              <div className="rounded-xl bg-gradient-to-br from-[var(--bg-secondary)] to-sky-950/20 border border-sky-500/30 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-sky-500/20 border border-sky-500/40 flex items-center justify-center shrink-0">
+                      <Package className="w-4 h-4 text-sky-400" />
+                    </div>
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--text-main)]">
+                        Windows Installer & Build Kit Package (.zip)
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        Includes source, pre-built web UI, build.bat, Electron configs, and icons (2.0 MB)
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={rebuildingKit || downloadingKit}
+                      onClick={() => void handleRebuildKit()}
+                      className="vk-btn h-8 px-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-main)] flex items-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${rebuildingKit ? 'animate-spin text-sky-400' : ''}`} />
+                      <span>{rebuildingKit ? 'Packaging…' : 'Refresh Kit'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloadingKit}
+                      onClick={() => void handleDownloadBuildKit()}
+                      className="vk-btn h-8 px-3.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs flex items-center gap-1.5 hover:bg-sky-400 transition-colors shadow-sm disabled:opacity-60"
+                    >
+                      <Download className={`w-3.5 h-3.5 ${downloadingKit ? 'animate-bounce' : ''}`} />
+                      <span>
+                        {downloadingKit
+                          ? `Downloading ${kitProgress > 0 ? `(${kitProgress}%)` : '...'}`
+                          : 'Download Windows Build Kit (.zip)'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-black/30 border border-black/30 text-xs space-y-2">
+                  <div className="text-[11px] font-semibold text-amber-300">How to create the Windows Installer .exe on your PC:</div>
+                  <ol className="list-decimal list-inside space-y-1 text-[var(--text-secondary)] text-[11px]">
+                    <li>Download and extract <code className="text-sky-300 font-mono">rjsp-download-manager-v1.0-windows-buildkit.zip</code> to any folder.</li>
+                    <li>Double-click <code className="text-emerald-400 font-mono font-semibold">build.bat</code> (or run PowerShell build script).</li>
+                    <li>The automated installer tool will package <code className="text-[var(--text-main)] font-mono font-semibold">dist-electron\RJSP Download Manager-1.0.0-x64.exe</code>!</li>
+                  </ol>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl bg-[var(--bg-secondary)] border border-emerald-500/30 p-3.5 flex items-center gap-3">
+                <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center shrink-0">
+                  <Monitor className="w-4 h-4 text-emerald-400" />
+                </div>
+                <div>
+                  <div className="text-xs font-semibold text-emerald-400">Native Windows Desktop Application Active</div>
+                  <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                    You are running the compiled Windows desktop application with native OS window controls, system tray, and registry integration.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <dl className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
+              <div className="py-2.5 flex justify-between gap-4">
+                <dt className="text-[var(--text-muted)]">Platform / Arch</dt>
+                <dd className="font-mono-tabular text-[var(--text-main)]">{runtime.platform} · {runtime.arch}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <dt className="text-[var(--text-muted)]">SQLite Database</dt>
+                <dd className="font-mono-tabular text-[var(--text-main)] truncate max-w-[360px]" title={runtime.dbPath}>{runtime.dbPath}</dd>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <dt className="text-[var(--text-muted)]">Browser Integration</dt>
+                <dd className="text-[var(--text-secondary)] text-right max-w-[380px]">
+                  {runtime.browserIntegrationInstalled ? 'Installed' : runtime.browserIntegrationNote}
+                </dd>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
+                <dt className="text-[var(--text-muted)]">BitTorrent Engine</dt>
+                <dd className="text-[var(--text-secondary)] text-right max-w-[380px]">{runtime.torrentEngineNote}</dd>
+              </div>
+            </dl>
+
+            <div className="text-[11px] text-[var(--text-muted)] space-y-1 font-mono-tabular">
+              <div>Build Kit: build.bat · scripts/build-windows.ps1 · electron-builder.json</div>
+              <div>Browser Host: browser-extension/ · electron/native-host/</div>
+              <div>Master Icons: build/icons/icon.ico (16–256px) + PNG set</div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

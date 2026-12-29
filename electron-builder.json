@@ -1,0 +1,62 @@
+{
+  "appId": "com.rjsp.downloadmanager",
+  "productName": "RJSP Download Manager",
+  "copyright": "Copyright © 2026 RJSP (Rodney Jan S. Parian)",
+  "directories": {
+    "buildResources": "build",
+    "output": "dist-electron"
+  },
+  "files": [
+    "dist/**/*",
+    "dist-electron-main/**/*",
+    "server/**/*",
+    "server.ts",
+    "src/shared/**/*",
+    "public/**/*",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "build/icons",
+      "to": "icons"
+    },
+    {
+      "from": "browser-extension",
+      "to": "browser-extension"
+    },
+    {
+      "from": "electron/native-host",
+      "to": "native-host"
+    }
+  ],
+  "win": {
+    "icon": "build/icons/icon.ico",
+    "target": [
+      { "target": "nsis", "arch": ["x64"] },
+      { "target": "portable", "arch": ["x64"] }
+    ],
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "publisherName": "RJSP (Rodney Jan S. Parian)"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "RJSP Download Manager",
+    "installerIcon": "build/icons/icon.ico",
+    "uninstallerIcon": "build/icons/icon.ico",
+    "installerHeaderIcon": "build/icons/icon.ico",
+    "deleteAppDataOnUninstall": false,
+    "runAfterFinish": true
+  },
+  "portable": {
+    "artifactName": "RJSP-Download-Manager-Portable-${version}-x64.exe"
+  },
+  "protocols": [
+    {
+      "name": "Magnet Link",
+      "schemes": ["magnet"]
+    }
+  ]
+}

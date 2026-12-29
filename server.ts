@@ -1,0 +1,572 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AppSettings, AppSnapshot, FilePriority, ScheduleRule, StorageInfo } from './src/shared/types';
+import { db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
+import { DirectDownloadEngine } from './server/directEngine';
+import { TorrentEngine } from './server/torrentEngine';
+import { DownloadScheduler } from './server/scheduler';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || '3000');
+const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_ELECTRON = process.env.VEKTOR_ELECTRON === '1' || process.env.RJSP_ELECTRON === '1';
+
+// SSE client registry
+const sseClients = new Set<express.Response>();
+let broadcastTimer: NodeJS.Timeout | null = null;
+let lastBroadcastTs = 0;
+
+function readStorageInfo(): StorageInfo {
+  const settings = db.getSettings();
+  const targetDir = settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR;
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const stat = fs.statfsSync(targetDir);
+    const totalBytes = stat.blocks * stat.bsize;
+    const freeBytes = stat.bfree * stat.bsize;
+    return {
+      downloadDir: targetDir,
+      totalBytes,
+      freeBytes,
+      usedBytes: Math.max(0, totalBytes - freeBytes),
+      available: true,
+    };
+  } catch {
+    return {
+      downloadDir: targetDir,
+      totalBytes: 0,
+      freeBytes: 0,
+      usedBytes: 0,
+      available: false,
+    };
+  }
+}
+
+function buildSnapshot(): AppSnapshot {
+  const downloads = db.listDownloads();
+  const torrents = db.listTorrents();
+  const history = db.listHistory(250);
+  const schedules = db.listSchedules();
+  const settings = db.getSettings();
+  const speedHistory = db.getSpeedSamples(60);
+  const storage = readStorageInfo();
+  const mem = process.memoryUsage();
+  const torrentAvail = torrentEngine.getEngineAvailability();
+
+  const stats = {
+    activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
+    completedDownloads: downloads.filter((d) => d.status === 'completed').length,
+    pausedDownloads: downloads.filter((d) => d.status === 'paused').length,
+    failedDownloads: downloads.filter((d) => d.status === 'failed' || d.status === 'cancelled').length,
+    queuedDownloads: downloads.filter((d) => d.status === 'queued').length,
+    scheduledDownloads: downloads.filter((d) => d.status === 'scheduled').length,
+    activeTorrents: torrents.filter((t) => t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking').length,
+    seedingTorrents: torrents.filter((t) => t.status === 'seeding').length,
+    totalDownloadBps: directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps(),
+    totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
+  };
+
+  return {
+    downloads,
+    torrents,
+    history,
+    schedules,
+    settings,
+    speedHistory,
+    storage,
+    runtime: {
+      mode: IS_ELECTRON ? 'electron-native' : 'web-preview',
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      dbPath: DB_PATH,
+      downloadsDir: settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR,
+      torrentEngineAvailable: torrentAvail.available,
+      torrentEngineNote: torrentAvail.note,
+      browserIntegrationInstalled: false,
+      browserIntegrationNote: IS_ELECTRON
+        ? 'Native messaging host ready to register from Windows Build Kit.'
+        : 'WebExtension and Native Messaging Host are packaged inside the Windows Build Kit (browser-extension/ & electron/native-host/).',
+      uptimeSeconds: Math.round(process.uptime()),
+      memoryRssBytes: mem.rss,
+      memoryHeapUsedBytes: mem.heapUsed,
+    },
+    stats,
+  };
+}
+
+function scheduleBroadcast(): void {
+  if (sseClients.size === 0) return;
+  const settings = db.getSettings();
+  const minInterval = settings.lowResourceMode
+    ? Math.max(900, settings.uiRefreshIntervalMs)
+    : Math.max(250, Math.min(2000, settings.uiRefreshIntervalMs));
+  const elapsed = Date.now() - lastBroadcastTs;
+
+  if (elapsed >= minInterval) {
+    flushBroadcast();
+    return;
+  }
+  if (!broadcastTimer) {
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = null;
+      flushBroadcast();
+    }, minInterval - elapsed);
+  }
+}
+
+function flushBroadcast(): void {
+  lastBroadcastTs = Date.now();
+  if (sseClients.size === 0) return;
+  const payload = `data: ${JSON.stringify(buildSnapshot())}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+const directEngine = new DirectDownloadEngine(scheduleBroadcast);
+const torrentEngine = new TorrentEngine(scheduleBroadcast);
+const scheduler = new DownloadScheduler(directEngine, torrentEngine, scheduleBroadcast);
+scheduler.start();
+
+// Resume incomplete downloads on startup if enabled
+const startupSettings = db.getSettings();
+if (startupSettings.resumeIncompleteOnStartup && startupSettings.globalDownloadLimitKbps > 0) {
+  directEngine.setEffectiveDownloadLimitKbps(startupSettings.globalDownloadLimitKbps);
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+
+  // Health endpoint
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, mode: IS_ELECTRON ? 'electron-native' : 'web-preview' });
+  });
+
+  // Full state snapshot
+  app.get('/api/snapshot', (_req, res) => {
+    res.json(buildSnapshot());
+  });
+
+  // Server-Sent Events live stream
+  app.get('/api/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    sseClients.add(res);
+    res.write(`data: ${JSON.stringify(buildSnapshot())}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(res);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
+  });
+
+  // --- Direct Downloads API ---
+  app.post('/api/downloads/probe', async (req, res) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    if (!url.trim()) {
+      res.status(400).json({ error: 'URL is required.' });
+      return;
+    }
+    const result = await directEngine.probe(url);
+    res.json(result);
+  });
+
+  app.post('/api/downloads', async (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      if (!url.trim()) {
+        res.status(400).json({ error: 'URL is required.' });
+        return;
+      }
+      const item = await directEngine.addDownload({
+        url,
+        filename: typeof req.body?.filename === 'string' ? req.body.filename : undefined,
+        connections: typeof req.body?.connections === 'number' ? req.body.connections : undefined,
+        checksumExpected: typeof req.body?.checksumExpected === 'string' ? req.body.checksumExpected : undefined,
+        scheduledAt: typeof req.body?.scheduledAt === 'number' ? req.body.scheduledAt : null,
+        startImmediately: req.body?.startImmediately !== false,
+        priority: typeof req.body?.priority === 'number' ? req.body.priority : 5,
+      });
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not add download.' });
+    }
+  });
+
+  app.post('/api/downloads/:id/pause', (req, res) => {
+    directEngine.pauseDownload(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/downloads/:id/resume', (req, res) => {
+    void directEngine.startDownload(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/downloads/:id/cancel', (req, res) => {
+    directEngine.cancelDownload(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/downloads/:id/restart', (req, res) => {
+    directEngine.restartDownload(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/downloads/:id', (req, res) => {
+    const deleteFile = req.query.deleteFile === 'true';
+    directEngine.removeDownload(req.params.id, deleteFile);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/downloads/bulk', (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((x: unknown): x is string => typeof x === 'string') : [];
+    const action = String(req.body?.action || '');
+    const deleteFile = Boolean(req.body?.deleteFile);
+    for (const id of ids) {
+      if (action === 'pause') directEngine.pauseDownload(id);
+      else if (action === 'resume') void directEngine.startDownload(id);
+      else if (action === 'cancel') directEngine.cancelDownload(id);
+      else if (action === 'restart') directEngine.restartDownload(id);
+      else if (action === 'remove') directEngine.removeDownload(id, deleteFile);
+    }
+    res.json({ ok: true, count: ids.length });
+  });
+
+  app.get('/api/downloads/:id/file', (req, res) => {
+    const filePath = directEngine.getFilePath(req.params.id);
+    if (!filePath) {
+      res.status(404).json({ error: 'Completed file not found on disk.' });
+      return;
+    }
+    res.download(filePath, path.basename(filePath));
+  });
+
+  app.post('/api/downloads/pause-all', (_req, res) => {
+    directEngine.pauseAll();
+    torrentEngine.pauseAll();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/downloads/resume-all', (_req, res) => {
+    directEngine.resumeAll();
+    res.json({ ok: true });
+  });
+
+  // --- BitTorrent API ---
+  app.post('/api/torrents/magnet', async (req, res) => {
+    try {
+      const magnetUri = typeof req.body?.magnetUri === 'string' ? req.body.magnetUri : '';
+      const item = await torrentEngine.addMagnet(magnetUri, {
+        sequential: Boolean(req.body?.sequential),
+        ratioLimit: typeof req.body?.ratioLimit === 'number' ? req.body.ratioLimit : undefined,
+        seedTimeLimitMinutes: typeof req.body?.seedTimeLimitMinutes === 'number' ? req.body.seedTimeLimitMinutes : undefined,
+      });
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid magnet link.' });
+    }
+  });
+
+  app.post('/api/torrents/upload', async (req, res) => {
+    try {
+      const base64 = typeof req.body?.contentBase64 === 'string' ? req.body.contentBase64 : '';
+      if (!base64) {
+        res.status(400).json({ error: 'Missing torrent file data.' });
+        return;
+      }
+      const buffer = Buffer.from(base64, 'base64');
+      if (buffer.length > 5 * 1024 * 1024) {
+        res.status(400).json({ error: 'Torrent file exceeds 5 MB limit.' });
+        return;
+      }
+      const item = await torrentEngine.addTorrentBuffer(buffer, {
+        sequential: Boolean(req.body?.sequential),
+        ratioLimit: typeof req.body?.ratioLimit === 'number' ? req.body.ratioLimit : undefined,
+        seedTimeLimitMinutes: typeof req.body?.seedTimeLimitMinutes === 'number' ? req.body.seedTimeLimitMinutes : undefined,
+      });
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid .torrent file.' });
+    }
+  });
+
+  app.post('/api/torrents/:id/pause', (req, res) => {
+    torrentEngine.pauseTorrent(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/resume', (req, res) => {
+    torrentEngine.resumeTorrent(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/announce', (req, res) => {
+    void torrentEngine.announceTrackers(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/sequential', (req, res) => {
+    torrentEngine.setSequential(req.params.id, Boolean(req.body?.sequential));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/seeding', (req, res) => {
+    torrentEngine.setSeedingLimits(
+      req.params.id,
+      Number(req.body?.ratioLimit ?? 2),
+      Number(req.body?.seedTimeLimitMinutes ?? 1440),
+    );
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/files/:fileIndex/priority', (req, res) => {
+    const priority = String(req.body?.priority || 'normal') as FilePriority;
+    if (!['skip', 'low', 'normal', 'high'].includes(priority)) {
+      res.status(400).json({ error: 'Invalid file priority.' });
+      return;
+    }
+    torrentEngine.setFilePriority(req.params.id, Number(req.params.fileIndex), priority);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/trackers', (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      torrentEngine.addTracker(req.params.id, url);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid tracker URL.' });
+    }
+  });
+
+  app.delete('/api/torrents/:id', (req, res) => {
+    torrentEngine.removeTorrent(req.params.id, req.query.deleteFiles === 'true');
+    res.json({ ok: true });
+  });
+
+  // --- Schedules API ---
+  app.get('/api/schedules', (_req, res) => {
+    res.json(db.listSchedules());
+  });
+
+  app.post('/api/schedules', (req, res) => {
+    const body = req.body as Partial<ScheduleRule>;
+    if (!body?.id || !body?.name || !body?.startTime || !body?.endTime) {
+      res.status(400).json({ error: 'Incomplete schedule rule.' });
+      return;
+    }
+    const rule: ScheduleRule = {
+      id: String(body.id),
+      name: String(body.name).slice(0, 80),
+      enabled: Boolean(body.enabled),
+      type: body.type === 'queue-window' ? 'queue-window' : 'bandwidth',
+      startTime: String(body.startTime),
+      endTime: String(body.endTime),
+      days: Array.isArray(body.days) ? body.days.filter((d) => typeof d === 'number' && d >= 0 && d <= 6) : [0, 1, 2, 3, 4, 5, 6],
+      maxDownloadKbps: Math.max(0, Number(body.maxDownloadKbps ?? 0)),
+      maxUploadKbps: Math.max(0, Number(body.maxUploadKbps ?? 0)),
+      action: body.action === 'pause-all' || body.action === 'resume-all' ? body.action : 'limit',
+    };
+    db.upsertSchedule(rule);
+    scheduleBroadcast();
+    res.json(rule);
+  });
+
+  app.delete('/api/schedules/:id', (req, res) => {
+    db.deleteSchedule(req.params.id);
+    scheduleBroadcast();
+    res.json({ ok: true });
+  });
+
+  // --- History & Maintenance API ---
+  app.delete('/api/history', (_req, res) => {
+    db.clearHistory();
+    scheduleBroadcast();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/storage/cleanup-temp', (_req, res) => {
+    const tmpRoot = path.join(DEFAULT_DOWNLOADS_DIR, '.tmp');
+    let removed = 0;
+    if (fs.existsSync(tmpRoot)) {
+      const activeIds = new Set(
+        db.listDownloads()
+          .filter((d) => d.status === 'downloading' || d.status === 'paused' || d.status === 'connecting' || d.status === 'queued')
+          .map((d) => d.id),
+      );
+      for (const entry of fs.readdirSync(tmpRoot)) {
+        if (!activeIds.has(entry)) {
+          fs.rmSync(path.join(tmpRoot, entry), { recursive: true, force: true });
+          removed++;
+        }
+      }
+    }
+    res.json({ ok: true, removedFolders: removed });
+  });
+
+  // --- Settings API ---
+  app.put('/api/settings', (req, res) => {
+    const patch = (req.body ?? {}) as Partial<AppSettings>;
+    const saved = db.saveSettings(patch);
+    directEngine.setEffectiveDownloadLimitKbps(saved.globalDownloadLimitKbps);
+    scheduleBroadcast();
+    res.json(saved);
+  });
+
+  app.get('/api/settings/export', (_req, res) => {
+    const data = {
+      exportedAt: new Date().toISOString(),
+      version: '1.0.0',
+      settings: db.getSettings(),
+      schedules: db.listSchedules(),
+    };
+    res.setHeader('Content-Disposition', 'attachment; filename="rjsp-settings-backup.json"');
+    res.json(data);
+  });
+
+  app.post('/api/settings/import', (req, res) => {
+    const payload = req.body as { settings?: Partial<AppSettings>; schedules?: ScheduleRule[] };
+    if (!payload || typeof payload !== 'object' || !payload.settings) {
+      res.status(400).json({ error: 'Invalid settings backup file.' });
+      return;
+    }
+    const saved = db.saveSettings(payload.settings);
+    if (Array.isArray(payload.schedules)) {
+      for (const rule of payload.schedules) {
+        if (rule.id && rule.name && rule.startTime && rule.endTime) {
+          db.upsertSchedule(rule);
+        }
+      }
+    }
+    scheduleBroadcast();
+    res.json({ ok: true, settings: saved });
+  });
+
+  // --- Windows Build Kit & Installer API ---
+  const BUILDKIT_ZIP_PATH = path.join(__dirname, 'public', 'rjsp-download-manager-v1.0-windows-buildkit.zip');
+  const BUILDKIT_META_PATH = path.join(__dirname, 'public', 'rjsp-download-manager-v1.0-windows-buildkit.json');
+
+  app.get('/api/buildkit/info', (_req, res) => {
+    try {
+      if (fs.existsSync(BUILDKIT_META_PATH)) {
+        const raw = fs.readFileSync(BUILDKIT_META_PATH, 'utf8');
+        res.json(JSON.parse(raw));
+        return;
+      }
+      // If metadata not yet generated, return basic fallback
+      const exists = fs.existsSync(BUILDKIT_ZIP_PATH);
+      const stat = exists ? fs.statSync(BUILDKIT_ZIP_PATH) : null;
+      res.json({
+        appName: 'RJSP Download Manager',
+        author: 'RJSP (Rodney Jan S. Parian)',
+        version: '1.0.0',
+        fileName: 'rjsp-download-manager-v1.0-windows-buildkit.zip',
+        fileSizeBytes: stat?.size ?? 0,
+        fileSizeFormatted: stat ? `${(stat.size / (1024 * 1024)).toFixed(1)} MB` : 'Generating...',
+        downloadUrl: '/api/buildkit/download',
+        staticUrl: '/rjsp-download-manager-v1.0-windows-buildkit.zip',
+        exists,
+      });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to read Build Kit information.' });
+    }
+  });
+
+  app.get('/api/buildkit/download', (_req, res) => {
+    if (!fs.existsSync(BUILDKIT_ZIP_PATH)) {
+      res.status(404).json({ error: 'Build Kit .zip not yet generated. Please wait or trigger generation.' });
+      return;
+    }
+    const stat = fs.statSync(BUILDKIT_ZIP_PATH);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Content-Disposition', 'attachment; filename="rjsp-download-manager-v1.0-windows-buildkit.zip"');
+    const stream = fs.createReadStream(BUILDKIT_ZIP_PATH);
+    stream.pipe(res);
+  });
+
+  app.get('/api/buildkit/base64', (_req, res) => {
+    if (!fs.existsSync(BUILDKIT_ZIP_PATH)) {
+      res.status(404).json({ error: 'Build Kit .zip not yet generated.' });
+      return;
+    }
+    const buffer = fs.readFileSync(BUILDKIT_ZIP_PATH);
+    res.json({
+      ok: true,
+      fileName: 'rjsp-download-manager-v1.0-windows-buildkit.zip',
+      fileSizeBytes: buffer.length,
+      fileSizeFormatted: `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`,
+      dataBase64: buffer.toString('base64'),
+    });
+  });
+
+  app.post('/api/buildkit/generate', async (_req, res) => {
+    try {
+      const { execSync } = await import('node:child_process');
+      execSync('python3 scripts/package-buildkit.py', { cwd: __dirname, stdio: 'inherit' });
+      if (fs.existsSync(BUILDKIT_META_PATH)) {
+        const raw = fs.readFileSync(BUILDKIT_META_PATH, 'utf8');
+        res.json({ ok: true, metadata: JSON.parse(raw) });
+      } else {
+        res.json({ ok: true });
+      }
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate Build Kit.' });
+    }
+  });
+
+  // Frontend serving (Vite dev middleware vs production dist/)
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`RJSP Download Manager server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
+  });
+
+  const cleanShutdown = () => {
+    scheduler.stop();
+    directEngine.shutdown();
+    db.close();
+    server.close(() => process.exit(0));
+  };
+
+  process.on('SIGINT', cleanShutdown);
+  process.on('SIGTERM', cleanShutdown);
+}
+
+void startServer();

@@ -1,0 +1,20 @@
+{
+  "appName": "RJSP Download Manager",
+  "author": "RJSP (Rodney Jan S. Parian)",
+  "version": "1.0.0",
+  "fileName": "rjsp-download-manager-v1.0-windows-buildkit.zip",
+  "fileSizeBytes": 2084365,
+  "fileSizeFormatted": "2.0 MB",
+  "uncompressedSizeBytes": 3058344,
+  "uncompressedSizeFormatted": "2.9 MB",
+  "fileCount": 67,
+  "sha256": "4c8df6b539db44939a2f634488e588016fa287a55f7e331f4e3ad8c7a5d70229",
+  "generatedAt": "2026-12-29T14:33:28Z",
+  "downloadUrl": "/api/buildkit/download",
+  "staticUrl": "/rjsp-download-manager-v1.0-windows-buildkit.zip",
+  "instructions": [
+    "Extract the .zip file on any Windows 10/11 (64-bit) computer.",
+    "Double-click build.bat to install required build tools and compile the native Windows application.",
+    "Your installer will be ready in dist-electron\\RJSP Download Manager-1.0.0-x64.exe."
+  ]
+}

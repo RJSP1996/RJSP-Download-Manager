@@ -1,0 +1,575 @@
+import { useState, type FormEvent } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Download,
+  HardDrive,
+  Magnet,
+  Package,
+  Pause,
+  Play,
+  RotateCcw,
+  Upload,
+} from 'lucide-react';
+import type { AppSnapshot, DownloadItem, NavSection } from '../shared/types';
+import {
+  computeOverallProgress,
+  detectLinkType,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  getProtocolLabel,
+  INTERNAL_TEST_SCHEME,
+} from '../shared/utils';
+import { isNativeDesktop } from '../lib/desktop';
+import { downloadBuildKitZip } from '../lib/api';
+import { SpeedChart } from './SpeedChart';
+
+interface DashboardViewProps {
+  snapshot: AppSnapshot;
+  onQuickAdd: (url: string) => Promise<void>;
+  onUploadTorrentFile: (file: File) => Promise<void>;
+  onOpenAddModal: () => void;
+  onPauseDownload: (id: string) => Promise<void>;
+  onResumeDownload: (id: string) => Promise<void>;
+  onRestartDownload: (id: string) => Promise<void>;
+  onPauseAll: () => Promise<void>;
+  onResumeAll: () => Promise<void>;
+  onNavigate: (section: NavSection) => void;
+  onSelectDownload: (item: DownloadItem) => void;
+}
+
+export function DashboardView({
+  snapshot,
+  onQuickAdd,
+  onUploadTorrentFile,
+  onOpenAddModal,
+  onPauseDownload,
+  onResumeDownload,
+  onRestartDownload,
+  onPauseAll,
+  onResumeAll,
+  onNavigate,
+  onSelectDownload,
+}: DashboardViewProps) {
+  const [quickUrl, setQuickUrl] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [downloadingKit, setDownloadingKit] = useState(false);
+  const [kitProgress, setKitProgress] = useState(0);
+
+  const handleDownloadBuildKit = async () => {
+    if (downloadingKit) return;
+    setDownloadingKit(true);
+    setKitProgress(0);
+    setError(null);
+    try {
+      await downloadBuildKitZip((pct) => setKitProgress(pct));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download Windows Build Kit.');
+    } finally {
+      setDownloadingKit(false);
+    }
+  };
+
+  const detected = detectLinkType(quickUrl);
+  const { stats, storage } = snapshot;
+
+  const recentItems = snapshot.downloads.slice(0, 6);
+  const storageUsedPct =
+    storage.totalBytes > 0 ? Math.min(100, Math.round((storage.usedBytes / storage.totalBytes) * 100)) : 0;
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickUrl.trim();
+    if (!trimmed) {
+      setError('Paste an HTTP, HTTPS, FTP, magnet, or .torrent link.');
+      return;
+    }
+    if (detected === 'unknown') {
+      setError('Unsupported link format. Use HTTP, HTTPS, FTP, magnet, or .torrent URLs.');
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onQuickAdd(trimmed);
+      setQuickUrl('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start download.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleFileInput = async (file: File | null) => {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.torrent')) {
+      setError('Select a valid .torrent file.');
+      return;
+    }
+    setError(null);
+    try {
+      await onUploadTorrentFile(file);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to parse .torrent file.');
+    }
+  };
+
+  const kpiCards = [
+    {
+      label: 'Active Downloads',
+      value: String(stats.activeDownloads),
+      sub: `${stats.queuedDownloads} queued`,
+      icon: Download,
+      accent: 'text-[var(--accent)]',
+      onClick: () => onNavigate('downloading'),
+    },
+    {
+      label: 'Download Speed',
+      value: formatSpeed(stats.totalDownloadBps),
+      sub: snapshot.settings.globalDownloadLimitKbps > 0
+        ? `Cap ${snapshot.settings.globalDownloadLimitKbps} KB/s`
+        : 'Uncapped',
+      icon: ArrowDown,
+      accent: 'text-[var(--accent)]',
+      onClick: () => onNavigate('downloading'),
+    },
+    {
+      label: 'Upload Speed',
+      value: formatSpeed(stats.totalUploadBps),
+      sub: `${stats.seedingTorrents} seeding`,
+      icon: ArrowUp,
+      accent: 'text-[var(--success)]',
+      onClick: () => onNavigate('seeding'),
+    },
+    {
+      label: 'Active Torrents',
+      value: String(stats.activeTorrents),
+      sub: `${snapshot.torrents.length} total`,
+      icon: Magnet,
+      accent: 'text-[var(--text-secondary)]',
+      onClick: () => onNavigate('torrents'),
+    },
+    {
+      label: 'Completed',
+      value: String(stats.completedDownloads),
+      sub: `${snapshot.history.length} in history`,
+      icon: CheckCircle2,
+      accent: 'text-[var(--success)]',
+      onClick: () => onNavigate('completed'),
+    },
+    {
+      label: 'Available Storage',
+      value: storage.available ? formatBytes(storage.freeBytes, 1) : '—',
+      sub: storage.available ? `${storageUsedPct}% used` : 'Unavailable',
+      icon: HardDrive,
+      accent: 'text-[var(--text-secondary)]',
+      onClick: () => onNavigate('settings'),
+    },
+  ];
+
+  return (
+    <div className="space-y-4 pb-5">
+      {/* Header row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--text-main)]">Dashboard</h1>
+          <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+            Direct multi-connection engine and BitTorrent session overview
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void onResumeAll()}
+            className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5 text-[var(--success)]" />
+            <span>Resume All</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void onPauseAll()}
+            className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Pause className="w-3.5 h-3.5 text-[var(--warning)]" />
+            <span>Pause All</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Windows Build Kit & Installer Download Banner - Available ONLY in Web Version */}
+      {!isNativeDesktop() && (
+        <div className="rounded-xl bg-gradient-to-r from-[var(--bg-card)] via-[var(--bg-card)] to-sky-950/20 border border-sky-500/30 p-3.5 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center shrink-0 mt-0.5">
+              <Package className={`w-5 h-5 text-sky-400 ${downloadingKit ? 'animate-bounce' : ''}`} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-semibold text-[var(--text-main)]">
+                  RJSP Download Manager v1.0
+                </span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/40">
+                  Windows Build Kit Ready (.zip)
+                </span>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  by RJSP (Rodney Jan S. Parian)
+                </span>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-2xl leading-relaxed">
+                Standalone Windows package complete with all source code, pre-compiled UI, build scripts, native assets, and <code className="px-1 py-0.5 rounded bg-black/40 text-amber-300 font-mono text-[11px]">build.bat</code>. Extract and run to generate <code className="px-1 py-0.5 rounded bg-black/40 text-emerald-400 font-mono text-[11px]">RJSP Download Manager-1.0.0-x64.exe</code>.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
+            <button
+              type="button"
+              onClick={() => void handleDownloadBuildKit()}
+              disabled={downloadingKit}
+              className="vk-btn h-8 px-3.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs flex items-center gap-2 hover:bg-sky-400 transition-colors shadow-sm disabled:opacity-60"
+            >
+              <Download className={`w-4 h-4 ${downloadingKit ? 'animate-bounce' : ''}`} />
+              <span>
+                {downloadingKit
+                  ? `Downloading ${kitProgress > 0 ? `(${kitProgress}%)` : '...'}`
+                  : 'Download Build Kit (.zip)'}
+              </span>
+              <span className="opacity-80 font-mono-tabular text-[10px]">2.0 MB</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Prominent Quick Download & Drop Zone */}
+      <section
+        aria-label="Quick download"
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragActive(true);
+        }}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragActive(false);
+          const file = e.dataTransfer.files?.[0];
+          if (file && file.name.toLowerCase().endsWith('.torrent')) {
+            void handleFileInput(file);
+            return;
+          }
+          const droppedText = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
+          if (droppedText) {
+            setQuickUrl(droppedText.trim());
+          }
+        }}
+        className={`rounded-xl bg-[var(--bg-card)] border p-4 transition-colors ${
+          dragActive ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)]'
+        }`}
+      >
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="quick-download-input" className="text-xs font-medium text-[var(--text-secondary)]">
+              Quick Download · Paste HTTP, HTTPS, FTP, Magnet link, or drop a .torrent file
+            </label>
+            {quickUrl.trim() && (
+              <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
+                Detected: {getProtocolLabel(detected)}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              id="quick-download-input"
+              type="text"
+              value={quickUrl}
+              onChange={(e) => {
+                setQuickUrl(e.target.value);
+                if (error) setError(null);
+              }}
+              placeholder="https://example.com/archive.iso or magnet:?xt=urn:btih:..."
+              className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] text-sm text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors font-mono-tabular"
+            />
+            <div className="flex items-center gap-2 shrink-0">
+              <label className="vk-btn h-9 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                <Upload className="w-3.5 h-3.5" />
+                <span>.torrent</span>
+                <input
+                  type="file"
+                  accept=".torrent"
+                  className="sr-only"
+                  onChange={(e) => {
+                    void handleFileInput(e.target.files?.[0] ?? null);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="vk-btn h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap hover:brightness-110 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 stroke-[2.5]" />
+                <span>{submitting ? 'Starting…' : detected === 'magnet' ? 'Add Torrent' : 'Download'}</span>
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <p className="text-xs text-[var(--error)]" role="alert">
+              {error}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-[11px] text-[var(--text-muted)]">
+            <span>Verify multi-connection engine locally:</span>
+            <button
+              type="button"
+              onClick={() => void onQuickAdd(`${INTERNAL_TEST_SCHEME}vektor-sample-12mb.bin?mb=12&speed=3`)}
+              className="vk-btn text-[var(--accent)] hover:underline font-medium"
+            >
+              12 MB Segmented Test
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => void onQuickAdd(`${INTERNAL_TEST_SCHEME}vektor-sample-32mb.bin?mb=32&speed=6`)}
+              className="vk-btn text-[var(--accent)] hover:underline font-medium"
+            >
+              32 MB High-Speed Test
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={onOpenAddModal}
+              className="vk-btn text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:underline"
+            >
+              Advanced Options (Checksum / Schedule)
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* KPI Strip */}
+      <section aria-label="Transfer statistics" className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        {kpiCards.map((card) => {
+          const Icon = card.icon;
+          return (
+            <button
+              key={card.label}
+              type="button"
+              onClick={card.onClick}
+              className="vk-btn text-left rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-[var(--border)] p-3.5 flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                <span className="truncate">{card.label}</span>
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${card.accent}`} />
+              </div>
+              <div className="text-lg font-semibold font-mono-tabular text-[var(--text-main)] leading-none truncate">
+                {card.value}
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] font-mono-tabular truncate">
+                {card.sub}
+              </div>
+            </button>
+          );
+        })}
+      </section>
+
+      {/* Main Split: Live Speed Graph + Storage & Engine Health */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-stretch">
+        <section className="xl:col-span-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col">
+          <div className="flex items-center justify-between mb-2">
+            <h2 className="text-sm font-semibold text-[var(--text-main)]">Current Network Activity</h2>
+            <span className="text-[11px] text-[var(--text-muted)] font-mono-tabular">
+              {snapshot.settings.lowResourceMode ? 'Low-resource polling' : 'Real-time SSE stream'}
+            </span>
+          </div>
+          <div className="flex-1 flex flex-col justify-center">
+            <SpeedChart samples={snapshot.speedHistory} height={138} />
+          </div>
+        </section>
+
+        <section className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col justify-between gap-3">
+          <div className="space-y-2.5">
+            <h2 className="text-sm font-semibold text-[var(--text-main)]">Storage & Runtime</h2>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[var(--text-secondary)]">Destination volume</span>
+                <span className="font-mono-tabular text-[var(--text-main)]">
+                  {storage.available ? `${formatBytes(storage.freeBytes)} free` : '—'}
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-[var(--bg-secondary)] overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-300"
+                  style={{
+                    width: `${storageUsedPct}%`,
+                    backgroundColor: storageUsedPct > 90 ? 'var(--error)' : 'var(--accent)',
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] font-mono-tabular truncate" title={storage.downloadDir}>
+                {storage.downloadDir}
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-[var(--border-subtle)] pt-2.5 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+            <div>
+              <div className="text-[11px] text-[var(--text-muted)]">Environment</div>
+              <div className="font-medium text-[var(--text-main)] mt-0.5">
+                {snapshot.runtime.mode === 'electron-native' ? 'Windows Desktop' : 'Web Preview'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-[var(--text-muted)]">Database</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">SQLite WAL</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-[var(--text-muted)]">Memory (RSS)</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                {formatBytes(snapshot.runtime.memoryRssBytes, 0)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-[var(--text-muted)]">Max Connections</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                {snapshot.settings.defaultConnectionsPerDownload} / file
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Recent Transfers */}
+      <section className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+          <h2 className="text-sm font-semibold text-[var(--text-main)]">Recent Direct Transfers</h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('all')}
+            className="vk-btn text-xs text-[var(--accent)] hover:underline font-medium"
+          >
+            View All ({snapshot.downloads.length})
+          </button>
+        </div>
+
+        {recentItems.length === 0 ? (
+          <div className="px-6 py-6 text-center space-y-2.5">
+            <p className="text-sm font-medium text-[var(--text-main)]">No downloads yet</p>
+            <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
+              Paste any HTTP/HTTPS URL or magnet link above, drop a .torrent file, or launch a local segmented test to verify parallel disk writes and SHA-256 integrity checking.
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void onQuickAdd(`${INTERNAL_TEST_SCHEME}vektor-sample-12mb.bin?mb=12&speed=3`)}
+                className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs hover:brightness-110"
+              >
+                Run 12 MB Segmented Test
+              </button>
+              <button
+                type="button"
+                onClick={onOpenAddModal}
+                className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+              >
+                Add URL / Magnet
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {recentItems.map((item) => {
+              const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
+              const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => onSelectDownload(item)}
+                  className="px-4 py-3 flex items-center gap-4 hover:bg-[var(--bg-hover)]/45 transition-colors cursor-pointer"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[13px] font-medium text-[var(--text-main)] truncate">
+                        {item.filename}
+                      </span>
+                      <span className="text-xs font-mono-tabular text-[var(--text-secondary)] shrink-0">
+                        {pct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-[var(--bg-secondary)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-200"
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor:
+                            item.status === 'completed'
+                              ? 'var(--success)'
+                              : item.status === 'failed' || item.status === 'cancelled'
+                              ? 'var(--error)'
+                              : item.status === 'paused'
+                              ? 'var(--warning)'
+                              : 'var(--accent)',
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)] font-mono-tabular">
+                      <span className="capitalize text-[var(--text-secondary)]">{item.status}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{getProtocolLabel(item.protocol)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{formatBytes(item.downloadedBytes)} / {item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{isActive ? formatSpeed(item.speedBps) : formatEta(item.etaSeconds)}</span>
+                      {item.activeConnections > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{item.activeConnections}/{item.connections} conns</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    {isActive ? (
+                      <button
+                        type="button"
+                        onClick={() => void onPauseDownload(item.id)}
+                        aria-label={`Pause ${item.filename}`}
+                        className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
+                      >
+                        <Pause className="w-3.5 h-3.5" />
+                      </button>
+                    ) : item.status === 'paused' || item.status === 'queued' || item.status === 'failed' ? (
+                      <button
+                        type="button"
+                        onClick={() => void onResumeDownload(item.id)}
+                        aria-label={`Resume ${item.filename}`}
+                        className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void onRestartDownload(item.id)}
+                        aria-label={`Restart ${item.filename}`}
+                        className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Vektor</title>
+    <style>
+      body { width: 260px; margin: 0; padding: 12px; font-family: "Segoe UI", sans-serif; background: #17191d; color: #f3f4f6; }
+      input { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid #343a43; background: #202329; color: #f3f4f6; font-size: 12px; margin-bottom: 8px; }
+      button { width: 100%; padding: 7px 10px; border: 0; border-radius: 6px; background: #38bdf8; color: #08121a; font-weight: 600; font-size: 12px; cursor: pointer; }
+      #status { margin-top: 8px; font-size: 11px; color: #9ca3af; }
+    </style>
+  </head>
+  <body>
+    <input id="url" type="text" placeholder="Paste HTTP/HTTPS or magnet link" />
+    <button id="send" type="button">Send to Vektor</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

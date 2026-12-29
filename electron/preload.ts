@@ -1,0 +1,22 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+contextBridge.exposeInMainWorld('vektorDesktop', {
+  isNative: true,
+  platform: process.platform,
+  minimize: () => ipcRenderer.invoke('window:minimize'),
+  maximizeOrRestore: () => ipcRenderer.invoke('window:maximize-or-restore'),
+  isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+  close: () => ipcRenderer.invoke('window:close'),
+  onWindowStateChange: (cb: (state: { maximized: boolean }) => void) => {
+    const listener = (_evt: unknown, state: { maximized: boolean }) => cb(state);
+    ipcRenderer.on('window:state', listener);
+    return () => ipcRenderer.removeListener('window:state', listener);
+  },
+  selectFolder: (defaultPath?: string) => ipcRenderer.invoke('dialog:select-folder', defaultPath),
+  openPath: (targetPath: string) => ipcRenderer.invoke('shell:open-path', targetPath),
+  showItemInFolder: (targetPath: string) => ipcRenderer.invoke('shell:show-in-folder', targetPath),
+  showNotification: (title: string, body: string) => ipcRenderer.invoke('notify:show', title, body),
+  setAutoStart: (enabled: boolean) => ipcRenderer.invoke('autostart:set', enabled),
+  readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
+  getVersion: () => ipcRenderer.invoke('app:get-version'),
+});

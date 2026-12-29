@@ -1,0 +1,6 @@
+{
+  "name": "Vektor Download Manager",
+  "description": "High-performance hybrid desktop download manager combining multi-connection HTTP/HTTPS/FTP acceleration with native BitTorrent downloading and seeding.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

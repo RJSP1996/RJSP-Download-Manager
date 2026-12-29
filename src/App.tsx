@@ -1,0 +1,663 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  AppSettings,
+  AppSnapshot,
+  DownloadCategory,
+  DownloadItem,
+  FilePriority,
+  NavSection,
+  ScheduleRule,
+  TorrentItem,
+} from './shared/types';
+import { detectLinkType } from './shared/utils';
+import { api } from './lib/api';
+import { desktopNotify, desktopShowInFolder } from './lib/desktop';
+import { TitleBar } from './components/TitleBar';
+import { Sidebar } from './components/Sidebar';
+import { DashboardView } from './components/DashboardView';
+import { DownloadsTableView } from './components/DownloadsTableView';
+import { DownloadDetailDrawer } from './components/DownloadDetailDrawer';
+import { TorrentsView } from './components/TorrentsView';
+import { SchedulerView } from './components/SchedulerView';
+import { CategoriesView } from './components/CategoriesView';
+import { HistoryView } from './components/HistoryView';
+import { SettingsView } from './components/SettingsView';
+import { AddDownloadModal } from './components/AddDownloadModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { ToastContainer, type ToastItem } from './components/ToastContainer';
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
+  const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedDownloadId, setSelectedDownloadId] = useState<string | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    title: string;
+    description: string;
+    confirmLabel: string;
+    showDeleteFileOption: boolean;
+    onConfirm: (deleteFile: boolean) => void;
+  }>({
+    open: false,
+    title: '',
+    description: '',
+    confirmLabel: 'Confirm',
+    showDeleteFileOption: false,
+    onConfirm: () => {},
+  });
+
+  const completedIdsRef = useRef<Set<string>>(new Set());
+  const firstSnapshotRef = useRef(true);
+
+  const notify = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  const refreshSnapshot = useCallback(async () => {
+    try {
+      const next = await api.getSnapshot();
+      setSnapshot(next);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to connect to Vektor engine.');
+    }
+  }, []);
+
+  // Subscribe to SSE telemetry stream with fallback reconnect
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let closed = false;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource('/api/events');
+      es.onmessage = (event) => {
+        try {
+          const next = JSON.parse(event.data) as AppSnapshot;
+          // Fire real completion notifications once per download
+          if (firstSnapshotRef.current) {
+            firstSnapshotRef.current = false;
+            completedIdsRef.current = new Set(
+              next.downloads.filter((d) => d.status === 'completed').map((d) => d.id),
+            );
+          } else {
+            for (const d of next.downloads) {
+              if (d.status === 'completed' && !completedIdsRef.current.has(d.id)) {
+                completedIdsRef.current.add(d.id);
+                if (next.settings.notificationsEnabled) {
+                  notify(`Completed: ${d.filename}`, 'success');
+                  void desktopNotify('Download Completed', d.filename);
+                }
+              }
+            }
+          }
+          setSnapshot(next);
+          setLoadError(null);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+      es.onerror = () => {
+        es?.close();
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    void refreshSnapshot();
+    connect();
+
+    return () => {
+      closed = true;
+      es?.close();
+      if (retryTimer) window.clearTimeout(retryTimer);
+    };
+  }, [notify, refreshSnapshot]);
+
+  // Apply theme & accent attributes on <html>
+  useEffect(() => {
+    const theme = snapshot?.settings.theme ?? 'charcoal';
+    const accent = snapshot?.settings.accent ?? 'sky';
+    const html = document.documentElement;
+    html.setAttribute('data-theme', theme);
+    html.setAttribute('data-accent', accent);
+    if (theme === 'light') {
+      html.classList.remove('dark');
+    } else {
+      html.classList.add('dark');
+    }
+  }, [snapshot?.settings.theme, snapshot?.settings.accent]);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setAddModalOpen(true);
+      } else if (e.key === 'Escape') {
+        setAddModalOpen(false);
+        setSelectedDownloadId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleQuickAdd = async (url: string) => {
+    const proto = detectLinkType(url);
+    if (proto === 'magnet') {
+      await api.addMagnet(url);
+      notify('Magnet link added to Torrents.', 'success');
+      setActiveNav('torrents');
+    } else {
+      const added = await api.addDownload({ url });
+      notify(`Started: ${added.filename}`, 'success');
+    }
+  };
+
+  const handleUploadTorrent = async (file: File) => {
+    const b64 = await fileToBase64(file);
+    const added = await api.uploadTorrent(b64);
+    notify(`Parsed torrent: ${added.name}`, 'success');
+    setActiveNav('torrents');
+  };
+
+  const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+    const saved = await api.saveSettings(patch);
+    setSnapshot((prev) => (prev ? { ...prev, settings: saved } : prev));
+  };
+
+  const handleToggleSpeedLimit = async () => {
+    if (!snapshot) return;
+    const next = snapshot.settings.globalDownloadLimitKbps > 0 ? 0 : 2048;
+    await handleUpdateSettings({ globalDownloadLimitKbps: next });
+    notify(next > 0 ? 'Global speed limit set to 2 MB/s.' : 'Global speed limit removed.', 'info');
+  };
+
+  const handleRemoveDownloadRequest = (item: DownloadItem) => {
+    if (!snapshot?.settings.confirmBeforeDelete) {
+      void api.removeDownload(item.id, false).then(() => {
+        if (selectedDownloadId === item.id) setSelectedDownloadId(null);
+        notify(`Removed ${item.filename}.`, 'info');
+      });
+      return;
+    }
+    setConfirmState({
+      open: true,
+      title: 'Remove Download',
+      description: `Remove "${item.filename}" from your download list?`,
+      confirmLabel: 'Remove',
+      showDeleteFileOption: true,
+      onConfirm: (deleteFile) => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        void api.removeDownload(item.id, deleteFile).then(() => {
+          if (selectedDownloadId === item.id) setSelectedDownloadId(null);
+          notify(deleteFile ? `Deleted ${item.filename} from disk.` : `Removed ${item.filename}.`, 'info');
+        });
+      },
+    });
+  };
+
+  const handleRemoveTorrentRequest = (item: TorrentItem) => {
+    setConfirmState({
+      open: true,
+      title: 'Remove Torrent',
+      description: `Remove "${item.name}" from your torrent session?`,
+      confirmLabel: 'Remove',
+      showDeleteFileOption: true,
+      onConfirm: (deleteFiles) => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        void api.removeTorrent(item.id, deleteFiles).then(() => {
+          notify(`Removed torrent ${item.name}.`, 'info');
+        });
+      },
+    });
+  };
+
+  const handleClearHistory = () => {
+    setConfirmState({
+      open: true,
+      title: 'Clear History',
+      description: 'Delete all transfer history entries from the SQLite database? Downloaded files will remain untouched.',
+      confirmLabel: 'Clear All',
+      showDeleteFileOption: false,
+      onConfirm: () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        void api.clearHistory().then(() => notify('Transfer history cleared.', 'info'));
+      },
+    });
+  };
+
+  const handleRevealFolder = async (item: DownloadItem) => {
+    const res = await desktopShowInFolder(`${item.destinationDir}/${item.filename}`);
+    if (!res.ok) notify(res.error ?? 'Folder reveal is available in the Windows desktop build.', 'info');
+  };
+
+  const handleSaveSchedule = async (rule: ScheduleRule) => {
+    await api.saveSchedule(rule);
+    notify(`Saved schedule "${rule.name}".`, 'success');
+  };
+
+  const filteredDownloads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = snapshot?.downloads ?? [];
+    return list.filter((d) => {
+      if (categoryFilter && activeNav === 'all' && d.category !== categoryFilter) return false;
+      if (q && !d.filename.toLowerCase().includes(q) && !d.url.toLowerCase().includes(q) && !d.category.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [snapshot?.downloads, searchQuery, categoryFilter, activeNav]);
+
+  const filteredTorrents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = snapshot?.torrents ?? [];
+    return list.filter((t) => !q || t.name.toLowerCase().includes(q) || t.infoHash.toLowerCase().includes(q));
+  }, [snapshot?.torrents, searchQuery]);
+
+  const filteredHistory = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = snapshot?.history ?? [];
+    return list.filter((h) => !q || h.name.toLowerCase().includes(q) || h.category.toLowerCase().includes(q));
+  }, [snapshot?.history, searchQuery]);
+
+  const selectedDownload = useMemo(
+    () => snapshot?.downloads.find((d) => d.id === selectedDownloadId) ?? null,
+    [snapshot?.downloads, selectedDownloadId],
+  );
+
+  // Loading & Error Shell
+  if (!snapshot) {
+    return (
+      <div className="h-screen w-screen bg-[var(--bg-main)] text-[var(--text-main)] flex flex-col items-center justify-center gap-3 p-6 text-center">
+        <img src="/app-icon.png" alt="Vektor" className="w-12 h-12 rounded-xl" />
+        <h1 className="text-sm font-semibold">Vektor Download Manager</h1>
+        {loadError ? (
+          <div className="space-y-2 max-w-sm">
+            <p className="text-xs text-[var(--error)]">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => void refreshSnapshot()}
+              className="vk-btn h-8 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] text-xs font-semibold"
+            >
+              Retry Connection
+            </button>
+          </div>
+        ) : (
+          <p className="text-xs text-[var(--text-secondary)]">Starting local download engine…</p>
+        )}
+      </div>
+    );
+  }
+
+  const sidebarCounts = {
+    all: snapshot.downloads.length,
+    downloading: snapshot.stats.activeDownloads,
+    completed: snapshot.stats.completedDownloads,
+    paused: snapshot.stats.pausedDownloads,
+    failed: snapshot.stats.failedDownloads,
+    torrents: snapshot.torrents.length,
+    seeding: snapshot.stats.seedingTorrents,
+    queue: snapshot.stats.queuedDownloads,
+    scheduled: snapshot.stats.scheduledDownloads,
+  };
+
+  const renderMainContent = () => {
+    switch (activeNav) {
+      case 'dashboard':
+        return (
+          <DashboardView
+            snapshot={snapshot}
+            onQuickAdd={handleQuickAdd}
+            onUploadTorrentFile={handleUploadTorrent}
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onPauseDownload={(id) => api.pauseDownload(id).then(() => {})}
+            onResumeDownload={(id) => api.resumeDownload(id).then(() => {})}
+            onRestartDownload={(id) => api.restartDownload(id).then(() => {})}
+            onPauseAll={() => api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
+            onResumeAll={() => api.resumeAll().then(() => notify('Resumed queued & paused transfers.', 'info'))}
+            onNavigate={(sec) => {
+              setCategoryFilter(null);
+              setActiveNav(sec);
+            }}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+          />
+        );
+
+      case 'all':
+        return (
+          <DownloadsTableView
+            title={categoryFilter ? `Downloads · ${categoryFilter}` : 'All Downloads'}
+            subtitle={categoryFilter ? `Filtered by ${categoryFilter} category` : 'All direct HTTP, HTTPS, FTP, and local test transfers'}
+            items={filteredDownloads}
+            density={snapshot.settings.density}
+            emptyTitle="No downloads found"
+            emptySubtitle="Add a new download URL or adjust your search filter."
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onCancel={(id) => api.cancelDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveRequest={handleRemoveDownloadRequest}
+            onBulkAction={(ids, action) =>
+              api.bulkDownloads(ids, action).then(() => notify(`Applied "${action}" to ${ids.length} item(s).`, 'info'))
+            }
+            onRevealFolder={handleRevealFolder}
+          />
+        );
+
+      case 'downloading':
+        return (
+          <DownloadsTableView
+            title="Downloading"
+            subtitle="Active multi-connection transfers currently writing to disk"
+            items={filteredDownloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying')}
+            density={snapshot.settings.density}
+            emptyTitle="No active downloads"
+            emptySubtitle="Start a URL download or run a segmented test from the Dashboard."
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onCancel={(id) => api.cancelDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveRequest={handleRemoveDownloadRequest}
+            onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onRevealFolder={handleRevealFolder}
+          />
+        );
+
+      case 'completed':
+        return (
+          <DownloadsTableView
+            title="Completed"
+            subtitle="Finished files verified and assembled on disk"
+            items={filteredDownloads.filter((d) => d.status === 'completed')}
+            density={snapshot.settings.density}
+            emptyTitle="No completed downloads yet"
+            emptySubtitle="Finished downloads with SHA-256 verification appear here."
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onCancel={(id) => api.cancelDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveRequest={handleRemoveDownloadRequest}
+            onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onRevealFolder={handleRevealFolder}
+          />
+        );
+
+      case 'paused':
+        return (
+          <DownloadsTableView
+            title="Paused"
+            subtitle="Suspended downloads preserving byte-range progress for exact resumption"
+            items={filteredDownloads.filter((d) => d.status === 'paused')}
+            density={snapshot.settings.density}
+            emptyTitle="No paused downloads"
+            emptySubtitle="Pause any active download to keep its segment offsets saved in SQLite."
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onCancel={(id) => api.cancelDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveRequest={handleRemoveDownloadRequest}
+            onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onRevealFolder={handleRevealFolder}
+          />
+        );
+
+      case 'failed':
+        return (
+          <DownloadsTableView
+            title="Failed"
+            subtitle="Interrupted, cancelled, or checksum-mismatched downloads"
+            items={filteredDownloads.filter((d) => d.status === 'failed' || d.status === 'cancelled')}
+            density={snapshot.settings.density}
+            emptyTitle="No failed downloads"
+            emptySubtitle="Downloads that encounter errors after automatic retries will be listed here."
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onCancel={(id) => api.cancelDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveRequest={handleRemoveDownloadRequest}
+            onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onRevealFolder={handleRevealFolder}
+          />
+        );
+
+      case 'queue':
+        return (
+          <DownloadsTableView
+            title="Download Queue"
+            subtitle={`Queued transfers respecting max ${snapshot.settings.maxSimultaneousDownloads} simultaneous downloads`}
+            items={filteredDownloads.filter((d) => d.status === 'queued' || d.status === 'scheduled')}
+            density={snapshot.settings.density}
+            emptyTitle="Queue is empty"
+            emptySubtitle="Downloads waiting for concurrency slots appear here in priority order."
+            onOpenAddModal={() => setAddModalOpen(true)}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onCancel={(id) => api.cancelDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveRequest={handleRemoveDownloadRequest}
+            onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onRevealFolder={handleRevealFolder}
+          />
+        );
+
+      case 'torrents':
+        return (
+          <TorrentsView
+            title="Torrents"
+            torrents={filteredTorrents}
+            globalSpeedHistory={snapshot.speedHistory}
+            engineNote={snapshot.runtime.torrentEngineNote}
+            onAddMagnet={(uri) => api.addMagnet(uri).then(() => notify('Magnet link parsed and added.', 'success'))}
+            onUploadTorrent={handleUploadTorrent}
+            onPause={(id) => api.pauseTorrent(id).then(() => {})}
+            onResume={(id) => api.resumeTorrent(id).then(() => {})}
+            onAnnounce={(id) => api.announceTorrent(id).then(() => notify('Re-announcing trackers…', 'info'))}
+            onSetSequential={(id, seq) => api.setTorrentSequential(id, seq).then(() => {})}
+            onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => notify('Seeding policy updated.', 'success'))}
+            onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
+            onAddTracker={(id, url) => api.addTorrentTracker(id, url).then(() => notify('Tracker added.', 'success'))}
+            onRemove={handleRemoveTorrentRequest}
+          />
+        );
+
+      case 'seeding':
+        return (
+          <TorrentsView
+            title="Seeding"
+            torrents={filteredTorrents.filter((t) => t.status === 'seeding')}
+            globalSpeedHistory={snapshot.speedHistory}
+            engineNote={snapshot.runtime.torrentEngineNote}
+            onAddMagnet={(uri) => api.addMagnet(uri).then(() => notify('Magnet link parsed and added.', 'success'))}
+            onUploadTorrent={handleUploadTorrent}
+            onPause={(id) => api.pauseTorrent(id).then(() => {})}
+            onResume={(id) => api.resumeTorrent(id).then(() => {})}
+            onAnnounce={(id) => api.announceTorrent(id).then(() => {})}
+            onSetSequential={(id, seq) => api.setTorrentSequential(id, seq).then(() => {})}
+            onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => {})}
+            onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
+            onAddTracker={(id, url) => api.addTorrentTracker(id, url).then(() => {})}
+            onRemove={handleRemoveTorrentRequest}
+          />
+        );
+
+      case 'scheduled':
+        return (
+          <SchedulerView
+            schedules={snapshot.schedules}
+            scheduledDownloads={snapshot.downloads.filter((d) => d.status === 'scheduled')}
+            onSaveRule={handleSaveSchedule}
+            onDeleteRule={(id) => api.deleteSchedule(id).then(() => notify('Schedule rule deleted.', 'info'))}
+            onStartDownloadNow={(id) => api.resumeDownload(id).then(() => notify('Download started immediately.', 'info'))}
+          />
+        );
+
+      case 'categories':
+        return (
+          <CategoriesView
+            downloads={snapshot.downloads}
+            torrents={snapshot.torrents}
+            baseDir={snapshot.settings.defaultDownloadDir}
+            categoryFoldersEnabled={snapshot.settings.categoryFoldersEnabled}
+            onSelectCategory={(cat) => {
+              if (cat === 'Torrents') {
+                setCategoryFilter(null);
+                setActiveNav('torrents');
+              } else {
+                setCategoryFilter(cat);
+                setActiveNav('all');
+              }
+            }}
+          />
+        );
+
+      case 'history':
+        return <HistoryView entries={filteredHistory} onClearHistory={handleClearHistory} />;
+
+      case 'settings':
+        return (
+          <SettingsView
+            settings={snapshot.settings}
+            runtime={snapshot.runtime}
+            onUpdate={handleUpdateSettings}
+            onCleanupTemp={async () => {
+              const res = await api.cleanupTemp();
+              notify(`Removed ${res.removedFolders} orphaned temporary folder(s).`, 'success');
+            }}
+            onNotify={notify}
+          />
+        );
+    }
+  };
+
+  return (
+    <div
+      className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-main)] text-[var(--text-main)]"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        const file = e.dataTransfer.files?.[0];
+        if (file && file.name.toLowerCase().endsWith('.torrent')) {
+          e.preventDefault();
+          void handleUploadTorrent(file).catch((err) =>
+            notify(err instanceof Error ? err.message : 'Failed to parse .torrent file.', 'error'),
+          );
+        }
+      }}
+    >
+      <TitleBar
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        totalDownBps={snapshot.stats.totalDownloadBps}
+        totalUpBps={snapshot.stats.totalUploadBps}
+        speedLimitKbps={snapshot.settings.globalDownloadLimitKbps}
+        onToggleSpeedLimit={() => void handleToggleSpeedLimit()}
+        onOpenAddModal={() => setAddModalOpen(true)}
+        onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
+        onNotifyPreviewWindowAction={(msg) => notify(msg, 'info')}
+      />
+
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <Sidebar
+          active={activeNav}
+          onSelect={(sec) => {
+            setCategoryFilter(null);
+            setActiveNav(sec);
+          }}
+          counts={sidebarCounts}
+          lowResourceMode={snapshot.settings.lowResourceMode}
+          onToggleLowResource={() =>
+            void handleUpdateSettings({ lowResourceMode: !snapshot.settings.lowResourceMode }).then(() =>
+              notify(
+                snapshot.settings.lowResourceMode ? 'Low Resource Mode disabled.' : 'Low Resource Mode enabled.',
+                'info',
+              ),
+            )
+          }
+          mobileOpen={mobileNavOpen}
+          onCloseMobile={() => setMobileNavOpen(false)}
+        />
+
+        <main className="flex-1 min-w-0 h-full overflow-y-auto px-5 py-5 bg-[var(--bg-main)]">
+          {renderMainContent()}
+        </main>
+      </div>
+
+      <DownloadDetailDrawer
+        item={selectedDownload}
+        onClose={() => setSelectedDownloadId(null)}
+        onPause={(id) => api.pauseDownload(id).then(() => {})}
+        onResume={(id) => api.resumeDownload(id).then(() => {})}
+        onRestart={(id) => api.restartDownload(id).then(() => {})}
+        onRevealFolder={handleRevealFolder}
+      />
+
+      <AddDownloadModal
+        open={addModalOpen}
+        defaultConnections={snapshot.settings.defaultConnectionsPerDownload}
+        onClose={() => setAddModalOpen(false)}
+        onAddDirect={async (payload) => {
+          const item = await api.addDownload(payload);
+          notify(payload.startImmediately ? `Started: ${item.filename}` : `Scheduled: ${item.filename}`, 'success');
+        }}
+        onAddMagnet={async (uri, sequential) => {
+          await api.addMagnet(uri, { sequential });
+          notify('Magnet link added to Torrents.', 'success');
+          setActiveNav('torrents');
+        }}
+        onUploadTorrent={handleUploadTorrent}
+      />
+
+      <ConfirmDialog
+        open={confirmState.open}
+        title={confirmState.title}
+        description={confirmState.description}
+        confirmLabel={confirmState.confirmLabel}
+        showDeleteFileOption={confirmState.showDeleteFileOption}
+        onCancel={() => setConfirmState((s) => ({ ...s, open: false }))}
+        onConfirm={confirmState.onConfirm}
+      />
+
+      <ToastContainer
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+    </div>
+  );
+}

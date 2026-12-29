@@ -1,0 +1,301 @@
+import type { DownloadCategory, DownloadItem, LinkType } from './types';
+
+export const INTERNAL_TEST_SCHEME = 'vektor-test://';
+
+export interface ParsedMagnet {
+  infoHash: string;
+  name: string;
+  trackers: string[];
+  exactLength: number | null;
+}
+
+const EXTENSION_CATEGORY_MAP: Record<string, DownloadCategory> = {
+  // Documents
+  pdf: 'Documents', doc: 'Documents', docx: 'Documents', xls: 'Documents', xlsx: 'Documents',
+  ppt: 'Documents', pptx: 'Documents', txt: 'Documents', md: 'Documents', csv: 'Documents',
+  rtf: 'Documents', epub: 'Documents', odt: 'Documents', json: 'Documents', xml: 'Documents',
+  // Compressed
+  zip: 'Compressed', rar: 'Compressed', '7z': 'Compressed', tar: 'Compressed', gz: 'Compressed',
+  bz2: 'Compressed', xz: 'Compressed', tgz: 'Compressed', zst: 'Compressed', iso: 'Compressed',
+  img: 'Compressed',
+  // Videos
+  mp4: 'Videos', mkv: 'Videos', avi: 'Videos', mov: 'Videos', wmv: 'Videos', flv: 'Videos',
+  webm: 'Videos', m4v: 'Videos', mpg: 'Videos', mpeg: 'Videos', ts: 'Videos',
+  // Audio
+  mp3: 'Audio', flac: 'Audio', wav: 'Audio', aac: 'Audio', ogg: 'Audio', m4a: 'Audio',
+  opus: 'Audio', wma: 'Audio', aiff: 'Audio',
+  // Programs
+  exe: 'Programs', msi: 'Programs', dmg: 'Programs', pkg: 'Programs', deb: 'Programs',
+  rpm: 'Programs', appimage: 'Programs', apk: 'Programs', bat: 'Programs', cmd: 'Programs',
+  ps1: 'Programs', sh: 'Programs', bin: 'Programs', dll: 'Programs',
+  // Images
+  png: 'Images', jpg: 'Images', jpeg: 'Images', gif: 'Images', webp: 'Images', svg: 'Images',
+  bmp: 'Images', ico: 'Images', tif: 'Images', tiff: 'Images', avif: 'Images', psd: 'Images',
+  // Torrents
+  torrent: 'Torrents',
+};
+
+export function detectLinkType(rawInput: string): LinkType {
+  const input = rawInput.trim();
+  if (!input) return 'unknown';
+  if (input.toLowerCase().startsWith(INTERNAL_TEST_SCHEME)) return 'internal-test';
+  if (input.toLowerCase().startsWith('magnet:?')) return 'magnet';
+
+  try {
+    const parsed = new URL(input);
+    const protocol = parsed.protocol.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+
+    if (protocol === 'ftp:') return 'ftp';
+    if (protocol === 'http:' || protocol === 'https:') {
+      if (pathname.endsWith('.torrent')) return 'torrent';
+      return protocol === 'https:' ? 'https' : 'http';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function validateDownloadUrl(rawInput: string): { valid: boolean; reason?: string; protocol: LinkType } {
+  const input = rawInput.trim();
+  if (!input) {
+    return { valid: false, reason: 'Enter a download URL or magnet link.', protocol: 'unknown' };
+  }
+  const protocol = detectLinkType(input);
+  if (protocol === 'internal-test') {
+    return { valid: true, protocol };
+  }
+  if (protocol === 'magnet') {
+    const magnet = parseMagnetUri(input);
+    if (!magnet) {
+      return { valid: false, reason: 'Invalid magnet URI: missing valid btih info hash.', protocol };
+    }
+    return { valid: true, protocol };
+  }
+  if (protocol === 'http' || protocol === 'https' || protocol === 'torrent' || protocol === 'ftp') {
+    return { valid: true, protocol };
+  }
+  return {
+    valid: false,
+    reason: 'Unsupported link format. Use HTTP, HTTPS, FTP, .torrent URL, or magnet link.',
+    protocol: 'unknown',
+  };
+}
+
+export function parseMagnetUri(rawUri: string): ParsedMagnet | null {
+  const uri = rawUri.trim();
+  if (!uri.toLowerCase().startsWith('magnet:?')) return null;
+
+  const queryString = uri.slice('magnet:?'.length);
+  const params = new URLSearchParams(queryString);
+  const xts = params.getAll('xt');
+  let infoHash = '';
+
+  for (const xt of xts) {
+    const match = xt.match(/^urn:btih:([a-fA-F0-9]{40}|[A-Za-z2-7]{32})$/i);
+    if (match) {
+      const rawHash = match[1];
+      infoHash = rawHash.length === 40 ? rawHash.toLowerCase() : base32ToHex(rawHash);
+      break;
+    }
+  }
+
+  if (!infoHash) return null;
+
+  const name = params.get('dn')?.trim() || `Torrent-${infoHash.slice(0, 8)}`;
+  const trackers = Array.from(
+    new Set(
+      params
+        .getAll('tr')
+        .map((t) => t.trim())
+        .filter((t) => /^(udp|http|https|ws|wss):\/\//i.test(t)),
+    ),
+  );
+  const xlRaw = params.get('xl');
+  const exactLength = xlRaw && /^\d+$/.test(xlRaw) ? Number(xlRaw) : null;
+
+  return { infoHash, name, trackers, exactLength };
+}
+
+function base32ToHex(base32: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const cleaned = base32.toUpperCase().replace(/=+$/, '');
+  let bits = '';
+  for (const ch of cleaned) {
+    const val = alphabet.indexOf(ch);
+    if (val === -1) return cleaned.toLowerCase();
+    bits += val.toString(2).padStart(5, '0');
+  }
+  let hex = '';
+  for (let i = 0; i + 4 <= bits.length; i += 4) {
+    hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+  }
+  return hex.slice(0, 40).toLowerCase();
+}
+
+export function sanitizeFilename(rawName: string, fallback = 'download.bin'): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return fallback;
+
+  // Strip directory components from both POSIX and Windows separators
+  const base = trimmed.split(/[\\/]/).pop() ?? fallback;
+
+  // Remove control characters, null bytes, and Windows-illegal characters
+  const cleaned = base
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, '_')
+    .replace(/^\.+/, '')
+    .replace(/\.+$/, '')
+    .trim();
+
+  if (!cleaned) return fallback;
+
+  // Guard against Windows reserved device names
+  const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+  const safe = reserved.test(cleaned) ? `_${cleaned}` : cleaned;
+
+  return safe.slice(0, 200);
+}
+
+export function extractFilenameFromUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.toLowerCase().startsWith(INTERNAL_TEST_SCHEME)) {
+    const name = trimmed.slice(INTERNAL_TEST_SCHEME.length).split('?')[0];
+    return sanitizeFilename(name || 'vektor-speedtest-16mb.bin');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const segment = parsed.pathname.split('/').filter(Boolean).pop();
+    if (!segment) return 'download.bin';
+    return sanitizeFilename(decodeURIComponent(segment));
+  } catch {
+    return 'download.bin';
+  }
+}
+
+export function categorizeFile(filename: string): DownloadCategory {
+  const base = filename.toLowerCase().trim();
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx === -1 || dotIdx === base.length - 1) return 'Other';
+  const ext = base.slice(dotIdx + 1);
+  return EXTENSION_CATEGORY_MAP[ext] ?? 'Other';
+}
+
+export function formatBytes(bytes: number, decimals = 1): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const k = 1024;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), units.length - 1);
+  const val = bytes / Math.pow(k, i);
+  const fixed = i === 0 ? 0 : decimals;
+  return `${val.toFixed(fixed)} ${units[i]}`;
+}
+
+export function formatSpeed(bytesPerSecond: number): string {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '0 B/s';
+  return `${formatBytes(bytesPerSecond, bytesPerSecond >= 1024 * 1024 ? 2 : 1)}/s`;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return '—';
+  }
+  if (seconds === 0) return '0s';
+  const total = Math.ceil(seconds);
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+export function formatRatio(uploadedBytes: number, downloadedBytes: number): string {
+  if (!Number.isFinite(downloadedBytes) || downloadedBytes <= 0) {
+    return uploadedBytes > 0 ? '∞' : '0.00';
+  }
+  return (uploadedBytes / downloadedBytes).toFixed(2);
+}
+
+export function computeOverallProgress(downloadedBytes: number, totalBytes: number): number {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return 0;
+  const pct = (Math.max(0, downloadedBytes) / totalBytes) * 100;
+  return Math.min(100, Math.round(pct * 10) / 10);
+}
+
+export function computeEtaSeconds(remainingBytes: number, speedBps: number): number | null {
+  if (!Number.isFinite(remainingBytes) || remainingBytes <= 0) return 0;
+  if (!Number.isFinite(speedBps) || speedBps <= 0) return null;
+  return Math.ceil(remainingBytes / speedBps);
+}
+
+export function formatRelativeTime(timestamp: number | null | undefined): string {
+  if (!timestamp) return '—';
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 30) return `${diffDays}d ago`;
+  return new Date(timestamp).toLocaleDateString();
+}
+
+export function sortDownloads(
+  items: DownloadItem[],
+  sortBy: 'name' | 'size' | 'date' | 'status' | 'speed' | 'progress',
+  dir: 'asc' | 'desc',
+): DownloadItem[] {
+  const mult = dir === 'asc' ? 1 : -1;
+  return [...items].sort((a, b) => {
+    switch (sortBy) {
+      case 'name':
+        return a.filename.localeCompare(b.filename) * mult;
+      case 'size':
+        return (a.totalBytes - b.totalBytes) * mult;
+      case 'date':
+        return (a.createdAt - b.createdAt) * mult;
+      case 'status':
+        return a.status.localeCompare(b.status) * mult;
+      case 'speed':
+        return (a.speedBps - b.speedBps) * mult;
+      case 'progress':
+        return (
+          (computeOverallProgress(a.downloadedBytes, a.totalBytes) -
+            computeOverallProgress(b.downloadedBytes, b.totalBytes)) *
+          mult
+        );
+      default:
+        return 0;
+    }
+  });
+}
+
+export function getProtocolLabel(protocol: LinkType): string {
+  switch (protocol) {
+    case 'http': return 'HTTP';
+    case 'https': return 'HTTPS';
+    case 'ftp': return 'FTP';
+    case 'magnet': return 'Magnet';
+    case 'torrent': return 'Torrent';
+    case 'internal-test': return 'Local Test';
+    default: return 'Unknown';
+  }
+}
+
+export function buildMagnetUri(infoHash: string, name: string, trackers: string[]): string {
+  const params = new URLSearchParams();
+  params.append('xt', `urn:btih:${infoHash.toLowerCase()}`);
+  if (name) params.append('dn', name);
+  for (const tr of trackers) {
+    params.append('tr', tr);
+  }
+  return `magnet:?${params.toString().replace(/%3A/gi, ':').replace(/%2F/gi, '/')}`;
+}
+
+export function normalizeHexPrefix(input: string): string {
+  return input.trim().toLowerCase().replace(/[^a-f0-9]/g, '');
+}

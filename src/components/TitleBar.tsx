@@ -1,0 +1,222 @@
+import { useEffect, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Gauge,
+  Menu,
+  Minus,
+  Package,
+  Plus,
+  Search,
+  Square,
+  Copy,
+  X,
+} from 'lucide-react';
+import { formatSpeed } from '../shared/utils';
+import {
+  desktopClose,
+  desktopMaximizeOrRestore,
+  desktopMinimize,
+  getAppIconSrc,
+  isNativeDesktop,
+} from '../lib/desktop';
+import { downloadBuildKitZip } from '../lib/api';
+
+interface TitleBarProps {
+  searchQuery: string;
+  onSearchChange: (val: string) => void;
+  totalDownBps: number;
+  totalUpBps: number;
+  speedLimitKbps: number;
+  onToggleSpeedLimit: () => void;
+  onOpenAddModal: () => void;
+  onToggleMobileNav: () => void;
+  onNotifyPreviewWindowAction: (action: string) => void;
+}
+
+export function TitleBar({
+  searchQuery,
+  onSearchChange,
+  totalDownBps,
+  totalUpBps,
+  speedLimitKbps,
+  onToggleSpeedLimit,
+  onOpenAddModal,
+  onToggleMobileNav,
+  onNotifyPreviewWindowAction,
+}: TitleBarProps) {
+  const [maximized, setMaximized] = useState(false);
+  const [downloadingKit, setDownloadingKit] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const native = isNativeDesktop();
+
+  const handleDownloadBuildKit = async () => {
+    if (downloadingKit) return;
+    setDownloadingKit(true);
+    setDownloadProgress(0);
+    try {
+      await downloadBuildKitZip((pct) => setDownloadProgress(pct));
+      onNotifyPreviewWindowAction('Windows Build Kit (.zip) downloaded successfully! Check your downloads folder.');
+    } catch (err) {
+      onNotifyPreviewWindowAction(err instanceof Error ? err.message : 'Download failed.');
+    } finally {
+      setDownloadingKit(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!window.vektorDesktop) return;
+    void window.vektorDesktop.isMaximized().then(setMaximized);
+    return window.vektorDesktop.onWindowStateChange((st) => setMaximized(st.maximized));
+  }, []);
+
+  const handleMinimize = () => {
+    if (native) void desktopMinimize();
+    else onNotifyPreviewWindowAction('Minimize runs natively in the Windows desktop app.');
+  };
+
+  const handleMaxRestore = async () => {
+    const next = await desktopMaximizeOrRestore();
+    setMaximized(next);
+  };
+
+  const handleClose = () => {
+    if (native) void desktopClose();
+    else onNotifyPreviewWindowAction('Close-to-tray runs natively in the Windows desktop app.');
+  };
+
+  return (
+    <header
+      className="h-11 shrink-0 flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-titlebar)] select-none app-drag px-2.5"
+      aria-label="Window title bar"
+    >
+      {/* Left: Brand Identity */}
+      <div className="flex items-center gap-2.5 min-w-0 shrink-0 app-no-drag">
+        <button
+          type="button"
+          onClick={onToggleMobileNav}
+          className="lg:hidden vk-btn p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+          aria-label="Toggle navigation menu"
+        >
+          <Menu className="w-4 h-4" />
+        </button>
+        <img
+          src={getAppIconSrc()}
+          alt="RJSP Download Manager"
+          className="w-6 h-6 rounded-md object-contain shrink-0"
+          draggable={false}
+        />
+        <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0">
+          <span className="text-[13px] font-semibold tracking-tight text-[var(--text-main)]">
+            RJSP
+          </span>
+          <span className="hidden sm:inline text-[11px] font-medium text-[var(--text-secondary)]">
+            Download Manager
+          </span>
+        </div>
+      </div>
+
+      {/* Center: Global Search */}
+      <div className="flex-1 max-w-md hidden sm:flex items-center app-no-drag">
+        <div className="relative w-full">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="Filter downloads, torrents, or history…"
+            aria-label="Search downloads and torrents"
+            className="w-full h-7 pl-8 pr-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors"
+          />
+        </div>
+      </div>
+
+      {/* Right: Transfer Readout + Primary Action + Window Controls */}
+      <div className="flex items-center gap-2 shrink-0 app-no-drag">
+        <div className="hidden md:flex items-center gap-3 pr-2 text-[11px] font-mono-tabular text-[var(--text-secondary)]">
+          <span className="flex items-center gap-1 whitespace-nowrap" title="Total download speed">
+            <ArrowDown className="w-3 h-3 text-[var(--accent)]" />
+            <span className="text-[var(--text-main)]">{formatSpeed(totalDownBps)}</span>
+          </span>
+          <span className="flex items-center gap-1 whitespace-nowrap" title="Total upload speed">
+            <ArrowUp className="w-3 h-3 text-[var(--success)]" />
+            <span>{formatSpeed(totalUpBps)}</span>
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={onToggleSpeedLimit}
+          title={speedLimitKbps > 0 ? `Speed limit active (${speedLimitKbps} KB/s). Click to remove.` : 'Click to toggle 2 MB/s speed limit'}
+          aria-label="Toggle speed limit"
+          className={`vk-btn h-7 px-2 rounded-md flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 border ${
+            speedLimitKbps > 0
+              ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]'
+              : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]'
+          }`}
+        >
+          <Gauge className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline font-mono-tabular">
+            {speedLimitKbps > 0 ? `${Math.round(speedLimitKbps)} KB/s` : 'Unlimited'}
+          </span>
+        </button>
+
+        {/* Windows Build Kit button: Available ONLY in the Web version */}
+        {!native && (
+          <button
+            type="button"
+            onClick={() => void handleDownloadBuildKit()}
+            disabled={downloadingKit}
+            title="Download complete standalone Windows Build Kit & Installer package (.zip) v1.0 by RJSP"
+            className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--accent)] text-[var(--text-main)] text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-60"
+          >
+            <Package className={`w-3.5 h-3.5 text-sky-400 ${downloadingKit ? 'animate-spin' : ''}`} />
+            <span className="hidden md:inline font-medium">
+              {downloadingKit ? `Downloading ${downloadProgress > 0 ? `${downloadProgress}%` : ''}` : 'Windows Build Kit'}
+            </span>
+            <span className="px-1 py-0.5 rounded bg-sky-500/20 text-sky-400 font-mono-tabular text-[10px] font-bold">
+              v1.0
+            </span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onOpenAddModal}
+          className="vk-btn h-7 px-2.5 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1 whitespace-nowrap shrink-0 hover:brightness-110"
+        >
+          <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+          <span>Add Download</span>
+        </button>
+
+        {/* Native Window Controls (shown on desktop/tablet viewports) */}
+        <div className="hidden sm:flex items-center ml-1 pl-2 border-l border-[var(--border-subtle)]">
+          <button
+            type="button"
+            onClick={handleMinimize}
+            aria-label="Minimize window"
+            className="vk-btn w-8 h-7 flex items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleMaxRestore()}
+            aria-label={maximized ? 'Restore window' : 'Maximize window'}
+            className="vk-btn w-8 h-7 flex items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+          >
+            {maximized ? <Copy className="w-3 h-3" /> : <Square className="w-3 h-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close window"
+            className="vk-btn w-8 h-7 flex items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--error)] hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}

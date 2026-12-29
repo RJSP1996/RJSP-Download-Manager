@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Vektor Download Manager Integration",
+  "version": "1.0.0",
+  "description": "Send HTTP, HTTPS, and magnet downloads directly to Vektor Download Manager on Windows.",
+  "permissions": ["contextMenus", "nativeMessaging", "activeTab"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Send to Vektor"
+  },
+  "icons": {
+    "16": "../build/icons/icon-16.png",
+    "48": "../build/icons/icon-48.png",
+    "128": "../build/icons/icon-128.png"
+  }
+}
