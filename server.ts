@@ -15,6 +15,7 @@ const execAsync = promisify(exec);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const APP_ROOT = path.basename(__dirname) === 'dist-electron-main' ? path.dirname(__dirname) : __dirname;
 
 const PORT = Number(process.env.PORT || '3000');
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -22,17 +23,17 @@ const IS_ELECTRON = process.env.VEKTOR_ELECTRON === '1' || process.env.RJSP_ELEC
 
 function readAppVersion(): string {
   try {
-    const pkgRaw = fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8');
+    const pkgRaw = fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8');
     const pkg = JSON.parse(pkgRaw) as { version?: string };
     if (pkg.version?.trim()) return pkg.version.trim();
   } catch {
     // Fallback
   }
-  return '1.1.0';
+  return '1.3.0';
 }
 
 const APP_VERSION = readAppVersion();
-const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_DIR = path.join(APP_ROOT, 'public');
 const BUILDKIT_META_PATH = path.join(PUBLIC_DIR, 'rjsp-download-manager-windows-buildkit.json');
 
 function isValidZipFile(filePath: string): boolean {
@@ -123,14 +124,14 @@ function isBuildKitStale(): boolean {
   try {
     const zipMtime = fs.statSync(zipPath).mtimeMs;
     const newestSourceMtime = getNewestMtimeMs([
-      path.join(__dirname, 'package.json'),
-      path.join(__dirname, 'server.ts'),
-      path.join(__dirname, 'build.bat'),
-      path.join(__dirname, 'electron-builder.json'),
-      path.join(__dirname, 'src'),
-      path.join(__dirname, 'server'),
-      path.join(__dirname, 'electron'),
-      path.join(__dirname, 'scripts'),
+      path.join(APP_ROOT, 'package.json'),
+      path.join(APP_ROOT, 'server.ts'),
+      path.join(APP_ROOT, 'build.bat'),
+      path.join(APP_ROOT, 'electron-builder.json'),
+      path.join(APP_ROOT, 'src'),
+      path.join(APP_ROOT, 'server'),
+      path.join(APP_ROOT, 'electron'),
+      path.join(APP_ROOT, 'scripts'),
     ]);
     return newestSourceMtime > zipMtime + 2000;
   } catch {
@@ -142,10 +143,10 @@ async function regenerateBuildKit(rebuildFrontend = true): Promise<BuildKitInfo>
   if (buildKitBuildPromise) return buildKitBuildPromise;
   buildKitBuildPromise = (async () => {
     try {
-      if (rebuildFrontend || !fs.existsSync(path.join(__dirname, 'dist', 'index.html'))) {
-        await execAsync('npm run build', { cwd: __dirname });
+      if (rebuildFrontend || !fs.existsSync(path.join(APP_ROOT, 'dist', 'index.html'))) {
+        await execAsync('npm run build', { cwd: APP_ROOT });
       }
-      await execAsync('python3 scripts/package-buildkit.py', { cwd: __dirname });
+      await execAsync('python3 scripts/package-buildkit.py', { cwd: APP_ROOT });
       const { meta } = getBuildKitPaths();
       scheduleBroadcast();
       return meta;
@@ -688,7 +689,7 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.join(__dirname, 'dist');
+    const distDir = path.join(APP_ROOT, 'dist');
     app.use(express.static(distDir));
     app.get(/^(?!\/api\/).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

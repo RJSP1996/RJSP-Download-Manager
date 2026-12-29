@@ -1,6 +1,8 @@
 $ErrorActionPreference = "Stop"
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $ProjectRoot
 $appVersion = (node -p "require('./package.json').version").Trim()
-if (-not $appVersion) { $appVersion = "1.1.0" }
+if (-not $appVersion) { $appVersion = "1.3.0" }
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host "         RJSP Download Manager - Windows Desktop Build Kit v$appVersion   " -ForegroundColor Cyan
@@ -18,8 +20,11 @@ if (!(Test-Path "build/icons/icon.ico")) {
 
 # 3. Install runtime and Electron packaging dependencies
 Write-Host "[1/5] Installing dependencies..." -ForegroundColor Yellow
-npm install
-npm install --no-save electron electron-builder esbuild
+npm install --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) {
+    npm install --legacy-peer-deps --no-audit --no-fund
+}
+npm install --no-save --legacy-peer-deps --no-audit --no-fund electron electron-builder
 
 # 4. Run unit tests
 Write-Host "[2/5] Running logic verification tests..." -ForegroundColor Yellow
@@ -29,11 +34,12 @@ npm test
 Write-Host "[3/5] Building shared UI bundle..." -ForegroundColor Yellow
 npm run build
 
-# 6. Compile Electron main & preload scripts
+# 6. Compile Electron main, preload & backend server scripts
 Write-Host "[4/5] Compiling Electron native shell..." -ForegroundColor Yellow
 New-Item -ItemType Directory -Force -Path "dist-electron-main" | Out-Null
 npx esbuild electron/main.ts --bundle --platform=node --format=esm --external:electron --outfile=dist-electron-main/main.js
 npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron-main/preload.js
+npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron-main/server.mjs
 
 # 7. Package Windows x64 NSIS Installer (.exe) + Portable Executable
 Write-Host "[5/5] Generating Windows NSIS installer and Portable build..." -ForegroundColor Yellow

@@ -83,6 +83,7 @@ function resolveIconPath(): string {
 }
 
 function startBackendServer(): void {
+  const bundledServer = path.join(__dirname, 'server.mjs');
   const serverEntry = path.join(__dirname, '..', 'server.ts');
   const env = {
     ...process.env,
@@ -92,8 +93,21 @@ function startBackendServer(): void {
     RJSP_DATA_DIR: path.join(app.getPath('userData'), 'data'),
     RJSP_DOWNLOADS_DIR: path.join(app.getPath('downloads'), 'RJSP Downloads'),
   };
+  if (fs.existsSync(bundledServer)) {
+    serverProcess = spawn(process.execPath, [bundledServer], {
+      env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    return;
+  }
   const tsxBin = path.join(__dirname, '..', 'node_modules', '.bin', process.platform === 'win32' ? 'tsx.cmd' : 'tsx');
-  serverProcess = spawn(tsxBin, [serverEntry], { env, stdio: 'ignore', windowsHide: true });
+  serverProcess = spawn(tsxBin, [serverEntry], {
+    env,
+    stdio: 'ignore',
+    windowsHide: true,
+    shell: process.platform === 'win32',
+  });
 }
 
 async function waitForServer(timeoutMs = 15000): Promise<void> {
