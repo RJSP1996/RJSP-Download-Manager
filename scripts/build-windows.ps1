@@ -1,7 +1,9 @@
 $ErrorActionPreference = "Stop"
+$appVersion = (node -p "require('./package.json').version").Trim()
+if (-not $appVersion) { $appVersion = "1.1.0" }
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
-Write-Host "         RJSP Download Manager - Windows Desktop Build Kit v1.0      " -ForegroundColor Cyan
+Write-Host "         RJSP Download Manager - Windows Desktop Build Kit v$appVersion   " -ForegroundColor Cyan
 Write-Host "            Created by RJSP (Rodney Jan S. Parian)                   " -ForegroundColor Cyan
 Write-Host "=====================================================================" -ForegroundColor Cyan
 
@@ -40,6 +42,6 @@ npx electron-builder --win nsis portable --x64 --config electron-builder.json
 Write-Host ""
 Write-Host "=====================================================================" -ForegroundColor Green
 Write-Host "SUCCESS! Windows installer and portable executables are ready:" -ForegroundColor Green
-Write-Host "  dist-electron\RJSP Download Manager-1.0.0-x64.exe" -ForegroundColor Green
-Write-Host "  dist-electron\RJSP-Download-Manager-Portable-1.0.0-x64.exe" -ForegroundColor Green
+Write-Host "  dist-electron\RJSP Download Manager-$appVersion-x64.exe" -ForegroundColor Green
+Write-Host "  dist-electron\RJSP-Download-Manager-Portable-$appVersion-x64.exe" -ForegroundColor Green
 Write-Host "=====================================================================" -ForegroundColor Green

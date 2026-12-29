@@ -158,69 +158,146 @@ function triggerBlobDownload(blob: Blob, fileName: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
-export async function downloadBuildKitZip(
-  onProgress?: (progressPct: number, receivedBytes: number, totalBytes: number) => void
-): Promise<{ ok: boolean; size: number }> {
-  try {
-    const res = await fetch('/api/buildkit/download', {
-      headers: { 'Cache-Control': 'no-cache' },
-    });
-    if (res.ok) {
-      const contentLength = Number(res.headers.get('content-length') || '0');
-      const contentType = res.headers.get('content-type') || '';
+function isValidZipBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 100_000 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  );
+}
 
-      // If server returned binary zip stream
-      if (!contentType.includes('text/html')) {
-        let blob: Blob;
-        if (res.body && typeof ReadableStream !== 'undefined' && contentLength > 0) {
-          const reader = res.body.getReader();
-          let received = 0;
-          const chunks: Uint8Array[] = [];
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              chunks.push(value);
-              received += value.length;
-              const pct = Math.min(100, Math.round((received / contentLength) * 100));
-              onProgress?.(pct, received, contentLength);
-            }
-          }
-          blob = new Blob(chunks as BlobPart[], { type: 'application/zip' });
-        } else {
-          blob = await res.blob();
-        }
-
-        // Real zip is ~2.0 MB (2,084,365 bytes); ensure it is not a truncated 10.7KB redirect page
-        if (blob.size > 100000) {
-          triggerBlobDownload(blob, 'rjsp-download-manager-v1.0-windows-buildkit.zip');
-          return { ok: true, size: blob.size };
-        }
-      }
-    }
-  } catch {
-    // Fallback to base64 API below
-  }
-
-  // Robust Fallback: Fetch via JSON base64 endpoint which guarantees bypass of iframe cookie redirects
-  const base64Res = await fetch('/api/buildkit/base64');
-  if (!base64Res.ok) {
-    throw new Error('Failed to retrieve Windows Build Kit package from server.');
-  }
-  const data = (await base64Res.json()) as { ok: boolean; dataBase64: string; fileName: string; fileSizeBytes: number };
-  if (!data?.dataBase64) {
-    throw new Error('Build Kit data was empty.');
-  }
-
-  const binaryString = atob(data.dataBase64);
+function decodeBase64ToBytes(base64: string): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, '');
+  const binaryString = atob(cleaned);
   const bytes = new Uint8Array(binaryString.length);
   for (let i = 0; i < binaryString.length; i++) {
     bytes[i] = binaryString.charCodeAt(i);
   }
-  const finalBlob = new Blob([bytes] as BlobPart[], { type: 'application/zip' });
-  triggerBlobDownload(finalBlob, data.fileName || 'rjsp-download-manager-v1.0-windows-buildkit.zip');
+  return bytes;
+}
 
-  return { ok: true, size: finalBlob.size };
+export async function downloadBuildKitZip(
+  onProgress?: (progressPct: number, receivedBytes: number, totalBytes: number) => void,
+): Promise<{ ok: boolean; size: number; fileName: string; version: string }> {
+  const cacheBust = Date.now();
+  let expectedFileName = 'rjsp-download-manager-windows-buildkit.zip';
+  let expectedVersion = '';
+  let expectedSize = 0;
+
+  try {
+    const infoRes = await fetch(`/api/buildkit/info?t=${cacheBust}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
+    if (infoRes.ok && (infoRes.headers.get('content-type') || '').includes('application/json')) {
+      const info = (await infoRes.json()) as {
+        fileName?: string;
+        version?: string;
+        fileSizeBytes?: number;
+      };
+      if (info.fileName) expectedFileName = info.fileName;
+      if (info.version) expectedVersion = info.version;
+      if (typeof info.fileSizeBytes === 'number' && info.fileSizeBytes > 0) {
+        expectedSize = info.fileSizeBytes;
+      }
+    }
+  } catch {
+    // Continue to download attempts
+  }
+
+  // Attempt 1: Stream binary zip directly from /api/buildkit/download
+  try {
+    const res = await fetch(`/api/buildkit/download?t=${cacheBust}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isHtmlOrJson = contentType.includes('text/html') || contentType.includes('application/json');
+
+    if (res.ok && !res.redirected && !isHtmlOrJson) {
+      const contentLength = Number(res.headers.get('content-length') || String(expectedSize || 0));
+      let bytes: Uint8Array;
+
+      if (res.body && typeof ReadableStream !== 'undefined' && contentLength > 0) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.length;
+            const pct = Math.min(100, Math.round((received / contentLength) * 100));
+            onProgress?.(pct, received, contentLength);
+          }
+        }
+        bytes = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+      } else {
+        const buf = await res.arrayBuffer();
+        bytes = new Uint8Array(buf);
+      }
+
+      const sizeMatches = expectedSize === 0 || bytes.length === expectedSize;
+      if (isValidZipBytes(bytes) && sizeMatches) {
+        const blob = new Blob([bytes as BlobPart], { type: 'application/zip' });
+        triggerBlobDownload(blob, expectedFileName);
+        return { ok: true, size: bytes.length, fileName: expectedFileName, version: expectedVersion };
+      }
+    }
+  } catch {
+    // Fall back to base64 JSON endpoint below
+  }
+
+  // Attempt 2: JSON Base64 endpoint (bypasses proxy attachment/redirect issues)
+  const base64Res = await fetch(`/api/buildkit/base64?t=${cacheBust}`, {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: { 'Cache-Control': 'no-cache' },
+  });
+  if (!base64Res.ok) {
+    throw new Error('Failed to retrieve Windows Build Kit package from server.');
+  }
+  const base64ContentType = (base64Res.headers.get('content-type') || '').toLowerCase();
+  if (!base64ContentType.includes('application/json')) {
+    throw new Error('Unexpected proxy response while downloading Windows Build Kit. Please reload and try again.');
+  }
+
+  const data = (await base64Res.json()) as {
+    ok: boolean;
+    version?: string;
+    dataBase64: string;
+    fileName: string;
+    fileSizeBytes: number;
+  };
+  if (!data?.dataBase64) {
+    throw new Error('Build Kit archive data was empty.');
+  }
+
+  const decodedBytes = decodeBase64ToBytes(data.dataBase64);
+  if (!isValidZipBytes(decodedBytes)) {
+    throw new Error('Downloaded Build Kit archive failed ZIP integrity verification.');
+  }
+  if (typeof data.fileSizeBytes === 'number' && data.fileSizeBytes > 0 && decodedBytes.length !== data.fileSizeBytes) {
+    throw new Error('Downloaded Build Kit size mismatch. Please try again.');
+  }
+
+  onProgress?.(100, decodedBytes.length, decodedBytes.length);
+  const fileName = data.fileName || expectedFileName;
+  const version = data.version || expectedVersion;
+  const finalBlob = new Blob([decodedBytes as BlobPart], { type: 'application/zip' });
+  triggerBlobDownload(finalBlob, fileName);
+
+  return { ok: true, size: decodedBytes.length, fileName, version };
 }
 
 

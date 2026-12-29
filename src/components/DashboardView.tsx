@@ -74,6 +74,9 @@ export function DashboardView({
     }
   };
 
+  const appVersion = snapshot.runtime.appVersion || '1.1.0';
+  const kitSizeLabel = snapshot.runtime.buildKit?.fileSizeFormatted || '2.0 MB';
+
   const detected = detectLinkType(quickUrl);
   const { stats, storage } = snapshot;
 
@@ -211,7 +214,7 @@ export function DashboardView({
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-sm font-semibold text-[var(--text-main)]">
-                  RJSP Download Manager v1.0
+                  RJSP Download Manager v{appVersion}
                 </span>
                 <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/40">
                   Windows Build Kit Ready (.zip)
@@ -221,7 +224,7 @@ export function DashboardView({
                 </span>
               </div>
               <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-2xl leading-relaxed">
-                Standalone Windows package complete with all source code, pre-compiled UI, build scripts, native assets, and <code className="px-1 py-0.5 rounded bg-black/40 text-amber-300 font-mono text-[11px]">build.bat</code>. Extract and run to generate <code className="px-1 py-0.5 rounded bg-black/40 text-emerald-400 font-mono text-[11px]">RJSP Download Manager-1.0.0-x64.exe</code>.
+                Standalone Windows package complete with all source code, pre-compiled UI, build scripts, native assets, and <code className="px-1 py-0.5 rounded bg-black/40 text-amber-300 font-mono text-[11px]">build.bat</code>. Extract and run to generate <code className="px-1 py-0.5 rounded bg-black/40 text-emerald-400 font-mono text-[11px]">RJSP Download Manager-{appVersion}-x64.exe</code>.
               </p>
             </div>
           </div>
@@ -239,7 +242,7 @@ export function DashboardView({
                   ? `Downloading ${kitProgress > 0 ? `(${kitProgress}%)` : '...'}`
                   : 'Download Build Kit (.zip)'}
               </span>
-              <span className="opacity-80 font-mono-tabular text-[10px]">2.0 MB</span>
+              <span className="opacity-80 font-mono-tabular text-[10px]">{kitSizeLabel}</span>
             </button>
           </div>
         </div>

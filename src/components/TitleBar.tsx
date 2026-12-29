@@ -23,6 +23,7 @@ import {
 import { downloadBuildKitZip } from '../lib/api';
 
 interface TitleBarProps {
+  appVersion: string;
   searchQuery: string;
   onSearchChange: (val: string) => void;
   totalDownBps: number;
@@ -35,6 +36,7 @@ interface TitleBarProps {
 }
 
 export function TitleBar({
+  appVersion,
   searchQuery,
   onSearchChange,
   totalDownBps,
@@ -55,8 +57,8 @@ export function TitleBar({
     setDownloadingKit(true);
     setDownloadProgress(0);
     try {
-      await downloadBuildKitZip((pct) => setDownloadProgress(pct));
-      onNotifyPreviewWindowAction('Windows Build Kit (.zip) downloaded successfully! Check your downloads folder.');
+      const res = await downloadBuildKitZip((pct) => setDownloadProgress(pct));
+      onNotifyPreviewWindowAction(`Downloaded ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB).`);
     } catch (err) {
       onNotifyPreviewWindowAction(err instanceof Error ? err.message : 'Download failed.');
     } finally {
@@ -167,7 +169,7 @@ export function TitleBar({
             type="button"
             onClick={() => void handleDownloadBuildKit()}
             disabled={downloadingKit}
-            title="Download complete standalone Windows Build Kit & Installer package (.zip) v1.0 by RJSP"
+            title={`Download complete standalone Windows Build Kit & Installer package (.zip) v${appVersion} by RJSP`}
             className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--accent)] text-[var(--text-main)] text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-60"
           >
             <Package className={`w-3.5 h-3.5 text-sky-400 ${downloadingKit ? 'animate-spin' : ''}`} />
@@ -175,7 +177,7 @@ export function TitleBar({
               {downloadingKit ? `Downloading ${downloadProgress > 0 ? `${downloadProgress}%` : ''}` : 'Windows Build Kit'}
             </span>
             <span className="px-1 py-0.5 rounded bg-sky-500/20 text-sky-400 font-mono-tabular text-[10px] font-bold">
-              v1.0
+              v{appVersion}
             </span>
           </button>
         )}

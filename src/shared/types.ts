@@ -243,6 +243,7 @@ export interface StorageInfo {
 }
 
 export interface RuntimeInfo {
+  appVersion: string;
   mode: 'web-preview' | 'electron-native';
   platform: string;
   arch: string;
@@ -256,6 +257,7 @@ export interface RuntimeInfo {
   uptimeSeconds: number;
   memoryRssBytes: number;
   memoryHeapUsedBytes: number;
+  buildKit?: BuildKitInfo;
 }
 
 export interface AppSnapshot {

@@ -14,6 +14,9 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
+const appVersion = pkg.version || '1.1.0';
+
 const requiredIcons = [
   'build/icons/icon.ico',
   'build/icons/icon-16.png',
@@ -44,6 +47,6 @@ execSync('python3 scripts/package-buildkit.py', { stdio: 'inherit' });
 
 console.log('4/4 Build Kit staged successfully.');
 console.log('To generate the Windows NSIS installer (.exe) and Portable executable on Windows 10/11:');
-console.log('  1. Download and extract rjsp-download-manager-v1.0-windows-buildkit.zip');
+console.log(`  1. Download and extract rjsp-download-manager-v${appVersion}-windows-buildkit.zip`);
 console.log('  2. Double-click build.bat or run:');
 console.log('     powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1');

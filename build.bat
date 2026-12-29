@@ -1,10 +1,12 @@
 @echo off
 setlocal enabledelayedexpansion
-title RJSP Download Manager - Windows Build Kit v1.0
+for /f "delims=" %%v in ('node -p "require('./package.json').version" 2^>nul') do set "APP_VERSION=%%v"
+if "%APP_VERSION%"=="" set "APP_VERSION=1.1.0"
+title RJSP Download Manager - Windows Build Kit v%APP_VERSION%
 color 0B
 
 echo =====================================================================
-echo           RJSP DOWNLOAD MANAGER - WINDOWS BUILD KIT v1.0
+echo           RJSP DOWNLOAD MANAGER - WINDOWS BUILD KIT v%APP_VERSION%
 echo             Made by RJSP (Rodney Jan S. Parian)
 echo =====================================================================
 echo.
@@ -74,10 +76,10 @@ echo =====================================================================
 echo SUCCESS! Your Windows application and installer have been generated!
 echo.
 echo Outputs in dist-electron\:
-echo   - RJSP Download Manager-1.0.0-x64.exe (Full NSIS Installer)
-echo   - RJSP-Download-Manager-Portable-1.0.0-x64.exe (Portable Single Executable)
+echo   - RJSP Download Manager-%APP_VERSION%-x64.exe (Full NSIS Installer)
+echo   - RJSP-Download-Manager-Portable-%APP_VERSION%-x64.exe (Portable Single Executable)
 echo.
-echo You can run or distribute RJSP Download Manager-1.0.0-x64.exe now.
+echo You can run or distribute RJSP Download Manager-%APP_VERSION%-x64.exe now.
 echo =====================================================================
 echo.
 pause

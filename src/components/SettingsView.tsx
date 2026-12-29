@@ -38,13 +38,17 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
   const [kitProgress, setKitProgress] = useState(0);
   const native = isNativeDesktop();
 
+  const appVersion = runtime.appVersion || '1.1.0';
+  const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
+  const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
+
   const handleDownloadBuildKit = async () => {
     if (downloadingKit) return;
     setDownloadingKit(true);
     setKitProgress(0);
     try {
-      await downloadBuildKitZip((pct) => setKitProgress(pct));
-      onNotify('Windows Build Kit (.zip) downloaded successfully! Check your downloads folder.', 'success');
+      const res = await downloadBuildKitZip((pct) => setKitProgress(pct));
+      onNotify(`Downloaded ${res.fileName} (${(res.size / (1024 * 1024)).toFixed(1)} MB)! Check your downloads folder.`, 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to download Windows Build Kit.', 'error');
     } finally {
@@ -56,7 +60,7 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
     setRebuildingKit(true);
     try {
       await api.rebuildBuildKit();
-      onNotify('Windows Build Kit (.zip) updated successfully!', 'success');
+      onNotify(`Windows Build Kit v${appVersion} (.zip) updated successfully!`, 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to update Build Kit', 'error');
     } finally {
@@ -551,7 +555,7 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
             <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3.5 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-[var(--text-main)]">Project Information</span>
-                <span className="text-[10px] font-mono-tabular text-[var(--accent)]">v1.0.0</span>
+                <span className="text-[10px] font-mono-tabular text-[var(--accent)]">v{appVersion}</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                 <div>
@@ -578,7 +582,7 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
                         Windows Installer & Build Kit Package (.zip)
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)]">
-                        Includes source, pre-built web UI, build.bat, Electron configs, and icons (2.0 MB)
+                        Includes source, pre-built web UI, build.bat, Electron configs, and icons ({kitSizeLabel})
                       </div>
                     </div>
                   </div>
@@ -611,9 +615,9 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
                 <div className="p-3 rounded-lg bg-black/30 border border-black/30 text-xs space-y-2">
                   <div className="text-[11px] font-semibold text-amber-300">How to create the Windows Installer .exe on your PC:</div>
                   <ol className="list-decimal list-inside space-y-1 text-[var(--text-secondary)] text-[11px]">
-                    <li>Download and extract <code className="text-sky-300 font-mono">rjsp-download-manager-v1.0-windows-buildkit.zip</code> to any folder.</li>
+                    <li>Download and extract <code className="text-sky-300 font-mono">{kitFileName}</code> to any folder.</li>
                     <li>Double-click <code className="text-emerald-400 font-mono font-semibold">build.bat</code> (or run PowerShell build script).</li>
-                    <li>The automated installer tool will package <code className="text-[var(--text-main)] font-mono font-semibold">dist-electron\RJSP Download Manager-1.0.0-x64.exe</code>!</li>
+                    <li>The automated installer tool will package <code className="text-[var(--text-main)] font-mono font-semibold">dist-electron\RJSP Download Manager-{appVersion}-x64.exe</code>!</li>
                   </ol>
                 </div>
               </div>

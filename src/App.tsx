@@ -582,6 +582,7 @@ export default function App() {
       }}
     >
       <TitleBar
+        appVersion={snapshot.runtime.appVersion}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         totalDownBps={snapshot.stats.totalDownloadBps}

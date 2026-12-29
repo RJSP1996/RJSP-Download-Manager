@@ -2,6 +2,7 @@
   "appId": "com.rjsp.downloadmanager",
   "productName": "RJSP Download Manager",
   "copyright": "Copyright © 2026 RJSP (Rodney Jan S. Parian)",
+  "asar": false,
   "directories": {
     "buildResources": "build",
     "output": "dist-electron"

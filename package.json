@@ -1,13 +1,14 @@
 {
   "name": "rjsp-download-manager",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "RJSP (Rodney Jan S. Parian)",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
+    "build:kit": "npm run build && python3 scripts/package-buildkit.py",
     "preview": "NODE_ENV=production tsx server.ts",
     "clean": "rm -rf dist server.js dist-electron",
     "lint": "tsc --noEmit",

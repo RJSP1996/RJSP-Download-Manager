@@ -18,9 +18,11 @@ import type {
   TorrentTracker,
 } from '../src/shared/types';
 
-export const DATA_DIR = path.resolve(process.env.VEKTOR_DATA_DIR || path.join(process.cwd(), 'data'));
+export const DATA_DIR = path.resolve(
+  process.env.VEKTOR_DATA_DIR || process.env.RJSP_DATA_DIR || path.join(process.cwd(), 'data'),
+);
 export const DEFAULT_DOWNLOADS_DIR = path.resolve(
-  process.env.VEKTOR_DOWNLOADS_DIR || path.join(DATA_DIR, 'downloads'),
+  process.env.VEKTOR_DOWNLOADS_DIR || process.env.RJSP_DOWNLOADS_DIR || path.join(DATA_DIR, 'downloads'),
 );
 export const DB_PATH = path.join(DATA_DIR, 'vektor.db');
 

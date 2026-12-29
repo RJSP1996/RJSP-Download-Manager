@@ -2,24 +2,39 @@
 """
 RJSP Download Manager - Build Kit Packager
 Author: RJSP (Rodney Jan S. Parian)
-Version: 1.0.0
 
-Packages all source code, production assets, Windows build scripts,
-Electron configs, and runtime files into a clean standalone .zip archive
-that can be extracted and built with one click on any Windows 10/11 system.
+Dynamically reads the program version from package.json and packages all
+source code, production assets, Windows build scripts, Electron configs,
+and runtime files into a clean standalone .zip archive in public/.
 """
 
+import glob
 import hashlib
 import json
 import os
-import sys
 import time
 import zipfile
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUTPUT_DIR = os.path.join(WORKSPACE_ROOT, "public")
-ZIP_NAME = "rjsp-download-manager-v1.0-windows-buildkit.zip"
-META_NAME = "rjsp-download-manager-v1.0-windows-buildkit.json"
+PACKAGE_JSON_PATH = os.path.join(WORKSPACE_ROOT, "package.json")
+
+
+def read_app_version():
+    try:
+        with open(PACKAGE_JSON_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            ver = str(data.get("version", "")).strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return "1.1.0"
+
+
+APP_VERSION = read_app_version()
+ZIP_NAME = f"rjsp-download-manager-v{APP_VERSION}-windows-buildkit.zip"
+META_NAME = "rjsp-download-manager-windows-buildkit.json"
 OUTPUT_ZIP_PATH = os.path.join(OUTPUT_DIR, ZIP_NAME)
 OUTPUT_META_PATH = os.path.join(OUTPUT_DIR, META_NAME)
 
@@ -53,6 +68,7 @@ EXCLUDED_DIRS = {
     "dist-electron",
     "dist-electron-main",
     ".aistudio",
+    "aistudio",
     "data",
     "__pycache__",
 }
@@ -64,12 +80,14 @@ EXCLUDED_EXTS = {
     ".gz",
 }
 
+
 def format_bytes(size):
-    for unit in ['B', 'KB', 'MB', 'GB']:
+    for unit in ["B", "KB", "MB", "GB"]:
         if size < 1024.0:
             return f"{size:.1f} {unit}"
         size /= 1024.0
     return f"{size:.1f} TB"
+
 
 def compute_sha256(filepath):
     h = hashlib.sha256()
@@ -78,17 +96,25 @@ def compute_sha256(filepath):
             h.update(chunk)
     return h.hexdigest()
 
+
+def cleanup_old_buildkits():
+    patterns = [
+        os.path.join(OUTPUT_DIR, "rjsp-download-manager-*-windows-buildkit.zip"),
+        os.path.join(OUTPUT_DIR, "rjsp-download-manager-*-windows-buildkit.json"),
+    ]
+    for pattern in patterns:
+        for old_path in glob.glob(pattern):
+            try:
+                os.remove(old_path)
+            except Exception:
+                pass
+
+
 def package():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    
-    # Remove existing zip if any
-    if os.path.exists(OUTPUT_ZIP_PATH):
-        try:
-            os.remove(OUTPUT_ZIP_PATH)
-        except Exception:
-            pass
+    cleanup_old_buildkits()
 
-    print(f"Creating Windows Build Kit: {ZIP_NAME}...")
+    print(f"Creating Windows Build Kit v{APP_VERSION}: {ZIP_NAME}...")
     file_count = 0
     total_uncompressed_bytes = 0
 
@@ -97,8 +123,7 @@ def package():
         for filename in INCLUDED_TOP_FILES:
             full_path = os.path.join(WORKSPACE_ROOT, filename)
             if os.path.isfile(full_path):
-                arcname = filename
-                zf.write(full_path, arcname)
+                zf.write(full_path, filename)
                 size = os.path.getsize(full_path)
                 total_uncompressed_bytes += size
                 file_count += 1
@@ -110,7 +135,6 @@ def package():
                 continue
 
             for root, dirs, files in os.walk(dir_full_path):
-                # Filter out excluded directories in-place
                 dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")]
 
                 for f in files:
@@ -119,12 +143,12 @@ def package():
                         continue
                     if f.startswith("."):
                         continue
-                    if f == META_NAME:
+                    if f.endswith("-windows-buildkit.json"):
                         continue
 
                     full_path = os.path.join(root, f)
                     rel_path = os.path.relpath(full_path, WORKSPACE_ROOT)
-                    
+
                     zf.write(full_path, rel_path)
                     size = os.path.getsize(full_path)
                     total_uncompressed_bytes += size
@@ -136,7 +160,7 @@ def package():
     metadata = {
         "appName": "RJSP Download Manager",
         "author": "RJSP (Rodney Jan S. Parian)",
-        "version": "1.0.0",
+        "version": APP_VERSION,
         "fileName": ZIP_NAME,
         "fileSizeBytes": zip_size,
         "fileSizeFormatted": format_bytes(zip_size),
@@ -145,24 +169,26 @@ def package():
         "fileCount": file_count,
         "sha256": sha256_hash,
         "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "downloadUrl": f"/api/buildkit/download",
+        "downloadUrl": "/api/buildkit/download",
         "staticUrl": f"/{ZIP_NAME}",
         "instructions": [
             "Extract the .zip file on any Windows 10/11 (64-bit) computer.",
             "Double-click build.bat to install required build tools and compile the native Windows application.",
-            "Your installer will be ready in dist-electron\\RJSP Download Manager-1.0.0-x64.exe."
-        ]
+            f"Your installer will be ready in dist-electron\\RJSP Download Manager-{APP_VERSION}-x64.exe.",
+        ],
     }
 
     with open(OUTPUT_META_PATH, "w", encoding="utf-8") as mf:
         json.dump(metadata, mf, indent=2)
 
-    print(f"Build Kit packaged successfully!")
+    print("Build Kit packaged successfully!")
+    print(f"  Version: v{APP_VERSION}")
     print(f"  Files: {file_count}")
     print(f"  Archive Size: {format_bytes(zip_size)}")
     print(f"  SHA-256: {sha256_hash}")
     print(f"  Destination: {OUTPUT_ZIP_PATH}")
     print(f"  Metadata: {OUTPUT_META_PATH}")
+
 
 if __name__ == "__main__":
     package()

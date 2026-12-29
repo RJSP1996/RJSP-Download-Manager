@@ -3,11 +3,15 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AppSettings, AppSnapshot, FilePriority, ScheduleRule, StorageInfo } from './src/shared/types';
+import { exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import type { AppSettings, AppSnapshot, BuildKitInfo, FilePriority, ScheduleRule, StorageInfo } from './src/shared/types';
 import { db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
 import { TorrentEngine } from './server/torrentEngine';
 import { DownloadScheduler } from './server/scheduler';
+
+const execAsync = promisify(exec);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +19,142 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || '3000');
 const IS_PROD = process.env.NODE_ENV === 'production';
 const IS_ELECTRON = process.env.VEKTOR_ELECTRON === '1' || process.env.RJSP_ELECTRON === '1';
+
+function readAppVersion(): string {
+  try {
+    const pkgRaw = fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw) as { version?: string };
+    if (pkg.version?.trim()) return pkg.version.trim();
+  } catch {
+    // Fallback
+  }
+  return '1.1.0';
+}
+
+const APP_VERSION = readAppVersion();
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const BUILDKIT_META_PATH = path.join(PUBLIC_DIR, 'rjsp-download-manager-windows-buildkit.json');
+
+function isValidZipFile(filePath: string): boolean {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    if (stat.size < 100_000) return false;
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const header = Buffer.alloc(4);
+      const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+      return bytesRead === 4 && header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function getBuildKitPaths(): { meta: BuildKitInfo; zipPath: string } {
+  const defaultFileName = `rjsp-download-manager-v${APP_VERSION}-windows-buildkit.zip`;
+  const defaultZipPath = path.join(PUBLIC_DIR, defaultFileName);
+
+  try {
+    if (fs.existsSync(BUILDKIT_META_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(BUILDKIT_META_PATH, 'utf8')) as BuildKitInfo;
+      const candidateZip = path.join(PUBLIC_DIR, parsed.fileName || defaultFileName);
+      if (parsed.version === APP_VERSION && isValidZipFile(candidateZip)) {
+        return {
+          meta: { ...parsed, exists: true },
+          zipPath: candidateZip,
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  const exists = isValidZipFile(defaultZipPath);
+  const stat = exists ? fs.statSync(defaultZipPath) : null;
+  return {
+    meta: {
+      appName: 'RJSP Download Manager',
+      author: 'RJSP (Rodney Jan S. Parian)',
+      version: APP_VERSION,
+      fileName: defaultFileName,
+      fileSizeBytes: stat?.size ?? 0,
+      fileSizeFormatted: stat ? `${(stat.size / (1024 * 1024)).toFixed(1)} MB` : 'Packaging...',
+      downloadUrl: '/api/buildkit/download',
+      staticUrl: `/${defaultFileName}`,
+      exists,
+    },
+    zipPath: defaultZipPath,
+  };
+}
+
+let buildKitBuildPromise: Promise<BuildKitInfo> | null = null;
+
+function getNewestMtimeMs(targets: string[]): number {
+  let newest = 0;
+  const walk = (p: string) => {
+    try {
+      const stat = fs.statSync(p);
+      if (stat.isDirectory()) {
+        const base = path.basename(p);
+        if (base === 'node_modules' || base === '.git' || base === 'dist' || base === 'data' || base === 'aistudio') return;
+        for (const entry of fs.readdirSync(p)) {
+          walk(path.join(p, entry));
+        }
+      } else {
+        if (p.endsWith('.zip') || p.endsWith('-windows-buildkit.json')) return;
+        if (stat.mtimeMs > newest) newest = stat.mtimeMs;
+      }
+    } catch {
+      // ignore
+    }
+  };
+  for (const t of targets) walk(t);
+  return newest;
+}
+
+function isBuildKitStale(): boolean {
+  const { meta, zipPath } = getBuildKitPaths();
+  if (!meta.exists || meta.version !== APP_VERSION || !isValidZipFile(zipPath)) {
+    return true;
+  }
+  try {
+    const zipMtime = fs.statSync(zipPath).mtimeMs;
+    const newestSourceMtime = getNewestMtimeMs([
+      path.join(__dirname, 'package.json'),
+      path.join(__dirname, 'server.ts'),
+      path.join(__dirname, 'build.bat'),
+      path.join(__dirname, 'electron-builder.json'),
+      path.join(__dirname, 'src'),
+      path.join(__dirname, 'server'),
+      path.join(__dirname, 'electron'),
+      path.join(__dirname, 'scripts'),
+    ]);
+    return newestSourceMtime > zipMtime + 2000;
+  } catch {
+    return false;
+  }
+}
+
+async function regenerateBuildKit(rebuildFrontend = true): Promise<BuildKitInfo> {
+  if (buildKitBuildPromise) return buildKitBuildPromise;
+  buildKitBuildPromise = (async () => {
+    try {
+      if (rebuildFrontend || !fs.existsSync(path.join(__dirname, 'dist', 'index.html'))) {
+        await execAsync('npm run build', { cwd: __dirname });
+      }
+      await execAsync('python3 scripts/package-buildkit.py', { cwd: __dirname });
+      const { meta } = getBuildKitPaths();
+      scheduleBroadcast();
+      return meta;
+    } finally {
+      buildKitBuildPromise = null;
+    }
+  })();
+  return buildKitBuildPromise;
+}
 
 // SSE client registry
 const sseClients = new Set<express.Response>();
@@ -80,6 +220,7 @@ function buildSnapshot(): AppSnapshot {
     speedHistory,
     storage,
     runtime: {
+      appVersion: APP_VERSION,
       mode: IS_ELECTRON ? 'electron-native' : 'web-preview',
       platform: process.platform,
       arch: process.arch,
@@ -95,6 +236,7 @@ function buildSnapshot(): AppSnapshot {
       uptimeSeconds: Math.round(process.uptime()),
       memoryRssBytes: mem.rss,
       memoryHeapUsedBytes: mem.heapUsed,
+      buildKit: getBuildKitPaths().meta,
     },
     stats,
   };
@@ -439,7 +581,7 @@ async function startServer(): Promise<void> {
   app.get('/api/settings/export', (_req, res) => {
     const data = {
       exportedAt: new Date().toISOString(),
-      version: '1.0.0',
+      version: APP_VERSION,
       settings: db.getSettings(),
       schedules: db.listSchedules(),
     };
@@ -466,73 +608,72 @@ async function startServer(): Promise<void> {
   });
 
   // --- Windows Build Kit & Installer API ---
-  const BUILDKIT_ZIP_PATH = path.join(__dirname, 'public', 'rjsp-download-manager-v1.0-windows-buildkit.zip');
-  const BUILDKIT_META_PATH = path.join(__dirname, 'public', 'rjsp-download-manager-v1.0-windows-buildkit.json');
-
-  app.get('/api/buildkit/info', (_req, res) => {
+  app.get('/api/buildkit/info', async (_req, res) => {
     try {
-      if (fs.existsSync(BUILDKIT_META_PATH)) {
-        const raw = fs.readFileSync(BUILDKIT_META_PATH, 'utf8');
-        res.json(JSON.parse(raw));
-        return;
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      if (isBuildKitStale() && !IS_ELECTRON) {
+        await regenerateBuildKit(true);
       }
-      // If metadata not yet generated, return basic fallback
-      const exists = fs.existsSync(BUILDKIT_ZIP_PATH);
-      const stat = exists ? fs.statSync(BUILDKIT_ZIP_PATH) : null;
-      res.json({
-        appName: 'RJSP Download Manager',
-        author: 'RJSP (Rodney Jan S. Parian)',
-        version: '1.0.0',
-        fileName: 'rjsp-download-manager-v1.0-windows-buildkit.zip',
-        fileSizeBytes: stat?.size ?? 0,
-        fileSizeFormatted: stat ? `${(stat.size / (1024 * 1024)).toFixed(1)} MB` : 'Generating...',
-        downloadUrl: '/api/buildkit/download',
-        staticUrl: '/rjsp-download-manager-v1.0-windows-buildkit.zip',
-        exists,
-      });
-    } catch (err) {
+      const { meta } = getBuildKitPaths();
+      res.json(meta);
+    } catch {
       res.status(500).json({ error: 'Failed to read Build Kit information.' });
     }
   });
 
-  app.get('/api/buildkit/download', (_req, res) => {
-    if (!fs.existsSync(BUILDKIT_ZIP_PATH)) {
-      res.status(404).json({ error: 'Build Kit .zip not yet generated. Please wait or trigger generation.' });
-      return;
+  app.get('/api/buildkit/download', async (_req, res) => {
+    try {
+      if (isBuildKitStale() && !IS_ELECTRON) {
+        await regenerateBuildKit(true);
+      }
+      const { meta, zipPath } = getBuildKitPaths();
+      if (!isValidZipFile(zipPath)) {
+        res.status(404).json({ error: 'Build Kit .zip not yet generated. Please click Refresh Kit.' });
+        return;
+      }
+      const stat = fs.statSync(zipPath);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', stat.size);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `attachment; filename="${meta.fileName}"`);
+      const stream = fs.createReadStream(zipPath);
+      stream.pipe(res);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stream Build Kit.' });
     }
-    const stat = fs.statSync(BUILDKIT_ZIP_PATH);
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Length', stat.size);
-    res.setHeader('Content-Disposition', 'attachment; filename="rjsp-download-manager-v1.0-windows-buildkit.zip"');
-    const stream = fs.createReadStream(BUILDKIT_ZIP_PATH);
-    stream.pipe(res);
   });
 
-  app.get('/api/buildkit/base64', (_req, res) => {
-    if (!fs.existsSync(BUILDKIT_ZIP_PATH)) {
-      res.status(404).json({ error: 'Build Kit .zip not yet generated.' });
-      return;
+  app.get('/api/buildkit/base64', async (_req, res) => {
+    try {
+      if (isBuildKitStale() && !IS_ELECTRON) {
+        await regenerateBuildKit(true);
+      }
+      const { meta, zipPath } = getBuildKitPaths();
+      if (!isValidZipFile(zipPath)) {
+        res.status(404).json({ error: 'Build Kit .zip not yet generated.' });
+        return;
+      }
+      const buffer = fs.readFileSync(zipPath);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.json({
+        ok: true,
+        version: meta.version,
+        fileName: meta.fileName,
+        fileSizeBytes: buffer.length,
+        fileSizeFormatted: `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`,
+        sha256: meta.sha256,
+        dataBase64: buffer.toString('base64'),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to encode Build Kit.' });
     }
-    const buffer = fs.readFileSync(BUILDKIT_ZIP_PATH);
-    res.json({
-      ok: true,
-      fileName: 'rjsp-download-manager-v1.0-windows-buildkit.zip',
-      fileSizeBytes: buffer.length,
-      fileSizeFormatted: `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`,
-      dataBase64: buffer.toString('base64'),
-    });
   });
 
   app.post('/api/buildkit/generate', async (_req, res) => {
     try {
-      const { execSync } = await import('node:child_process');
-      execSync('python3 scripts/package-buildkit.py', { cwd: __dirname, stdio: 'inherit' });
-      if (fs.existsSync(BUILDKIT_META_PATH)) {
-        const raw = fs.readFileSync(BUILDKIT_META_PATH, 'utf8');
-        res.json({ ok: true, metadata: JSON.parse(raw) });
-      } else {
-        res.json({ ok: true });
-      }
+      const metadata = await regenerateBuildKit(true);
+      res.json({ ok: true, metadata });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate Build Kit.' });
     }
@@ -555,7 +696,12 @@ async function startServer(): Promise<void> {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RJSP Download Manager server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
+    console.log(`RJSP Download Manager v${APP_VERSION} server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
+    if (!IS_ELECTRON && isBuildKitStale()) {
+      void regenerateBuildKit(true).catch((err) => {
+        console.warn('Auto Build Kit refresh deferred:', err instanceof Error ? err.message : err);
+      });
+    }
   });
 
   const cleanShutdown = () => {
