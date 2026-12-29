@@ -33,7 +33,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.5.0';
+  return '1.6.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -136,6 +136,7 @@ function isBuildKitStale(): boolean {
       path.join(APP_ROOT, 'server'),
       path.join(APP_ROOT, 'electron'),
       path.join(APP_ROOT, 'scripts'),
+      path.join(APP_ROOT, 'build'),
     ]);
     return newestSourceMtime > zipMtime + 2000;
   } catch {
@@ -324,6 +325,19 @@ if (startupSettings.resumeIncompleteOnStartup && startupSettings.globalDownloadL
 async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && /^(chrome-extension|moz-extension|extension):\/\//i.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {

@@ -48,7 +48,7 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
   const [hostStatus, setHostStatus] = useState<BrowserHostStatus | null>(runtime.browserHostDetails ?? null);
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.5.0';
+  const appVersion = runtime.appVersion || '1.6.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 

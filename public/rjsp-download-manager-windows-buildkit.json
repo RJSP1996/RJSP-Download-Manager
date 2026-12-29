@@ -1,20 +1,20 @@
 {
   "appName": "RJSP Download Manager",
   "author": "RJSP (Rodney Jan S. Parian)",
-  "version": "1.5.0",
-  "fileName": "rjsp-download-manager-v1.5.0-windows-buildkit.zip",
-  "fileSizeBytes": 1493742,
-  "fileSizeFormatted": "1.4 MB",
-  "uncompressedSizeBytes": 2564436,
-  "uncompressedSizeFormatted": "2.4 MB",
-  "fileCount": 61,
-  "sha256": "512a73bb88e7e20c3a5998738f1bae8282d353b2f7df28df7cc3e194ae1d1e8d",
-  "generatedAt": "2026-12-29T22:43:44Z",
+  "version": "1.6.0",
+  "fileName": "rjsp-download-manager-v1.6.0-windows-buildkit.zip",
+  "fileSizeBytes": 2076001,
+  "fileSizeFormatted": "2.0 MB",
+  "uncompressedSizeBytes": 3210320,
+  "uncompressedSizeFormatted": "3.1 MB",
+  "fileCount": 75,
+  "sha256": "bb7bd1bacfe55e3ed44c30481fb02143e2958577f4d424f80ad2d8a9861aef66",
+  "generatedAt": "2026-12-29T23:20:56Z",
   "downloadUrl": "/api/buildkit/download",
-  "staticUrl": "/rjsp-download-manager-v1.5.0-windows-buildkit.zip",
+  "staticUrl": "/rjsp-download-manager-v1.6.0-windows-buildkit.zip",
   "instructions": [
     "Extract the .zip file on any Windows 10/11 (64-bit) computer.",
     "Double-click build.bat to install required build tools and compile the native Windows application.",
-    "Your installer will be ready in dist-electron\\RJSP Download Manager-1.5.0-x64.exe."
+    "Your installer will be ready in dist-electron\\RJSP Download Manager-1.6.0-x64.exe."
   ]
 }

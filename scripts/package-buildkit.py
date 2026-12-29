@@ -29,7 +29,7 @@ def read_app_version():
                 return ver
     except Exception:
         pass
-    return "1.5.0"
+    return "1.6.0"
 
 
 APP_VERSION = read_app_version()
@@ -111,6 +111,10 @@ def cleanup_old_buildkits():
 
 
 def package():
+    icon_ico = os.path.join(WORKSPACE_ROOT, "build", "icons", "icon.ico")
+    if not os.path.isfile(icon_ico):
+        raise FileNotFoundError(f"Missing required Windows icon asset: {icon_ico}")
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     cleanup_old_buildkits()
 

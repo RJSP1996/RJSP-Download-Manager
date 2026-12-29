@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $ProjectRoot
 $appVersion = (node -p "require('./package.json').version").Trim()
-if (-not $appVersion) { $appVersion = "1.5.0" }
+if (-not $appVersion) { $appVersion = "1.6.0" }
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host "         RJSP Download Manager - Windows Desktop Build Kit v$appVersion   " -ForegroundColor Cyan
