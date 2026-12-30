@@ -7,15 +7,18 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  GripVertical,
   Pause,
   Play,
   RotateCcw,
+  Search,
   ShieldCheck,
   Square,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
-import type { DownloadItem, LayoutDensity } from '../shared/types';
+import type { DownloadCategory, DownloadItem, LayoutDensity } from '../shared/types';
 import {
   computeOverallProgress,
   formatBytes,
@@ -41,11 +44,21 @@ interface DownloadsTableViewProps {
   onRemoveRequest: (item: DownloadItem) => void;
   onBulkAction: (ids: string[], action: 'pause' | 'resume' | 'cancel' | 'restart' | 'remove') => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
-  onReorderQueue?: (id: string, direction: 'up' | 'down') => Promise<void>;
+  onReorderQueue?: (id: string, target: 'up' | 'down' | number) => Promise<void>;
   defaultQueueOrder?: boolean;
 }
 
 type SortKey = 'queue' | 'date' | 'name' | 'size' | 'status' | 'speed' | 'progress';
+
+const CATEGORY_FILTER_OPTIONS: DownloadCategory[] = [
+  'Programs',
+  'Compressed',
+  'Videos',
+  'Audio',
+  'Documents',
+  'Images',
+  'Other',
+];
 
 export function DownloadsTableView({
   title,
@@ -70,20 +83,63 @@ export function DownloadsTableView({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(defaultQueueOrder ? 'asc' : 'desc');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
+  // Inline filter controls
+  const [filterQuery, setFilterQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [protocolFilter, setProtocolFilter] = useState<string>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+
+  // Drag-and-drop queue priority state
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  const hasActiveFilters =
+    filterQuery.trim() !== '' ||
+    statusFilter !== 'all' ||
+    protocolFilter !== 'all' ||
+    categoryFilter !== 'all';
+
+  const filteredItems = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (q && !item.filename.toLowerCase().includes(q) && !item.url.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'downloading') {
+          if (item.status !== 'downloading' && item.status !== 'connecting' && item.status !== 'verifying') {
+            return false;
+          }
+        } else if (statusFilter === 'failed') {
+          if (item.status !== 'failed' && item.status !== 'cancelled') return false;
+        } else if (item.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (protocolFilter !== 'all' && item.protocol !== protocolFilter) {
+        return false;
+      }
+      if (categoryFilter !== 'all' && item.category !== categoryFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [items, filterQuery, statusFilter, protocolFilter, categoryFilter]);
+
   const sorted = useMemo(() => {
     if (sortBy === 'queue') {
       const mult = sortDir === 'asc' ? 1 : -1;
-      return [...items].sort((a, b) => (a.queuePosition - b.queuePosition) * mult);
+      return [...filteredItems].sort((a, b) => (a.queuePosition - b.queuePosition) * mult);
     }
-    return sortDownloads(items, sortBy, sortDir);
-  }, [items, sortBy, sortDir]);
+    return sortDownloads(filteredItems, sortBy, sortDir);
+  }, [filteredItems, sortBy, sortDir]);
 
   const toggleSort = (key: SortKey) => {
     if (sortBy === key) {
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
       setSortBy(key);
-      setSortDir(key === 'name' ? 'asc' : 'desc');
+      setSortDir(key === 'name' || key === 'queue' ? 'asc' : 'desc');
     }
   };
 
@@ -106,6 +162,13 @@ export function DownloadsTableView({
     });
   };
 
+  const clearFilters = () => {
+    setFilterQuery('');
+    setStatusFilter('all');
+    setProtocolFilter('all');
+    setCategoryFilter('all');
+  };
+
   const selectedArray = Array.from(selectedIds).filter((id) => sorted.some((s) => s.id === id));
   const rowPad = density === 'compact' ? 'py-2' : 'py-3';
 
@@ -125,6 +188,70 @@ export function DownloadsTableView({
           <Download className="w-3.5 h-3.5" />
           <span>Add Download</span>
         </button>
+      </div>
+
+      {/* Inline Search, Status, Protocol & Category Filter Bar */}
+      <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
+        <div className="relative flex-1 min-w-[180px]">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            placeholder="Filter by filename or URL…"
+            aria-label="Filter downloads"
+            className="w-full h-7 pl-8 pr-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+          />
+        </div>
+        <select
+          aria-label="Filter by status"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+        >
+          <option value="all">All Statuses</option>
+          <option value="downloading">Downloading</option>
+          <option value="queued">Queued</option>
+          <option value="paused">Paused</option>
+          <option value="scheduled">Scheduled</option>
+          <option value="completed">Completed</option>
+          <option value="failed">Failed / Cancelled</option>
+        </select>
+        <select
+          aria-label="Filter by protocol"
+          value={protocolFilter}
+          onChange={(e) => setProtocolFilter(e.target.value)}
+          className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+        >
+          <option value="all">All Protocols</option>
+          <option value="https">HTTPS</option>
+          <option value="http">HTTP</option>
+          <option value="ftp">FTP</option>
+          <option value="internal-test">Local Test</option>
+        </select>
+        <select
+          aria-label="Filter by category"
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+        >
+          <option value="all">All Categories</option>
+          {CATEGORY_FILTER_OPTIONS.map((cat) => (
+            <option key={cat} value={cat}>
+              {cat}
+            </option>
+          ))}
+        </select>
+        {hasActiveFilters && (
+          <button
+            type="button"
+            onClick={clearFilters}
+            className="vk-btn h-7 px-2 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-main)] flex items-center gap-1"
+          >
+            <X className="w-3 h-3" />
+            <span>Clear</span>
+          </button>
+        )}
       </div>
 
       {/* Bulk action toolbar */}
@@ -173,24 +300,39 @@ export function DownloadsTableView({
       <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
         {sorted.length === 0 ? (
           <div className="px-6 py-14 text-center space-y-2.5">
-            <p className="text-sm font-medium text-[var(--text-main)]">{emptyTitle}</p>
-            <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">{emptySubtitle}</p>
+            <p className="text-sm font-medium text-[var(--text-main)]">
+              {hasActiveFilters ? 'No matching downloads' : emptyTitle}
+            </p>
+            <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
+              {hasActiveFilters ? 'Adjust or clear your active table filters to inspect all items.' : emptySubtitle}
+            </p>
             <div className="pt-2">
-              <button
-                type="button"
-                onClick={onOpenAddModal}
-                className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
-              >
-                Add Download
-              </button>
+              {hasActiveFilters ? (
+                <button
+                  type="button"
+                  onClick={clearFilters}
+                  className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                >
+                  Clear Filters
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenAddModal}
+                  className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                >
+                  Add Download
+                </button>
+              )}
             </div>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[820px]">
+            <table className="w-full text-left border-collapse min-w-[840px]">
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[11px] font-medium text-[var(--text-secondary)]">
-                  <th className="w-10 pl-4 pr-2 py-2.5">
+                  {onReorderQueue && <th className="w-7 pl-2 py-2.5" aria-label="Drag priority handle" />}
+                  <th className={`w-10 ${onReorderQueue ? 'pl-1' : 'pl-4'} pr-2 py-2.5`}>
                     <input
                       type="checkbox"
                       checked={allSelected}
@@ -229,19 +371,69 @@ export function DownloadsTableView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)] text-xs">
-                {sorted.map((item) => {
+                {sorted.map((item, idx) => {
                   const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
                   const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
+                  const isQueueable = Boolean(onReorderQueue) && item.status !== 'completed' && item.status !== 'cancelled';
                   const checked = selectedIds.has(item.id);
+                  const isDropTarget = dragOverId === item.id && draggedId !== item.id;
                   return (
                     <tr
                       key={item.id}
+                      draggable={isQueueable}
+                      onDragStart={(e) => {
+                        if (!isQueueable) return;
+                        setDraggedId(item.id);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', item.id);
+                      }}
+                      onDragOver={(e) => {
+                        if (!isQueueable || !draggedId || draggedId === item.id) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverId !== item.id) setDragOverId(item.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverId === item.id) setDragOverId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const sourceId = draggedId || e.dataTransfer.getData('text/plain');
+                        setDraggedId(null);
+                        setDragOverId(null);
+                        if (!onReorderQueue || !isQueueable || !sourceId || sourceId === item.id) return;
+                        const targetPos = item.queuePosition > 0 ? item.queuePosition : idx + 1;
+                        void onReorderQueue(sourceId, targetPos);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedId(null);
+                        setDragOverId(null);
+                      }}
                       onClick={() => onSelectDownload(item)}
                       className={`transition-colors cursor-pointer ${
+                        isDropTarget ? 'border-t-2 border-t-[var(--accent)] bg-[var(--accent-soft)]/50' : ''
+                      } ${
+                        draggedId === item.id ? 'opacity-50' : ''
+                      } ${
                         checked ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-hover)]/40'
                       }`}
                     >
-                      <td className={`pl-4 pr-2 ${rowPad}`} onClick={(e) => e.stopPropagation()}>
+                      {onReorderQueue && (
+                        <td
+                          className={`pl-2 ${rowPad} text-[var(--text-muted)]`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {isQueueable ? (
+                            <span
+                              title="Drag to reorder queue priority"
+                              className="inline-flex items-center justify-center w-5 h-6 cursor-grab active:cursor-grabbing hover:text-[var(--text-main)]"
+                            >
+                              <GripVertical className="w-3.5 h-3.5" />
+                            </span>
+                          ) : null}
+                        </td>
+                      )}
+                      <td className={`${onReorderQueue ? 'pl-1' : 'pl-4'} pr-2 ${rowPad}`} onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={checked}

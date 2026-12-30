@@ -26,17 +26,36 @@ function sendViaNativeHost(payload) {
   });
 }
 
+function normalizeMagnetOrUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (/^magnet:\/\/\??/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^magnet:\/\/\??/i, 'magnet:?');
+  }
+  return cleaned;
+}
+
+function isMagnetUrl(url) {
+  return /^magnet:\?/i.test(url) || url.includes('xt=urn:btih:');
+}
+
 async function sendViaLocalHttp(payload) {
   try {
     if (payload && payload.ping === true) {
       const resp = await fetch(`${DESKTOP_API_BASE}/api/health`);
       return { ok: resp.ok, via: 'http' };
     }
-    const url = typeof payload?.url === 'string' ? payload.url.trim() : '';
-    if (!/^(https?:\/\/|ftp:\/\/|magnet:\?)/i.test(url)) {
+    const rawUrl = typeof payload?.url === 'string' ? payload.url : '';
+    const url = normalizeMagnetOrUrl(rawUrl);
+    const isMagnet = isMagnetUrl(url);
+
+    if (!isMagnet && !/^(https?:\/\/|ftp:\/\/)/i.test(url)) {
       return { ok: false, error: 'Unsupported URL scheme' };
     }
-    const isMagnet = url.toLowerCase().startsWith('magnet:?');
+
     const endpoint = isMagnet ? '/api/torrents/magnet' : '/api/downloads';
     const bodyObj = isMagnet
       ? { magnetUri: url }
@@ -64,9 +83,13 @@ async function sendViaLocalHttp(payload) {
 }
 
 async function sendToDesktopApp(payload) {
-  const nativeRes = await sendViaNativeHost(payload);
+  const rawUrl = typeof payload?.url === 'string' ? payload.url : '';
+  const url = normalizeMagnetOrUrl(rawUrl);
+  const normalizedPayload = { ...payload, url };
+
+  const nativeRes = await sendViaNativeHost(normalizedPayload);
   if (nativeRes.ok) return { ...nativeRes, via: 'native' };
-  return sendViaLocalHttp(payload);
+  return sendViaLocalHttp(normalizedPayload);
 }
 
 function registerContextMenu() {
@@ -100,6 +123,21 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenu();
+});
+
+// Listen for messages from content.js (in-page magnet clicks) and popup
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message && (message.action === 'DOWNLOAD_MAGNET' || message.url)) {
+    sendToDesktopApp({
+      url: message.url,
+      referrer: message.referrer,
+      filename: message.filename,
+    })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : 'Failed' }));
+    return true; // Keep message channel open for async response
+  }
+  return false;
 });
 
 if (chrome.contextMenus?.onClicked) {
@@ -137,3 +175,4 @@ if (chrome.downloads?.onCreated) {
     });
   });
 }
+

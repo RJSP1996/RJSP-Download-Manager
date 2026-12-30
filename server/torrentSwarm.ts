@@ -257,6 +257,7 @@ export class TorrentSwarmSession {
     completedAt: number | null;
     downloadedBytes: number;
     uploadedBytes: number;
+    alreadyComplete?: boolean;
     callbacks: SwarmSessionCallbacks;
   }) {
     this.torrentId = opts.torrentId;
@@ -279,6 +280,11 @@ export class TorrentSwarmSession {
 
     if (this.pieceCount > 0) {
       this.initPieceStructures(opts.files);
+      if (opts.alreadyComplete || (this.totalBytes > 0 && this.downloadedBytes >= this.totalBytes)) {
+        for (let i = 0; i < this.pieceCount; i++) {
+          this.markHavePiece(i);
+        }
+      }
     }
   }
 
@@ -524,7 +530,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.5.0',
+      v: 'RJSP Download Manager 1.7.0',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;

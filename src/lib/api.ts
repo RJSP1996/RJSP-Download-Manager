@@ -5,6 +5,7 @@ import type {
   FilePriority,
   ProbeResult,
   ScheduleRule,
+  SitePreset,
   TorrentItem,
 } from '../shared/types';
 
@@ -70,10 +71,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  reorderDownload: (id: string, direction: 'up' | 'down') =>
+  reorderDownload: (id: string, target: 'up' | 'down' | number) =>
     requestJson<{ ok: true; changed: boolean }>(`/api/downloads/${encodeURIComponent(id)}/priority`, {
       method: 'POST',
-      body: JSON.stringify({ direction }),
+      body: JSON.stringify(typeof target === 'number' ? { targetPosition: target } : { direction: target }),
     }),
 
   setDownloadSpeedLimit: (id: string, speedLimitKbps: number) =>
@@ -110,6 +111,22 @@ export const api = {
       body: JSON.stringify({ contentBase64, ...opts }),
     }),
 
+  createTorrent: (payload: {
+    name?: string;
+    sourcePath?: string;
+    uploadedFiles?: Array<{ relativePath: string; contentBase64: string }>;
+    trackers?: string[];
+    pieceLengthKb?: number;
+    comment?: string;
+    isPrivate?: boolean;
+  }) =>
+    requestJson<{ torrent: TorrentItem; torrentFileName: string; magnetUri: string }>('/api/torrents/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getTorrentFileUrl: (id: string) => `/api/torrents/${encodeURIComponent(id)}/torrent-file`,
+
   pauseTorrent: (id: string) => requestJson<{ ok: true }>(`/api/torrents/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
   resumeTorrent: (id: string) => requestJson<{ ok: true }>(`/api/torrents/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
   announceTorrent: (id: string) => requestJson<{ ok: true }>(`/api/torrents/${encodeURIComponent(id)}/announce`, { method: 'POST' }),
@@ -143,6 +160,15 @@ export const api = {
     }),
   deleteSchedule: (id: string) =>
     requestJson<{ ok: true }>(`/api/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listSitePresets: () => requestJson<SitePreset[]>('/api/site-presets'),
+  saveSitePreset: (preset: Partial<SitePreset> & { domainPattern: string }) =>
+    requestJson<SitePreset>('/api/site-presets', {
+      method: 'POST',
+      body: JSON.stringify(preset),
+    }),
+  deleteSitePreset: (id: string) =>
+    requestJson<{ ok: true }>(`/api/site-presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   clearHistory: () => requestJson<{ ok: true }>('/api/history', { method: 'DELETE' }),
   cleanupTemp: () => requestJson<{ ok: true; removedFolders: number }>('/api/storage/cleanup-temp', { method: 'POST' }),

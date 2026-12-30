@@ -6,6 +6,7 @@ import {
   Menu,
   Minus,
   Package,
+  PictureInPicture2,
   Plus,
   Search,
   Square,
@@ -32,6 +33,8 @@ interface TitleBarProps {
   onToggleSpeedLimit: () => void;
   onOpenAddModal: () => void;
   onToggleMobileNav: () => void;
+  miniOverlayOpen: boolean;
+  onToggleMiniOverlay: () => void;
   onNotifyPreviewWindowAction: (action: string) => void;
 }
 
@@ -45,6 +48,8 @@ export function TitleBar({
   onToggleSpeedLimit,
   onOpenAddModal,
   onToggleMobileNav,
+  miniOverlayOpen,
+  onToggleMiniOverlay,
   onNotifyPreviewWindowAction,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
@@ -161,6 +166,20 @@ export function TitleBar({
           <span className="hidden xl:inline font-mono-tabular">
             {speedLimitKbps > 0 ? `${Math.round(speedLimitKbps)} KB/s` : 'Unlimited'}
           </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleMiniOverlay}
+          title={miniOverlayOpen ? 'Exit Mini Speed Overlay' : 'Open Mini Speed Overlay'}
+          aria-label="Toggle Mini Speed Overlay"
+          className={`vk-btn h-7 w-7 rounded-md flex items-center justify-center shrink-0 border ${
+            miniOverlayOpen
+              ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]'
+              : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]'
+          }`}
+        >
+          <PictureInPicture2 className="w-3.5 h-3.5" />
         </button>
 
         {/* Windows Build Kit button: Available ONLY in the Web version */}

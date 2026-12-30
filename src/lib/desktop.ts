@@ -90,3 +90,33 @@ export async function desktopGetBrowserHostStatus(): Promise<BrowserHostStatus> 
 export function getAppIconSrc(): string {
   return '/app-icon.png';
 }
+
+export async function desktopSetProgressBar(progress: number): Promise<void> {
+  if (window.vektorDesktop?.setProgressBar) {
+    await window.vektorDesktop.setProgressBar(progress);
+  }
+}
+
+export async function desktopSetMiniMode(enabled: boolean): Promise<boolean> {
+  if (window.vektorDesktop?.setMiniMode) {
+    return window.vektorDesktop.setMiniMode(enabled);
+  }
+  return enabled;
+}
+
+export async function desktopSelectTorrentSource(mode: 'file' | 'folder'): Promise<string | null> {
+  if (window.vektorDesktop?.selectTorrentSource) {
+    return window.vektorDesktop.selectTorrentSource(mode);
+  }
+  return null;
+}
+
+export function desktopOnExternalTorrent(
+  cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void,
+): () => void {
+  if (window.vektorDesktop?.onExternalTorrent) {
+    return window.vektorDesktop.onExternalTorrent(cb);
+  }
+  return () => {};
+}
+

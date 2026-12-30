@@ -1,17 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Download,
   FolderOpen,
   Globe,
+  KeyRound,
   Monitor,
   Package,
+  Plus,
   RefreshCw,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AccentPreset, AppSettings, BrowserHostStatus, LayoutDensity, RuntimeInfo, ThemeMode } from '../shared/types';
-import { formatBytes } from '../shared/utils';
+import type { AccentPreset, AppSettings, BrowserHostStatus, LayoutDensity, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
+import { formatBytes, formatCustomHeadersText, parseCustomHeadersText } from '../shared/utils';
 import {
   desktopGetBrowserHostStatus,
   desktopRegisterBrowserHost,
@@ -23,8 +25,11 @@ import { api, downloadBuildKitZip } from '../lib/api';
 interface SettingsViewProps {
   settings: AppSettings;
   runtime: RuntimeInfo;
+  sitePresets: SitePreset[];
   onUpdate: (patch: Partial<AppSettings>) => Promise<void>;
   onCleanupTemp: () => Promise<void>;
+  onSaveSitePreset: (preset: Partial<SitePreset> & { domainPattern: string }) => Promise<void>;
+  onDeleteSitePreset: (id: string) => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
@@ -38,7 +43,16 @@ const ACCENT_OPTIONS: Array<{ id: AccentPreset; label: string; swatch: string }>
   { id: 'rose', label: 'Rose', swatch: '#FB7185' },
 ];
 
-export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNotify }: SettingsViewProps) {
+export function SettingsView({
+  settings,
+  runtime,
+  sitePresets,
+  onUpdate,
+  onCleanupTemp,
+  onSaveSitePreset,
+  onDeleteSitePreset,
+  onNotify,
+}: SettingsViewProps) {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [rebuildingKit, setRebuildingKit] = useState(false);
   const [downloadingKit, setDownloadingKit] = useState(false);
@@ -46,9 +60,20 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
   const [extensionId, setExtensionId] = useState('');
   const [registeringHost, setRegisteringHost] = useState(false);
   const [hostStatus, setHostStatus] = useState<BrowserHostStatus | null>(runtime.browserHostDetails ?? null);
+
+  // Site preset draft state
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [presetLabel, setPresetLabel] = useState('');
+  const [presetDomain, setPresetDomain] = useState('');
+  const [presetUser, setPresetUser] = useState('');
+  const [presetPassword, setPresetPassword] = useState('');
+  const [presetCookie, setPresetCookie] = useState('');
+  const [presetHeadersText, setPresetHeadersText] = useState('');
+  const [savingPreset, setSavingPreset] = useState(false);
+
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.6.0';
+  const appVersion = runtime.appVersion || '1.7.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -57,6 +82,53 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
       void desktopGetBrowserHostStatus().then((st) => setHostStatus(st));
     }
   }, [tab, native]);
+
+  const resetPresetDraft = () => {
+    setEditingPresetId(null);
+    setPresetLabel('');
+    setPresetDomain('');
+    setPresetUser('');
+    setPresetPassword('');
+    setPresetCookie('');
+    setPresetHeadersText('');
+  };
+
+  const handleEditPreset = (p: SitePreset) => {
+    setEditingPresetId(p.id);
+    setPresetLabel(p.label);
+    setPresetDomain(p.domainPattern);
+    setPresetUser(p.username);
+    setPresetPassword(p.password);
+    setPresetCookie(p.cookie);
+    setPresetHeadersText(formatCustomHeadersText(p.headers));
+  };
+
+  const handleSavePresetSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!presetDomain.trim()) {
+      onNotify('Enter a domain pattern such as *.example.com or files.example.org.', 'error');
+      return;
+    }
+    setSavingPreset(true);
+    try {
+      await onSaveSitePreset({
+        id: editingPresetId ?? undefined,
+        label: presetLabel.trim() || presetDomain.trim(),
+        domainPattern: presetDomain.trim(),
+        username: presetUser.trim(),
+        password: presetPassword,
+        cookie: presetCookie.trim(),
+        headers: parseCustomHeadersText(presetHeadersText),
+        enabled: true,
+      });
+      onNotify(editingPresetId ? 'Updated site preset.' : 'Saved new site preset.', 'success');
+      resetPresetDraft();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save site preset.', 'error');
+    } finally {
+      setSavingPreset(false);
+    }
+  };
 
   const handleRegisterBrowserHost = async () => {
     if (registeringHost) return;
@@ -257,7 +329,7 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
         )}
 
         {tab === 'downloads' && (
-          <div className="space-y-4 text-xs">
+          <div className="space-y-5 text-xs">
             <div className="space-y-1.5">
               <label className="text-[11px] text-[var(--text-secondary)]">Default Download Folder</label>
               <div className="flex gap-2">
@@ -312,7 +384,7 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
               </label>
             </div>
 
-            <div className="pt-2">
+            <div className="pt-1">
               <SwitchRow
                 label="Sort files into category folders"
                 desc="Automatically create Programs, Compressed, Videos, Documents, etc."
@@ -331,6 +403,161 @@ export function SettingsView({ settings, runtime, onUpdate, onCleanupTemp, onNot
                 checked={settings.resumeIncompleteOnStartup}
                 onChange={(v) => void onUpdate({ resumeIncompleteOnStartup: v })}
               />
+            </div>
+
+            {/* Per-Site Saved Login & Cookie Header Presets */}
+            <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[var(--accent)]" />
+                <div>
+                  <div className="font-semibold text-[var(--text-main)]">Per-Site Auth &amp; Cookie Presets</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Automatically attach saved Basic auth, Cookies, and custom HTTP headers for matching domains
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={(e) => void handleSavePresetSubmit(e)} className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3 space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Label</span>
+                    <input
+                      type="text"
+                      value={presetLabel}
+                      onChange={(e) => setPresetLabel(e.target.value)}
+                      placeholder="e.g. Private Mirror"
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Domain Pattern</span>
+                    <input
+                      type="text"
+                      value={presetDomain}
+                      onChange={(e) => setPresetDomain(e.target.value)}
+                      placeholder="*.example.com or files.example.org"
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Username (optional)</span>
+                    <input
+                      type="text"
+                      value={presetUser}
+                      onChange={(e) => setPresetUser(e.target.value)}
+                      placeholder="HTTP Basic username"
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Password (optional)</span>
+                    <input
+                      type="password"
+                      value={presetPassword}
+                      onChange={(e) => setPresetPassword(e.target.value)}
+                      placeholder="HTTP Basic password"
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                    />
+                  </label>
+                </div>
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Cookie Header Value (optional)</span>
+                  <input
+                    type="text"
+                    value={presetCookie}
+                    onChange={(e) => setPresetCookie(e.target.value)}
+                    placeholder="session_id=...; token=..."
+                    className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                  />
+                </label>
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Extra Headers (one Key: Value per line)</span>
+                  <textarea
+                    rows={2}
+                    value={presetHeadersText}
+                    onChange={(e) => setPresetHeadersText(e.target.value)}
+                    placeholder={'Referer: https://example.com/\nX-API-Key: ...'}
+                    className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
+                  />
+                </label>
+                <div className="flex items-center gap-2 pt-0.5">
+                  <button
+                    type="submit"
+                    disabled={savingPreset}
+                    className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold flex items-center gap-1 hover:brightness-110 disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{editingPresetId ? 'Update Preset' : 'Save Preset'}</span>
+                  </button>
+                  {editingPresetId && (
+                    <button
+                      type="button"
+                      onClick={resetPresetDraft}
+                      className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-main)]"
+                    >
+                      Cancel Edit
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {sitePresets.length > 0 && (
+                <div className="divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)]/50">
+                  {sitePresets.map((p) => (
+                    <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-medium text-[var(--text-main)] truncate">{p.label || p.domainPattern}</div>
+                        <div className="text-[11px] font-mono-tabular text-[var(--text-muted)] truncate">
+                          {p.domainPattern}
+                          {p.username ? ` · User: ${p.username}` : ''}
+                          {p.cookie ? ' · Cookie saved' : ''}
+                          {Object.keys(p.headers || {}).length > 0 ? ` · ${Object.keys(p.headers).length} header(s)` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={p.enabled}
+                          aria-label={`Toggle preset ${p.label || p.domainPattern}`}
+                          onClick={() =>
+                            void onSaveSitePreset({ ...p, enabled: !p.enabled })
+                          }
+                          className={`vk-btn w-9 h-5 rounded-full relative transition-colors ${
+                            p.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          <span
+                            className={`w-3.5 h-3.5 rounded-full bg-white absolute top-0.75 transition-transform ${
+                              p.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleEditPreset(p)}
+                          className="vk-btn h-7 px-2 rounded-md bg-[var(--bg-card)] border border-[var(--border)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-main)]"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onDeleteSitePreset(p.id).then(() => {
+                              if (editingPresetId === p.id) resetPresetDraft();
+                              onNotify('Deleted site preset.', 'info');
+                            })
+                          }
+                          aria-label={`Delete preset ${p.label || p.domainPattern}`}
+                          className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--error)]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between">

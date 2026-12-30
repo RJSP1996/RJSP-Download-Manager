@@ -1,23 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSitePresetHeaders,
   categorizeFile,
   computeEtaSeconds,
   computeOverallProgress,
   detectLinkType,
   extractDownloadLinksFromText,
   extractFilenameFromUrl,
+  findMatchingSitePreset,
   formatBytes,
   formatEta,
   formatRatio,
   formatSpeed,
+  matchSitePresetDomain,
   parseCustomHeadersText,
   parseMagnetUri,
   parseMirrorUrlsText,
   sanitizeFilename,
   validateDownloadUrl,
 } from './utils';
-import { bencode, parseCompactPeers, parseInfoDict, parseTorrentBuffer } from './bencode';
+import { bencode, parseCompactNodes, parseCompactPeers, parseInfoDict, parseTorrentBuffer } from './bencode';
+import type { SitePreset } from './types';
 
 test('detectLinkType identifies supported protocols accurately', () => {
   assert.equal(detectLinkType('https://example.com/archive.zip'), 'https');
@@ -53,6 +57,22 @@ test('parseMagnetUri extracts infoHash, name, trackers, and exact length', () =>
   assert.equal(magnet.name, 'Debian ISO');
   assert.equal(magnet.trackers.length, 2);
   assert.equal(magnet.exactLength, 4294967296);
+
+  // Quoted magnet link from browser shell
+  const quoted = parseMagnetUri(
+    '"magnet:?xt=urn:btih:1122334455667788990011223344556677889900&dn=Quoted+Torrent"',
+  );
+  assert.ok(quoted);
+  assert.equal(quoted.infoHash, '1122334455667788990011223344556677889900');
+  assert.equal(quoted.name, 'Quoted Torrent');
+
+  // Browser magnet:// protocol with trailing slash
+  const browserScheme = parseMagnetUri(
+    'magnet://?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd&dn=Browser+Variant/',
+  );
+  assert.ok(browserScheme);
+  assert.equal(browserScheme.infoHash, 'aabbccddeeff00112233445566778899aabbccdd');
+  assert.equal(browserScheme.name, 'Browser Variant');
 });
 
 test('sanitizeFilename prevents path traversal and illegal Windows chars', () => {
@@ -184,3 +204,47 @@ test('parseCompactPeers and parseInfoDict parse BEncode peer & metadata buffers'
   assert.equal(parsedInfo.pieceCount, 4);
   assert.equal(parsedInfo.files.length, 1);
 });
+
+test('matchSitePresetDomain and buildSitePresetHeaders match domains and encode Basic Auth', () => {
+  assert.equal(matchSitePresetDomain('*.example.org', 'cdn.example.org'), true);
+  assert.equal(matchSitePresetDomain('*.example.org', 'example.org'), true);
+  assert.equal(matchSitePresetDomain('dl.example.org', 'other.example.org'), false);
+
+  const presets: SitePreset[] = [
+    {
+      id: 'p1',
+      domainPattern: '*.releases.org',
+      label: 'Releases Auth',
+      username: 'alice',
+      password: 'secret',
+      cookie: 'sid=xyz123',
+      headers: { Referer: 'https://releases.org/' },
+      enabled: true,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  const matched = findMatchingSitePreset('https://dl.releases.org/pack.iso', presets);
+  assert.ok(matched);
+  const hdrs = buildSitePresetHeaders(matched);
+  assert.equal(hdrs.Cookie, 'sid=xyz123');
+  assert.equal(hdrs.Referer, 'https://releases.org/');
+  assert.equal(hdrs.Authorization, `Basic ${Buffer.from('alice:secret').toString('base64')}`);
+});
+
+test('parseCompactNodes parses BEP-5 26-byte compact DHT nodes', () => {
+  const buf = new Uint8Array(26);
+  for (let i = 0; i < 20; i++) buf[i] = i + 1;
+  buf[20] = 67;
+  buf[21] = 215;
+  buf[22] = 246;
+  buf[23] = 10;
+  buf[24] = 0x1a;
+  buf[25] = 0xe1; // 6881
+  const nodes = parseCompactNodes(buf);
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].address, '67.215.246.10');
+  assert.equal(nodes[0].port, 6881);
+  assert.equal(nodes[0].idHex.length, 40);
+});
+

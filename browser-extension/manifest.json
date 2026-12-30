@@ -1,13 +1,20 @@
 {
   "manifest_version": 3,
   "name": "RJSP Download Manager Integration",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Auto-intercept browser downloads and send HTTP, HTTPS, FTP, and magnet links directly to RJSP Download Manager.",
   "permissions": ["contextMenus", "nativeMessaging", "activeTab", "downloads", "storage"],
   "host_permissions": ["http://127.0.0.1:37419/*", "http://localhost:37419/*"],
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "RJSP Download Manager",

@@ -5,10 +5,12 @@ import https from 'node:https';
 import path from 'node:path';
 import type { DownloadItem, DownloadSegment, ProbeResult } from '../src/shared/types';
 import {
+  buildSitePresetHeaders,
   categorizeFile,
   computeEtaSeconds,
   detectLinkType,
   extractFilenameFromUrl,
+  findMatchingSitePreset,
   INTERNAL_TEST_SCHEME,
   parseMagnetUri,
   sanitizeFilename,
@@ -101,6 +103,36 @@ export class DirectDownloadEngine {
 
   getActiveCount(): number {
     return this.activeJobs.size;
+  }
+
+  private resolveEffectiveHeaders(
+    rawUrl: string,
+    explicitHeaders?: Record<string, string> | null,
+  ): Record<string, string> | null {
+    const merged: Record<string, string> = {};
+    const lowerToKey = new Map<string, string>();
+    const setKey = (k: string, v: string) => {
+      const cleanK = k.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+      const cleanV = String(v).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+      if (!cleanK || !cleanV || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(cleanK)) return;
+      const prevKey = lowerToKey.get(cleanK.toLowerCase());
+      if (prevKey && prevKey !== cleanK) delete merged[prevKey];
+      lowerToKey.set(cleanK.toLowerCase(), cleanK);
+      merged[cleanK] = cleanV;
+    };
+
+    const preset = findMatchingSitePreset(rawUrl, db.listSitePresets());
+    if (preset) {
+      for (const [k, v] of Object.entries(buildSitePresetHeaders(preset))) {
+        setKey(k, v);
+      }
+    }
+    if (explicitHeaders) {
+      for (const [k, v] of Object.entries(explicitHeaders)) {
+        setKey(k, v);
+      }
+    }
+    return Object.keys(merged).length > 0 ? merged : null;
   }
 
   async probe(rawUrl: string, customHeaders?: Record<string, string> | null): Promise<ProbeResult> {
@@ -197,7 +229,8 @@ export class DirectDownloadEngine {
 
     try {
       const validated = await validateExternalHttpUrl(url);
-      const info = await this.probeHttpWithRedirects(validated, 0, customHeaders);
+      const effectiveHeaders = this.resolveEffectiveHeaders(url, customHeaders);
+      const info = await this.probeHttpWithRedirects(validated, 0, effectiveHeaders);
       const dup = db.findDownloadByUrl(url);
       return {
         url,
@@ -390,16 +423,7 @@ export class DirectDownloadEngine {
       }
     }
 
-    const cleanHeaders: Record<string, string> = {};
-    if (input.customHeaders) {
-      for (const [k, v] of Object.entries(input.customHeaders)) {
-        const key = k.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
-        const val = String(v).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
-        if (key && val && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) {
-          cleanHeaders[key] = val;
-        }
-      }
-    }
+    const cleanHeaders = this.resolveEffectiveHeaders(url, input.customHeaders) ?? {};
 
     const rawName = input.filename?.trim() || extractFilenameFromUrl(url);
     const filename = sanitizeFilename(rawName);
@@ -471,8 +495,8 @@ export class DirectDownloadEngine {
     this.onChange();
   }
 
-  reorderQueue(id: string, direction: 'up' | 'down'): boolean {
-    const changed = db.reorderDownloadQueue(id, direction);
+  reorderQueue(id: string, target: 'up' | 'down' | number): boolean {
+    const changed = db.reorderDownloadQueue(id, target);
     if (changed) this.onChange();
     return changed;
   }

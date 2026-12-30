@@ -23,17 +23,35 @@ function sendViaNativeHost(payload) {
   });
 }
 
+function normalizeMagnetOrUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (/^magnet:\/\/\??/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^magnet:\/\/\??/i, 'magnet:?');
+  }
+  return cleaned;
+}
+
+function isMagnetUrl(url) {
+  return /^magnet:\?/i.test(url) || url.includes('xt=urn:btih:');
+}
+
 async function sendViaLocalHttp(payload) {
   try {
     if (payload && payload.ping === true) {
       const resp = await fetch(`${DESKTOP_API_BASE}/api/health`);
       return { ok: resp.ok, via: 'http' };
     }
-    const url = typeof payload?.url === 'string' ? payload.url.trim() : '';
-    if (!/^(https?:\/\/|ftp:\/\/|magnet:\?)/i.test(url)) {
+    const rawUrl = typeof payload?.url === 'string' ? payload.url : '';
+    const url = normalizeMagnetOrUrl(rawUrl);
+    const isMagnet = isMagnetUrl(url);
+
+    if (!isMagnet && !/^(https?:\/\/|ftp:\/\/)/i.test(url)) {
       return { ok: false, error: 'Unsupported URL scheme.' };
     }
-    const isMagnet = url.toLowerCase().startsWith('magnet:?');
     const endpoint = isMagnet ? '/api/torrents/magnet' : '/api/downloads';
     const bodyObj = isMagnet
       ? { magnetUri: url }

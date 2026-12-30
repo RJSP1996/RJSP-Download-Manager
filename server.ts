@@ -7,7 +7,8 @@ import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import http from 'node:http';
 import https from 'node:https';
-import type { AppSettings, AppSnapshot, BuildKitInfo, FilePriority, ScheduleRule, StorageInfo } from './src/shared/types';
+import crypto from 'node:crypto';
+import type { AppSettings, AppSnapshot, BuildKitInfo, FilePriority, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
 import { extractDownloadLinksFromText } from './src/shared/utils';
 import { db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
@@ -21,9 +22,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_ROOT = path.basename(__dirname) === 'dist-electron-main' ? path.dirname(__dirname) : __dirname;
 
-const PORT = Number(process.env.PORT || '3000');
-const IS_PROD = process.env.NODE_ENV === 'production';
 const IS_ELECTRON = process.env.VEKTOR_ELECTRON === '1' || process.env.RJSP_ELECTRON === '1';
+const PORT = IS_ELECTRON ? Number(process.env.PORT || '37419') : 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
 
 function readAppVersion(): string {
   try {
@@ -33,7 +34,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.6.0';
+  return '1.7.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -199,9 +200,11 @@ function buildSnapshot(): AppSnapshot {
     ...t,
     peerList: torrentEngine.getLivePeerList(t.id),
     speedHistory: torrentEngine.getLiveSpeedHistory(t.id),
+    hasTorrentFile: torrentEngine.hasTorrentFile(t.infoHash),
   }));
   const history = db.listHistory(250);
   const schedules = db.listSchedules();
+  const sitePresets = db.listSitePresets();
   const settings = db.getSettings();
   const speedHistory = db.getSpeedSamples(60);
   const storage = readStorageInfo();
@@ -241,6 +244,7 @@ function buildSnapshot(): AppSnapshot {
     torrents,
     history,
     schedules,
+    sitePresets,
     settings,
     speedHistory,
     storage,
@@ -264,6 +268,7 @@ function buildSnapshot(): AppSnapshot {
       memoryRssBytes: mem.rss,
       memoryHeapUsedBytes: mem.heapUsed,
       buildKit: getBuildKitPaths().meta,
+      dhtNodes: torrentEngine.getDhtNodeCount(),
       browserHostDetails: {
         supported: process.platform === 'win32',
         installed: browserIntegrationInstalled,
@@ -324,7 +329,7 @@ if (startupSettings.resumeIncompleteOnStartup && startupSettings.globalDownloadL
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '50mb' }));
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (typeof origin === 'string' && /^(chrome-extension|moz-extension|extension):\/\//i.test(origin)) {
@@ -496,12 +501,14 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/downloads/:id/priority', (req, res) => {
+    const targetPos = typeof req.body?.targetPosition === 'number' ? req.body.targetPosition : null;
     const direction = req.body?.direction === 'up' ? 'up' : req.body?.direction === 'down' ? 'down' : null;
-    if (!direction) {
-      res.status(400).json({ error: 'Invalid direction.' });
+    const arg = targetPos !== null ? targetPos : direction;
+    if (arg === null) {
+      res.status(400).json({ error: 'Provide direction (up/down) or targetPosition.' });
       return;
     }
-    const changed = directEngine.reorderQueue(req.params.id, direction);
+    const changed = directEngine.reorderQueue(req.params.id, arg);
     res.json({ ok: true, changed });
   });
 
@@ -609,6 +616,45 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/torrents/create', async (req, res) => {
+    try {
+      const trackersRaw = Array.isArray(req.body?.trackers)
+        ? req.body.trackers.filter((x: unknown): x is string => typeof x === 'string')
+        : typeof req.body?.trackersText === 'string'
+        ? req.body.trackersText.split(/[\r\n,]+/).map((s: string) => s.trim()).filter(Boolean)
+        : undefined;
+      const result = await torrentEngine.createAndSeedTorrent({
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        sourcePath: typeof req.body?.sourcePath === 'string' ? req.body.sourcePath : undefined,
+        uploadedFiles: Array.isArray(req.body?.uploadedFiles) ? req.body.uploadedFiles : undefined,
+        trackers: trackersRaw,
+        pieceLengthKb: typeof req.body?.pieceLengthKb === 'number' ? req.body.pieceLengthKb : undefined,
+        comment: typeof req.body?.comment === 'string' ? req.body.comment : undefined,
+        isPrivate: Boolean(req.body?.isPrivate),
+      });
+      res.status(201).json({
+        ...result,
+        torrent: {
+          ...result.torrent,
+          hasTorrentFile: torrentEngine.hasTorrentFile(result.torrent.id),
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create .torrent file.' });
+    }
+  });
+
+  app.get('/api/torrents/:id/torrent-file', (req, res) => {
+    const t = db.getTorrent(req.params.id);
+    const torrentPath = torrentEngine.getTorrentFilePath(req.params.id);
+    if (!t || !torrentPath) {
+      res.status(404).json({ error: '.torrent metadata file not available.' });
+      return;
+    }
+    const safeName = `${t.name.replace(/[^\w.-]+/g, '_') || 'download'}.torrent`;
+    res.download(torrentPath, safeName);
+  });
+
   app.post('/api/torrents/:id/pause', (req, res) => {
     torrentEngine.pauseTorrent(req.params.id);
     res.json({ ok: true });
@@ -693,6 +739,50 @@ async function startServer(): Promise<void> {
 
   app.delete('/api/schedules/:id', (req, res) => {
     db.deleteSchedule(req.params.id);
+    scheduleBroadcast();
+    res.json({ ok: true });
+  });
+
+  // --- Per-Site Login & Cookie Presets API ---
+  app.get('/api/site-presets', (_req, res) => {
+    res.json(db.listSitePresets());
+  });
+
+  app.post('/api/site-presets', (req, res) => {
+    const body = req.body as Partial<SitePreset>;
+    const domainPattern = typeof body?.domainPattern === 'string' ? body.domainPattern.trim().toLowerCase() : '';
+    if (!domainPattern) {
+      res.status(400).json({ error: 'Domain pattern is required (e.g. *.example.com).' });
+      return;
+    }
+    const now = Date.now();
+    const cleanHeaders: Record<string, string> = {};
+    if (body.headers && typeof body.headers === 'object') {
+      for (const [k, v] of Object.entries(body.headers)) {
+        const cleanK = k.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+        const cleanV = String(v).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+        if (cleanK && cleanV) cleanHeaders[cleanK] = cleanV;
+      }
+    }
+    const preset: SitePreset = {
+      id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `preset_${crypto.randomUUID().slice(0, 10)}`,
+      domainPattern,
+      label: typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 80) : domainPattern,
+      username: typeof body.username === 'string' ? body.username : '',
+      password: typeof body.password === 'string' ? body.password : '',
+      cookie: typeof body.cookie === 'string' ? body.cookie.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim() : '',
+      headers: cleanHeaders,
+      enabled: body.enabled !== false,
+      createdAt: typeof body.createdAt === 'number' ? body.createdAt : now,
+      updatedAt: now,
+    };
+    db.upsertSitePreset(preset);
+    scheduleBroadcast();
+    res.json(preset);
+  });
+
+  app.delete('/api/site-presets/:id', (req, res) => {
+    db.deleteSitePreset(req.params.id);
     scheduleBroadcast();
     res.json({ ok: true });
   });

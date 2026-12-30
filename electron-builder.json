@@ -58,5 +58,14 @@
       "name": "Magnet Link",
       "schemes": ["magnet"]
     }
+  ],
+  "fileAssociations": [
+    {
+      "ext": "torrent",
+      "name": "BitTorrent File",
+      "description": "BitTorrent Metadata File",
+      "icon": "build/icons/icon.ico",
+      "role": "Viewer"
+    }
   ]
 }

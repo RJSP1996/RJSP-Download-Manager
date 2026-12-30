@@ -11,6 +11,7 @@ import type {
   HistoryEntry,
   LinkType,
   ScheduleRule,
+  SitePreset,
   SpeedSample,
   TorrentFileItem,
   TorrentItem,
@@ -222,6 +223,19 @@ class VektorDatabase {
         timestamp INTEGER NOT NULL,
         download_bps INTEGER NOT NULL,
         upload_bps INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS site_presets (
+        id TEXT PRIMARY KEY,
+        domain_pattern TEXT NOT NULL,
+        label TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        password TEXT NOT NULL DEFAULT '',
+        cookie TEXT NOT NULL DEFAULT '',
+        headers_json TEXT NOT NULL DEFAULT '{}',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
@@ -454,7 +468,7 @@ class VektorDatabase {
     this.db.prepare(`UPDATE downloads SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   }
 
-  reorderDownloadQueue(id: string, direction: 'up' | 'down'): boolean {
+  reorderDownloadQueue(id: string, target: 'up' | 'down' | number): boolean {
     const rows = this.db
       .prepare('SELECT id, queue_position, priority, status FROM downloads ORDER BY queue_position ASC, created_at DESC')
       .all() as Array<{ id: string; queue_position: number; priority: number; status: string }>;
@@ -464,22 +478,24 @@ class VektorDatabase {
     const idx = activeQueue.findIndex((r) => r.id === id);
     if (idx === -1) return false;
 
-    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (swapIdx < 0 || swapIdx >= activeQueue.length) return false;
+    let destIdx = idx;
+    if (typeof target === 'number') {
+      destIdx = Math.max(0, Math.min(activeQueue.length - 1, Math.round(target) - 1));
+    } else {
+      destIdx = target === 'up' ? idx - 1 : idx + 1;
+    }
+    if (destIdx < 0 || destIdx >= activeQueue.length || destIdx === idx) return false;
 
-    const target = activeQueue[idx];
-    const neighbor = activeQueue[swapIdx];
-    const temp = activeQueue[idx];
-    activeQueue[idx] = neighbor;
-    activeQueue[swapIdx] = temp;
+    const [moved] = activeQueue.splice(idx, 1);
+    activeQueue.splice(destIdx, 0, moved);
 
     this.db.exec('BEGIN TRANSACTION;');
     try {
       const upd = this.db.prepare('UPDATE downloads SET queue_position = ?, priority = ?, updated_at = ? WHERE id = ?');
       const now = Date.now();
       activeQueue.forEach((row, i) => {
-        const nextPriority = row.id === target.id
-          ? (direction === 'up' ? Math.max(1, Math.min(10, row.priority - 1)) : Math.max(1, Math.min(10, row.priority + 1)))
+        const nextPriority = row.id === moved.id
+          ? Math.max(1, Math.min(10, Math.round(1 + (i / Math.max(1, activeQueue.length - 1)) * 9)))
           : row.priority;
         upd.run(i + 1, nextPriority, now, row.id);
       });
@@ -847,6 +863,60 @@ class VektorDatabase {
 
   deleteSchedule(id: string): void {
     this.db.prepare('DELETE FROM schedules WHERE id = ?').run(id);
+  }
+
+  // --- Per-Site Auth & Cookie Presets ---
+  listSitePresets(): SitePreset[] {
+    const rows = this.db.prepare('SELECT * FROM site_presets ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      domainPattern: String(r.domain_pattern),
+      label: String(r.label),
+      username: String(r.username ?? ''),
+      password: String(r.password ?? ''),
+      cookie: String(r.cookie ?? ''),
+      headers: (() => {
+        try {
+          return JSON.parse(String(r.headers_json || '{}')) as Record<string, string>;
+        } catch {
+          return {};
+        }
+      })(),
+      enabled: Boolean(r.enabled),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  upsertSitePreset(preset: SitePreset): void {
+    this.db.prepare(`
+      INSERT INTO site_presets (id, domain_pattern, label, username, password, cookie, headers_json, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        domain_pattern = excluded.domain_pattern,
+        label = excluded.label,
+        username = excluded.username,
+        password = excluded.password,
+        cookie = excluded.cookie,
+        headers_json = excluded.headers_json,
+        enabled = excluded.enabled,
+        updated_at = excluded.updated_at
+    `).run(
+      preset.id,
+      preset.domainPattern.trim().toLowerCase(),
+      preset.label.trim() || preset.domainPattern.trim(),
+      preset.username ?? '',
+      preset.password ?? '',
+      preset.cookie ?? '',
+      JSON.stringify(preset.headers ?? {}),
+      preset.enabled ? 1 : 0,
+      preset.createdAt,
+      preset.updatedAt,
+    );
+  }
+
+  deleteSitePreset(id: string): void {
+    this.db.prepare('DELETE FROM site_presets WHERE id = ?').run(id);
   }
 
   // --- Speed samples ---

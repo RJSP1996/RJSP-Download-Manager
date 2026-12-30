@@ -47,13 +47,21 @@ readMessage((msg) => {
     return;
   }
 
-  const url = typeof msg?.url === 'string' ? msg.url.trim() : '';
-  if (!/^(https?:\/\/|ftp:\/\/|magnet:\?)/i.test(url)) {
+  const rawUrl = typeof msg?.url === 'string' ? msg.url : '';
+  let url = rawUrl.trim();
+  if ((url.startsWith('"') && url.endsWith('"')) || (url.startsWith("'") && url.endsWith("'"))) {
+    url = url.slice(1, -1).trim();
+  }
+  if (/^magnet:\/\/\??/i.test(url)) {
+    url = url.replace(/^magnet:\/\/\??/i, 'magnet:?');
+  }
+
+  const isMagnet = /^magnet:\?/i.test(url) || url.includes('xt=urn:btih:');
+  if (!isMagnet && !/^(https?:\/\/|ftp:\/\/)/i.test(url)) {
     sendMessage({ ok: false, error: 'Unsupported URL scheme' });
     return;
   }
 
-  const isMagnet = url.toLowerCase().startsWith('magnet:?');
   const endpoint = isMagnet ? '/api/torrents/magnet' : '/api/downloads';
   const bodyObj = isMagnet
     ? { magnetUri: url }

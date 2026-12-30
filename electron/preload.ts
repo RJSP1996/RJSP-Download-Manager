@@ -21,4 +21,12 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   getVersion: () => ipcRenderer.invoke('app:get-version'),
   registerBrowserHost: (extensionId?: string) => ipcRenderer.invoke('browser:register-host', extensionId),
   getBrowserHostStatus: () => ipcRenderer.invoke('browser:host-status'),
+  setProgressBar: (progress: number) => ipcRenderer.invoke('window:set-progress-bar', progress),
+  setMiniMode: (enabled: boolean) => ipcRenderer.invoke('window:set-mini-mode', enabled),
+  selectTorrentSource: (mode: 'file' | 'folder') => ipcRenderer.invoke('dialog:select-torrent-source', mode),
+  onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => {
+    const listener = (_evt: unknown, payload: { type: 'magnet' | 'torrent-file'; value: string }) => cb(payload);
+    ipcRenderer.on('external:torrent-opened', listener);
+    return () => ipcRenderer.removeListener('external:torrent-opened', listener);
+  },
 });

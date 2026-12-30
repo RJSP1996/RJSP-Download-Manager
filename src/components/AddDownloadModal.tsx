@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronDown, ChevronRight, Download, Globe, Layers, Search, Upload, X } from 'lucide-react';
-import type { ProbeResult } from '../shared/types';
+import { ChevronDown, ChevronRight, Download, Globe, KeyRound, Layers, Search, Upload, X } from 'lucide-react';
+import type { ProbeResult, SitePreset } from '../shared/types';
 import {
   detectLinkType,
   extractDownloadLinksFromText,
+  findMatchingSitePreset,
   formatBytes,
   getProtocolLabel,
   INTERNAL_TEST_SCHEME,
@@ -23,6 +24,7 @@ interface AddDownloadModalProps {
   open: boolean;
   initialUrl?: string;
   defaultConnections: number;
+  sitePresets?: SitePreset[];
   onClose: () => void;
   onAddDirect: (payload: {
     url: string;
@@ -50,6 +52,7 @@ export function AddDownloadModal({
   open,
   initialUrl,
   defaultConnections,
+  sitePresets,
   onClose,
   onAddDirect,
   onAddBatch,
@@ -93,6 +96,10 @@ export function AddDownloadModal({
 
   const parsedHeaders = useMemo(() => parseCustomHeadersText(headersText), [headersText]);
   const parsedMirrors = useMemo(() => parseMirrorUrlsText(mirrorsText), [mirrorsText]);
+  const matchedPreset = useMemo(
+    () => (sitePresets && url.trim() ? findMatchingSitePreset(url.trim(), sitePresets) : null),
+    [sitePresets, url],
+  );
 
   const filteredBatchLinks = useMemo(() => {
     if (batchFilter === 'All') return grabbedLinks;
@@ -341,6 +348,14 @@ export function AddDownloadModal({
                     />
                   </label>
                 </div>
+                {matchedPreset && (
+                  <div className="mt-1.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent)]/40 px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-[var(--text-main)]">
+                    <KeyRound className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    <span className="truncate">
+                      Matched site preset <span className="font-semibold">{matchedPreset.label || matchedPreset.domainPattern}</span> — saved credentials &amp; cookies will attach automatically.
+                    </span>
+                  </div>
+                )}
               </div>
 
               {probe && (

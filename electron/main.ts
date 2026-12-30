@@ -25,6 +25,10 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let serverProcess: ChildProcess | null = null;
 let isQuitting = false;
+let isMiniMode = false;
+let fullWindowBoundsBeforeMini: Electron.Rectangle | null = null;
+let fullWindowWasMaximized = false;
+const queuedExternalArgs: string[] = [...process.argv];
 
 const getBoundsFile = () => path.join(app.getPath('userData'), 'window-bounds.json');
 
@@ -57,7 +61,7 @@ function loadWindowBounds(): WindowBounds {
 }
 
 function saveWindowBounds(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed() || isMiniMode) return;
   try {
     const bounds = mainWindow.getNormalBounds();
     const payload: WindowBounds = {
@@ -152,6 +156,46 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
+async function handleExternalLaunchArgs(args: string[]): Promise<void> {
+  for (const rawArg of args) {
+    if (typeof rawArg !== 'string') continue;
+    let arg = rawArg.trim();
+    if (!arg) continue;
+    if ((arg.startsWith('"') && arg.endsWith('"')) || (arg.startsWith("'") && arg.endsWith("'"))) {
+      arg = arg.slice(1, -1).trim();
+    }
+    if (/^magnet:\/\/\??/i.test(arg)) {
+      arg = arg.replace(/^magnet:\/\/\??/i, 'magnet:?');
+    }
+    if (arg.toLowerCase().startsWith('magnet:?') || arg.includes('xt=urn:btih:')) {
+      try {
+        await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/torrents/magnet`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ magnetUri: arg }),
+        });
+        mainWindow?.webContents.send('external:torrent-opened', { type: 'magnet', value: arg });
+      } catch {
+        // Ignore if server unavailable or duplicate
+      }
+      showMainWindow();
+    } else if (arg.toLowerCase().endsWith('.torrent') && fs.existsSync(arg)) {
+      try {
+        const contentBase64 = fs.readFileSync(arg).toString('base64');
+        await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/torrents/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contentBase64 }),
+        });
+        mainWindow?.webContents.send('external:torrent-opened', { type: 'torrent-file', value: path.basename(arg) });
+      } catch {
+        // Ignore invalid/duplicate .torrent
+      }
+      showMainWindow();
+    }
+  }
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle('window:minimize', () => mainWindow?.minimize());
   ipcMain.handle('window:maximize-or-restore', () => {
@@ -200,6 +244,53 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:get-version', () => app.getVersion());
   ipcMain.handle('browser:host-status', () => getBrowserHostStatus());
   ipcMain.handle('browser:register-host', (_evt, extensionId?: string) => registerBrowserHost(extensionId));
+
+  ipcMain.handle('window:set-progress-bar', (_evt, progress: number) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const clamped = !Number.isFinite(progress) || progress < 0 ? -1 : Math.min(1, progress);
+    mainWindow.setProgressBar(clamped);
+  });
+
+  ipcMain.handle('window:set-mini-mode', (_evt, enabled: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (enabled && !isMiniMode) {
+      fullWindowWasMaximized = mainWindow.isMaximized();
+      if (fullWindowWasMaximized) mainWindow.unmaximize();
+      fullWindowBoundsBeforeMini = mainWindow.getBounds();
+      isMiniMode = true;
+      mainWindow.setMinimumSize(340, 180);
+      const wa = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
+      mainWindow.setBounds({
+        x: Math.max(wa.x, wa.x + wa.width - 420),
+        y: Math.max(wa.y, wa.y + wa.height - 230),
+        width: 400,
+        height: 210,
+      });
+      mainWindow.setAlwaysOnTop(true, 'floating');
+      return true;
+    }
+    if (!enabled && isMiniMode) {
+      isMiniMode = false;
+      mainWindow.setAlwaysOnTop(false);
+      mainWindow.setMinimumSize(920, 600);
+      if (fullWindowBoundsBeforeMini) {
+        mainWindow.setBounds(fullWindowBoundsBeforeMini);
+      }
+      if (fullWindowWasMaximized) {
+        mainWindow.maximize();
+      }
+      return false;
+    }
+    return isMiniMode;
+  });
+
+  ipcMain.handle('dialog:select-torrent-source', async (_evt, mode: 'file' | 'folder') => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: mode === 'folder' ? ['openDirectory'] : ['openFile'],
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
 }
 
 const NATIVE_HOST_NAME = 'com.vektor.downloadmanager';
@@ -343,6 +434,17 @@ async function registerBrowserHost(extensionId?: string): Promise<{
     });
     browsers.push('Firefox');
 
+    // Register Windows magnet protocol handler in HKCU
+    try {
+      const magnetKey = 'HKCU\\Software\\Classes\\magnet';
+      const magnetCmdKey = 'HKCU\\Software\\Classes\\magnet\\shell\\open\\command';
+      await execFileAsync('reg.exe', ['ADD', magnetKey, '/ve', '/t', 'REG_SZ', '/d', 'URL:BitTorrent Magnet Link', '/f'], { windowsHide: true });
+      await execFileAsync('reg.exe', ['ADD', magnetKey, '/v', 'URL Protocol', '/t', 'REG_SZ', '/d', '', '/f'], { windowsHide: true });
+      await execFileAsync('reg.exe', ['ADD', magnetCmdKey, '/ve', '/t', 'REG_SZ', '/d', `"${process.execPath}" "%1"`, '/f'], { windowsHide: true });
+    } catch {
+      // Non-fatal if HKCU classes cannot be written
+    }
+
     return {
       ok: true,
       browsers,
@@ -411,9 +513,30 @@ if (!gotLock) {
   app.quit();
 } else {
   app.setAppUserModelId(APP_ID);
-  app.setAsDefaultProtocolClient('magnet');
+  if (process.defaultApp) {
+    if (process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient('magnet', process.execPath, [path.resolve(process.argv[1])]);
+    }
+  } else {
+    app.setAsDefaultProtocolClient('magnet');
+  }
 
-  app.on('second-instance', () => showMainWindow());
+  app.on('second-instance', (_event, commandLine) => {
+    showMainWindow();
+    void handleExternalLaunchArgs(commandLine);
+  });
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (mainWindow) void handleExternalLaunchArgs([url]);
+    else queuedExternalArgs.push(url);
+  });
+
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    if (mainWindow) void handleExternalLaunchArgs([filePath]);
+    else queuedExternalArgs.push(filePath);
+  });
 
   app.whenReady().then(async () => {
     startBackendServer();
@@ -421,6 +544,9 @@ if (!gotLock) {
     registerIpcHandlers();
     createTray(resolveIconPath());
     await createMainWindow();
+    if (queuedExternalArgs.length > 0) {
+      void handleExternalLaunchArgs(queuedExternalArgs.splice(0));
+    }
   });
 
   app.on('before-quit', () => {

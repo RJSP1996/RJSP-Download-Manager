@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   AppSnapshot,
@@ -11,20 +11,34 @@ import type {
 } from './shared/types';
 import { detectLinkType, extractFilenameFromUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
-import { desktopNotify, desktopReadClipboardText, desktopShowInFolder, isNativeDesktop } from './lib/desktop';
+import {
+  desktopNotify,
+  desktopOnExternalTorrent,
+  desktopReadClipboardText,
+  desktopSetMiniMode,
+  desktopSetProgressBar,
+  desktopShowInFolder,
+  isNativeDesktop,
+} from './lib/desktop';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
 import { DownloadsTableView } from './components/DownloadsTableView';
-import { DownloadDetailDrawer } from './components/DownloadDetailDrawer';
-import { TorrentsView } from './components/TorrentsView';
-import { SchedulerView } from './components/SchedulerView';
-import { CategoriesView } from './components/CategoriesView';
-import { HistoryView } from './components/HistoryView';
-import { SettingsView } from './components/SettingsView';
-import { AddDownloadModal } from './components/AddDownloadModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ToastContainer, type ToastItem } from './components/ToastContainer';
+import { MiniSpeedOverlay } from './components/MiniSpeedOverlay';
+
+const DownloadDetailDrawer = lazy(() =>
+  import('./components/DownloadDetailDrawer').then((m) => ({ default: m.DownloadDetailDrawer })),
+);
+const TorrentsView = lazy(() => import('./components/TorrentsView').then((m) => ({ default: m.TorrentsView })));
+const SchedulerView = lazy(() => import('./components/SchedulerView').then((m) => ({ default: m.SchedulerView })));
+const CategoriesView = lazy(() => import('./components/CategoriesView').then((m) => ({ default: m.CategoriesView })));
+const HistoryView = lazy(() => import('./components/HistoryView').then((m) => ({ default: m.HistoryView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const AddDownloadModal = lazy(() =>
+  import('./components/AddDownloadModal').then((m) => ({ default: m.AddDownloadModal })),
+);
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -50,6 +64,7 @@ export default function App() {
   const [modalInitialUrl, setModalInitialUrl] = useState<string | undefined>(undefined);
   const [clipboardOffer, setClipboardOffer] = useState<{ url: string; label: string } | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [miniOverlayOpen, setMiniOverlayOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<{
     open: boolean;
@@ -220,6 +235,45 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Windows taskbar progress bar synchronization
+  useEffect(() => {
+    if (!snapshot || !isNativeDesktop()) return;
+    const activeDirect = snapshot.downloads.filter(
+      (d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying',
+    );
+    const activeTorrents = snapshot.torrents.filter((t) => t.status === 'downloading');
+    if (activeDirect.length === 0 && activeTorrents.length === 0) {
+      void desktopSetProgressBar(-1);
+      return;
+    }
+    let total = 0;
+    let done = 0;
+    for (const d of activeDirect) {
+      total += d.totalBytes;
+      done += d.downloadedBytes;
+    }
+    for (const t of activeTorrents) {
+      total += t.totalBytes;
+      done += t.downloadedBytes;
+    }
+    const ratio = total > 0 ? Math.max(0.02, Math.min(1, done / total)) : 0.05;
+    void desktopSetProgressBar(ratio);
+  }, [snapshot]);
+
+  // Listen for external magnet:// or .torrent OS launches forwarded by Electron
+  useEffect(() => {
+    return desktopOnExternalTorrent((payload) => {
+      setActiveNav('torrents');
+      notify(
+        payload.type === 'magnet'
+          ? 'Opened magnet link from Windows shell.'
+          : 'Opened .torrent file from Windows Explorer.',
+        'success',
+      );
+      void refreshSnapshot();
+    });
+  }, [notify, refreshSnapshot]);
+
   const handleQuickAdd = async (url: string) => {
     const proto = detectLinkType(url);
     if (proto === 'magnet') {
@@ -249,6 +303,16 @@ export default function App() {
     const next = snapshot.settings.globalDownloadLimitKbps > 0 ? 0 : 2048;
     await handleUpdateSettings({ globalDownloadLimitKbps: next });
     notify(next > 0 ? 'Global speed limit set to 2 MB/s.' : 'Global speed limit removed.', 'info');
+  };
+
+  const handleToggleMiniOverlay = async () => {
+    const next = !miniOverlayOpen;
+    if (isNativeDesktop()) {
+      const confirmed = await desktopSetMiniMode(next);
+      setMiniOverlayOpen(confirmed);
+    } else {
+      setMiniOverlayOpen(next);
+    }
   };
 
   const handleRemoveDownloadRequest = (item: DownloadItem) => {
@@ -379,6 +443,19 @@ export default function App() {
     queue: snapshot.stats.queuedDownloads,
     scheduled: snapshot.stats.scheduledDownloads,
   };
+
+  if (isNativeDesktop() && miniOverlayOpen) {
+    return (
+      <MiniSpeedOverlay
+        snapshot={snapshot}
+        isElectronMini
+        onPauseAll={() => void api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
+        onResumeAll={() => void api.resumeAll().then(() => notify('Resumed queued & paused transfers.', 'info'))}
+        onRestoreFull={() => void handleToggleMiniOverlay()}
+        onCloseOverlay={() => void handleToggleMiniOverlay()}
+      />
+    );
+  }
 
   const renderMainContent = () => {
     switch (activeNav) {
@@ -546,11 +623,16 @@ export default function App() {
             torrents={filteredTorrents}
             globalSpeedHistory={snapshot.speedHistory}
             engineNote={snapshot.runtime.torrentEngineNote}
+            dhtNodes={snapshot.runtime.dhtNodes}
             onAddMagnet={(uri) => api.addMagnet(uri).then(() => notify('Magnet link parsed and added.', 'success'))}
             onUploadTorrent={handleUploadTorrent}
+            onCreateTorrent={async (payload) => {
+              const res = await api.createTorrent(payload);
+              notify(`Created & seeding ${res.torrent.name}`, 'success');
+            }}
             onPause={(id) => api.pauseTorrent(id).then(() => {})}
             onResume={(id) => api.resumeTorrent(id).then(() => {})}
-            onAnnounce={(id) => api.announceTorrent(id).then(() => notify('Re-announcing trackers…', 'info'))}
+            onAnnounce={(id) => api.announceTorrent(id).then(() => notify('Re-announcing trackers & DHT…', 'info'))}
             onSetSequential={(id, seq) => api.setTorrentSequential(id, seq).then(() => {})}
             onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => notify('Seeding policy updated.', 'success'))}
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
@@ -566,8 +648,13 @@ export default function App() {
             torrents={filteredTorrents.filter((t) => t.status === 'seeding')}
             globalSpeedHistory={snapshot.speedHistory}
             engineNote={snapshot.runtime.torrentEngineNote}
+            dhtNodes={snapshot.runtime.dhtNodes}
             onAddMagnet={(uri) => api.addMagnet(uri).then(() => notify('Magnet link parsed and added.', 'success'))}
             onUploadTorrent={handleUploadTorrent}
+            onCreateTorrent={async (payload) => {
+              const res = await api.createTorrent(payload);
+              notify(`Created & seeding ${res.torrent.name}`, 'success');
+            }}
             onPause={(id) => api.pauseTorrent(id).then(() => {})}
             onResume={(id) => api.resumeTorrent(id).then(() => {})}
             onAnnounce={(id) => api.announceTorrent(id).then(() => {})}
@@ -617,10 +704,17 @@ export default function App() {
           <SettingsView
             settings={snapshot.settings}
             runtime={snapshot.runtime}
+            sitePresets={snapshot.sitePresets}
             onUpdate={handleUpdateSettings}
             onCleanupTemp={async () => {
               const res = await api.cleanupTemp();
               notify(`Removed ${res.removedFolders} orphaned temporary folder(s).`, 'success');
+            }}
+            onSaveSitePreset={async (preset) => {
+              await api.saveSitePreset(preset);
+            }}
+            onDeleteSitePreset={async (id) => {
+              await api.deleteSitePreset(id);
             }}
             onNotify={notify}
           />
@@ -649,6 +743,8 @@ export default function App() {
         totalDownBps={snapshot.stats.totalDownloadBps}
         totalUpBps={snapshot.stats.totalUploadBps}
         speedLimitKbps={snapshot.settings.globalDownloadLimitKbps}
+        miniOverlayOpen={miniOverlayOpen}
+        onToggleMiniOverlay={() => void handleToggleMiniOverlay()}
         onToggleSpeedLimit={() => void handleToggleSpeedLimit()}
         onOpenAddModal={() => setAddModalOpen(true)}
         onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
@@ -717,47 +813,73 @@ export default function App() {
               </div>
             </div>
           )}
-          {renderMainContent()}
+          <Suspense
+            fallback={
+              <div className="py-12 text-center text-xs text-[var(--text-secondary)]">
+                Loading view…
+              </div>
+            }
+          >
+            {renderMainContent()}
+          </Suspense>
         </main>
       </div>
 
-      <DownloadDetailDrawer
-        item={selectedDownload}
-        onClose={() => setSelectedDownloadId(null)}
-        onPause={(id) => api.pauseDownload(id).then(() => {})}
-        onResume={(id) => api.resumeDownload(id).then(() => {})}
-        onRestart={(id) => api.restartDownload(id).then(() => {})}
-        onSetSpeedLimit={(id, kbps) =>
-          api.setDownloadSpeedLimit(id, kbps).then(() =>
-            notify(kbps > 0 ? `Per-item speed cap set to ${kbps} KB/s.` : 'Per-item speed cap removed.', 'info'),
-          )
-        }
-        onRevealFolder={handleRevealFolder}
-      />
+      <Suspense fallback={null}>
+        {selectedDownload && (
+          <DownloadDetailDrawer
+            item={selectedDownload}
+            onClose={() => setSelectedDownloadId(null)}
+            onPause={(id) => api.pauseDownload(id).then(() => {})}
+            onResume={(id) => api.resumeDownload(id).then(() => {})}
+            onRestart={(id) => api.restartDownload(id).then(() => {})}
+            onSetSpeedLimit={(id, kbps) =>
+              api.setDownloadSpeedLimit(id, kbps).then(() =>
+                notify(kbps > 0 ? `Per-item speed cap set to ${kbps} KB/s.` : 'Per-item speed cap removed.', 'info'),
+              )
+            }
+            onRevealFolder={handleRevealFolder}
+          />
+        )}
 
-      <AddDownloadModal
-        open={addModalOpen}
-        initialUrl={modalInitialUrl}
-        defaultConnections={snapshot.settings.defaultConnectionsPerDownload}
-        onClose={() => {
-          setAddModalOpen(false);
-          setModalInitialUrl(undefined);
-        }}
-        onAddDirect={async (payload) => {
-          const item = await api.addDownload(payload);
-          notify(payload.startImmediately ? `Started: ${item.filename}` : `Scheduled: ${item.filename}`, 'success');
-        }}
-        onAddBatch={async (payload) => {
-          const res = await api.addBatchDownloads(payload);
-          notify(`Queued ${res.addedCount} download(s) from batch.`, 'success');
-        }}
-        onAddMagnet={async (uri, sequential) => {
-          await api.addMagnet(uri, { sequential });
-          notify('Magnet link added to Torrents.', 'success');
-          setActiveNav('torrents');
-        }}
-        onUploadTorrent={handleUploadTorrent}
-      />
+        {addModalOpen && (
+          <AddDownloadModal
+            open={addModalOpen}
+            initialUrl={modalInitialUrl}
+            defaultConnections={snapshot.settings.defaultConnectionsPerDownload}
+            sitePresets={snapshot.sitePresets}
+            onClose={() => {
+              setAddModalOpen(false);
+              setModalInitialUrl(undefined);
+            }}
+            onAddDirect={async (payload) => {
+              const item = await api.addDownload(payload);
+              notify(payload.startImmediately ? `Started: ${item.filename}` : `Scheduled: ${item.filename}`, 'success');
+            }}
+            onAddBatch={async (payload) => {
+              const res = await api.addBatchDownloads(payload);
+              notify(`Queued ${res.addedCount} download(s) from batch.`, 'success');
+            }}
+            onAddMagnet={async (uri, sequential) => {
+              await api.addMagnet(uri, { sequential });
+              notify('Magnet link added to Torrents.', 'success');
+              setActiveNav('torrents');
+            }}
+            onUploadTorrent={handleUploadTorrent}
+          />
+        )}
+      </Suspense>
+
+      {miniOverlayOpen && !isNativeDesktop() && (
+        <MiniSpeedOverlay
+          snapshot={snapshot}
+          isElectronMini={false}
+          onPauseAll={() => void api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
+          onResumeAll={() => void api.resumeAll().then(() => notify('Resumed queued & paused transfers.', 'info'))}
+          onRestoreFull={() => setMiniOverlayOpen(false)}
+          onCloseOverlay={() => setMiniOverlayOpen(false)}
+        />
+      )}
 
       <ConfirmDialog
         open={confirmState.open}

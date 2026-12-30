@@ -1,4 +1,4 @@
-import type { DownloadCategory, DownloadItem, LinkType } from './types';
+import type { DownloadCategory, DownloadItem, LinkType, SitePreset } from './types';
 
 export const INTERNAL_TEST_SCHEME = 'vektor-test://';
 
@@ -35,11 +35,28 @@ const EXTENSION_CATEGORY_MAP: Record<string, DownloadCategory> = {
   torrent: 'Torrents',
 };
 
+export function normalizeMagnetUri(raw: string): string {
+  let cleaned = raw.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
+  cleaned = cleaned.replace(/\/+$/, '');
+  if (cleaned.toLowerCase().startsWith('magnet:%3f')) {
+    try {
+      cleaned = 'magnet:?' + decodeURIComponent(cleaned.slice('magnet:%3f'.length));
+    } catch {
+      // ignore
+    }
+  } else if (cleaned.toLowerCase().startsWith('magnet://?')) {
+    cleaned = 'magnet:?' + cleaned.slice('magnet://?'.length);
+  } else if (cleaned.toLowerCase().startsWith('magnet://')) {
+    cleaned = 'magnet:?' + cleaned.slice('magnet://'.length);
+  }
+  return cleaned;
+}
+
 export function detectLinkType(rawInput: string): LinkType {
-  const input = rawInput.trim();
+  const input = rawInput.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
   if (!input) return 'unknown';
   if (input.toLowerCase().startsWith(INTERNAL_TEST_SCHEME)) return 'internal-test';
-  if (input.toLowerCase().startsWith('magnet:?')) return 'magnet';
+  if (/^magnet:(\/\/|\?|%3f)/i.test(input) || input.toLowerCase().startsWith('magnet:')) return 'magnet';
 
   try {
     const parsed = new URL(input);
@@ -58,7 +75,7 @@ export function detectLinkType(rawInput: string): LinkType {
 }
 
 export function validateDownloadUrl(rawInput: string): { valid: boolean; reason?: string; protocol: LinkType } {
-  const input = rawInput.trim();
+  const input = rawInput.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
   if (!input) {
     return { valid: false, reason: 'Enter a download URL or magnet link.', protocol: 'unknown' };
   }
@@ -84,7 +101,7 @@ export function validateDownloadUrl(rawInput: string): { valid: boolean; reason?
 }
 
 export function parseMagnetUri(rawUri: string): ParsedMagnet | null {
-  const uri = rawUri.trim();
+  const uri = normalizeMagnetUri(rawUri);
   if (!uri.toLowerCase().startsWith('magnet:?')) return null;
 
   const queryString = uri.slice('magnet:?'.length);
@@ -92,7 +109,8 @@ export function parseMagnetUri(rawUri: string): ParsedMagnet | null {
   const xts = params.getAll('xt');
   let infoHash = '';
 
-  for (const xt of xts) {
+  for (const rawXt of xts) {
+    const xt = rawXt.trim().replace(/\/+$/, '');
     const match = xt.match(/^urn:btih:([a-fA-F0-9]{40}|[A-Za-z2-7]{32})$/i);
     if (match) {
       const rawHash = match[1];
@@ -101,21 +119,57 @@ export function parseMagnetUri(rawUri: string): ParsedMagnet | null {
     }
   }
 
+  // Direct regex fallback across queryString in case URLSearchParams had delimiters/escapes
+  if (!infoHash) {
+    const directMatch = queryString.match(/urn:btih:([a-fA-F0-9]{40}|[A-Za-z2-7]{32})/i);
+    if (directMatch) {
+      const rawHash = directMatch[1];
+      infoHash = rawHash.length === 40 ? rawHash.toLowerCase() : base32ToHex(rawHash);
+    }
+  }
+
   if (!infoHash) return null;
 
-  const name = params.get('dn')?.trim() || `Torrent-${infoHash.slice(0, 8)}`;
+  const dn = params.get('dn');
+  let name = dn ? dn.trim().replace(/\/+$/, '') : '';
+  if (!name) {
+    const nameMatch = queryString.match(/[?&]dn=([^&]+)/i);
+    if (nameMatch) {
+      try {
+        name = decodeURIComponent(nameMatch[1].replace(/\+/g, ' ')).trim().replace(/\/+$/, '');
+      } catch {
+        name = nameMatch[1];
+      }
+    }
+  }
+  if (!name) name = `Torrent-${infoHash.slice(0, 8)}`;
+
   const trackers = Array.from(
     new Set(
       params
         .getAll('tr')
-        .map((t) => t.trim())
+        .map((t) => t.trim().replace(/\/+$/, ''))
         .filter((t) => /^(udp|http|https|ws|wss):\/\//i.test(t)),
     ),
   );
+  if (trackers.length === 0) {
+    const trMatches = queryString.matchAll(/[?&]tr=([^&]+)/gi);
+    for (const m of trMatches) {
+      try {
+        const decoded = decodeURIComponent(m[1]).trim().replace(/\/+$/, '');
+        if (/^(udp|http|https|ws|wss):\/\//i.test(decoded)) {
+          trackers.push(decoded);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   const xlRaw = params.get('xl');
   const exactLength = xlRaw && /^\d+$/.test(xlRaw) ? Number(xlRaw) : null;
 
-  return { infoHash, name, trackers, exactLength };
+  return { infoHash, name, trackers: Array.from(new Set(trackers)), exactLength };
 }
 
 function base32ToHex(base32: string): string {
@@ -408,3 +462,51 @@ export function parseMirrorUrlsText(raw: string): string[] {
   }
   return urls;
 }
+
+export function matchSitePresetDomain(pattern: string, hostname: string): boolean {
+  const cleanPattern = pattern.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]?.split(':')[0] ?? '';
+  const cleanHost = hostname.trim().toLowerCase().split(':')[0] ?? '';
+  if (!cleanPattern || !cleanHost) return false;
+  if (cleanPattern.startsWith('*.')) {
+    const base = cleanPattern.slice(2);
+    return Boolean(base) && (cleanHost === base || cleanHost.endsWith(`.${base}`));
+  }
+  return cleanHost === cleanPattern || cleanHost.endsWith(`.${cleanPattern}`);
+}
+
+export function findMatchingSitePreset(rawUrl: string, presets: SitePreset[]): SitePreset | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    // Prefer longest exact/wildcard pattern match
+    const enabled = presets.filter((p) => p.enabled && matchSitePresetDomain(p.domainPattern, host));
+    enabled.sort((a, b) => b.domainPattern.length - a.domainPattern.length);
+    return enabled[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildSitePresetHeaders(preset: SitePreset): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (preset.headers) {
+    for (const [k, v] of Object.entries(preset.headers)) {
+      const cleanK = k.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+      const cleanV = String(v).replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+      if (cleanK && cleanV) out[cleanK] = cleanV;
+    }
+  }
+  if (preset.cookie?.trim()) {
+    out.Cookie = preset.cookie.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+  }
+  if (preset.username?.trim() && !out.Authorization) {
+    const rawCreds = `${preset.username}:${preset.password ?? ''}`;
+    const bytes = new TextEncoder().encode(rawCreds);
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    out.Authorization = `Basic ${btoa(bin)}`;
+  }
+  return out;
+}
+

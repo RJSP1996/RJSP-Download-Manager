@@ -60,8 +60,28 @@ $FirefoxKey = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
 New-Item -Path $FirefoxKey -Force | Out-Null
 Set-ItemProperty -Path $FirefoxKey -Name "(Default)" -Value $FirefoxManifestPath
 
-Write-Host "Registered Native Messaging Host for Chrome, Edge, Brave, and Firefox." -ForegroundColor Green
+# Register Windows magnet: protocol association in HKCU
+$MagnetKey = "HKCU:\Software\Classes\magnet"
+New-Item -Path $MagnetKey -Force | Out-Null
+Set-ItemProperty -Path $MagnetKey -Name "(Default)" -Value "URL:BitTorrent Magnet Link"
+Set-ItemProperty -Path $MagnetKey -Name "URL Protocol" -Value ""
+
+$ExeCandidates = @(
+    (Join-Path $ProjectRoot "dist-electron\win-unpacked\RJSP Download Manager.exe"),
+    (Join-Path $ProjectRoot "dist-electron\RJSP Download Manager.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\RJSP-Download-Manager\RJSP Download Manager.exe")
+)
+$FoundExe = $ExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($FoundExe) {
+    $CommandKey = "HKCU:\Software\Classes\magnet\shell\open\command"
+    New-Item -Path $CommandKey -Force | Out-Null
+    Set-ItemProperty -Path $CommandKey -Name "(Default)" -Value "`"$FoundExe`" `"%1`""
+    Write-Host "Registered Windows 'magnet:' protocol handler to: $FoundExe" -ForegroundColor Green
+}
+
+Write-Host "Registered Native Messaging Host and Magnet Protocol for Chrome, Edge, Brave, and Firefox." -ForegroundColor Green
 Write-Host "Host Path: $CmdPath" -ForegroundColor Cyan
 if (-not $ExtensionId) {
     Write-Host "Tip: Pass -ExtensionId <32-char-id> from chrome://extensions to authorize your unpacked Chrome/Edge extension." -ForegroundColor Yellow
 }
+

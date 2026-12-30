@@ -1,7 +1,7 @@
 {
   "name": "rjsp-download-manager",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "High-performance hybrid desktop download manager combining multi-connection HTTP/HTTPS/FTP acceleration with native BitTorrent downloading and seeding.",
   "main": "dist-electron-main/main.js",
   "author": "RJSP (Rodney Jan S. Parian)",
@@ -19,7 +19,6 @@
     "package:kit": "python3 scripts/package-buildkit.py"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "lucide-react": "^0.546.0",

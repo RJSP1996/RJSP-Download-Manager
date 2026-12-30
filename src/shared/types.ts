@@ -162,6 +162,20 @@ export interface TorrentItem {
   trackers: TorrentTracker[];
   peerList: TorrentPeer[];
   speedHistory: SpeedSample[];
+  hasTorrentFile?: boolean;
+}
+
+export interface SitePreset {
+  id: string;
+  domainPattern: string;
+  label: string;
+  username: string;
+  password: string;
+  cookie: string;
+  headers: Record<string, string>;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface SpeedSample {
@@ -262,6 +276,7 @@ export interface RuntimeInfo {
   memoryHeapUsedBytes: number;
   buildKit?: BuildKitInfo;
   browserHostDetails?: BrowserHostStatus;
+  dhtNodes?: number;
 }
 
 export interface AppSnapshot {
@@ -269,6 +284,7 @@ export interface AppSnapshot {
   torrents: TorrentItem[];
   history: HistoryEntry[];
   schedules: ScheduleRule[];
+  sitePresets: SitePreset[];
   settings: AppSettings;
   speedHistory: SpeedSample[];
   storage: StorageInfo;
@@ -323,6 +339,10 @@ export interface VektorDesktopAPI {
   getVersion: () => Promise<string>;
   registerBrowserHost: (extensionId?: string) => Promise<{ ok: boolean; browsers: string[]; message: string }>;
   getBrowserHostStatus: () => Promise<BrowserHostStatus>;
+  setProgressBar: (progress: number) => Promise<void>;
+  setMiniMode: (enabled: boolean) => Promise<boolean>;
+  selectTorrentSource: (mode: 'file' | 'folder') => Promise<string | null>;
+  onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => () => void;
 }
 
 export interface BrowserHostStatus {

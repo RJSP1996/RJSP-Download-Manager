@@ -4,14 +4,21 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { decodeBencode, parseCompactPeers, parseCompactPeers6, parseTorrentBuffer } from '../src/shared/bencode';
+import { bencode, decodeBencode, parseCompactPeers, parseCompactPeers6, parseTorrentBuffer } from '../src/shared/bencode';
 import type { FilePriority, SpeedSample, TorrentItem, TorrentPeer, TorrentTracker } from '../src/shared/types';
 import { buildMagnetUri, parseMagnetUri, sanitizeFilename } from '../src/shared/utils';
 import { db, DATA_DIR, DEFAULT_DOWNLOADS_DIR } from './database';
-import { assertInsideDirectory, validateExternalHttpUrl } from './security';
+import { DhtDiscoveryClient, LpdDiscoveryClient } from './dhtClient';
+import { assertInsideDirectory, resolveSafeChildPath, validateExternalHttpUrl } from './security';
 import { announceUdpTracker, type DiscoveredPeer, TorrentSwarmSession } from './torrentSwarm';
 
 const TORRENT_META_CACHE_DIR = path.join(DATA_DIR, 'torrent-meta');
+
+const DEFAULT_PUBLIC_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.tracker.cl:1337/announce',
+  'https://tracker.tamersunion.org:443/announce',
+];
 
 /**
  * Full BitTorrent Swarm Engine (BEP-3, BEP-9, BEP-10, BEP-15).
@@ -25,21 +32,42 @@ export class TorrentEngine {
   private peerId: Buffer;
   private sessions = new Map<string, TorrentSwarmSession>();
   private incomingServer: net.Server | null = null;
+  private dht = new DhtDiscoveryClient();
+  private lpd = new LpdDiscoveryClient();
+  private dhtPeerCounts = new Map<string, number>();
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK1500-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1700-'), crypto.randomBytes(12)]);
     fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
     this.startIncomingListener();
     this.restoreActiveSessions();
   }
 
-  private getMetaCachePaths(infoHash: string): { infoPath: string; piecesPath: string } {
+  private getMetaCachePaths(infoHash: string): { infoPath: string; piecesPath: string; torrentPath: string } {
     const clean = infoHash.toLowerCase().replace(/[^a-f0-9]/g, '');
     return {
       infoPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.info`),
       piecesPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.pieces`),
+      torrentPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.torrent`),
     };
+  }
+
+  hasTorrentFile(idOrInfoHash: string): boolean {
+    const t = db.getTorrent(idOrInfoHash);
+    const hash = t ? t.infoHash : idOrInfoHash;
+    return fs.existsSync(this.getMetaCachePaths(hash).torrentPath);
+  }
+
+  getTorrentFilePath(id: string): string | null {
+    const t = db.getTorrent(id);
+    if (!t) return null;
+    const p = this.getMetaCachePaths(t.infoHash).torrentPath;
+    return fs.existsSync(p) ? p : null;
+  }
+
+  getDhtNodeCount(): number {
+    return this.dht.getKnownNodeCount();
   }
 
   private restoreActiveSessions(): void {
@@ -146,6 +174,7 @@ export class TorrentEngine {
       completedAt: torrent.completedAt,
       downloadedBytes: torrent.downloadedBytes,
       uploadedBytes: torrent.uploadedBytes,
+      alreadyComplete: torrent.status === 'seeding' || (torrent.totalBytes > 0 && torrent.downloadedBytes >= torrent.totalBytes),
       callbacks: {
         getSettings: () => {
           const s = db.getSettings();
@@ -220,7 +249,7 @@ export class TorrentEngine {
   getEngineAvailability(): { available: boolean; note: string } {
     return {
       available: true,
-      note: 'Full BitTorrent swarm engine active: BEP-3 HTTP/HTTPS & BEP-15 UDP trackers, BEP-9 magnet metadata, BEP-10 PEX, SHA-1 piece verification, and TCP peer seeding.',
+      note: 'Full BitTorrent swarm engine active: BEP-5 DHT trackerless lookup, BEP-14 LAN LPD, BEP-3 HTTP & BEP-15 UDP trackers, BEP-9 magnet metadata, BEP-10 PEX, and .torrent creation.',
     };
   }
 
@@ -392,12 +421,274 @@ export class TorrentEngine {
     };
 
     db.insertTorrent(item);
+    try {
+      fs.writeFileSync(this.getMetaCachePaths(infoHash).torrentPath, buffer);
+    } catch {
+      // ignore
+    }
     const inserted = db.getTorrent(id)!;
     this.ensureSession(inserted, Buffer.from(infoSlice), piecesRaw);
     this.onChange();
 
     void this.announceTrackers(id);
     return inserted;
+  }
+
+  async createAndSeedTorrent(input: {
+    name?: string;
+    sourcePath?: string;
+    uploadedFiles?: Array<{ relativePath: string; contentBase64: string }>;
+    trackers?: string[];
+    pieceLengthKb?: number;
+    comment?: string;
+    isPrivate?: boolean;
+  }): Promise<{ torrent: TorrentItem; torrentFileName: string; magnetUri: string }> {
+    const settings = db.getSettings();
+    const collectedFiles: Array<{ relParts: string[]; srcPath?: string; buffer?: Buffer; sizeBytes: number }> = [];
+
+    if (input.sourcePath?.trim()) {
+      const resolvedSrc = path.resolve(input.sourcePath.trim());
+      if (!fs.existsSync(resolvedSrc)) {
+        throw new Error('Selected source file or folder does not exist.');
+      }
+      const stat = fs.statSync(resolvedSrc);
+      if (stat.isFile()) {
+        collectedFiles.push({
+          relParts: [sanitizeFilename(path.basename(resolvedSrc))],
+          srcPath: resolvedSrc,
+          sizeBytes: stat.size,
+        });
+      } else if (stat.isDirectory()) {
+        const walk = (dir: string, prefix: string[]) => {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              walk(full, [...prefix, sanitizeFilename(entry.name)]);
+            } else if (entry.isFile()) {
+              const s = fs.statSync(full);
+              collectedFiles.push({
+                relParts: [...prefix, sanitizeFilename(entry.name)],
+                srcPath: full,
+                sizeBytes: s.size,
+              });
+            }
+          }
+        };
+        walk(resolvedSrc, []);
+      }
+    } else if (Array.isArray(input.uploadedFiles) && input.uploadedFiles.length > 0) {
+      for (const f of input.uploadedFiles) {
+        const parts = f.relativePath
+          .split(/[\\/]+/)
+          .filter(Boolean)
+          .map((p) => sanitizeFilename(p));
+        if (parts.length === 0) continue;
+        const buf = Buffer.from(f.contentBase64, 'base64');
+        collectedFiles.push({
+          relParts: parts,
+          buffer: buf,
+          sizeBytes: buf.length,
+        });
+      }
+    }
+
+    if (collectedFiles.length === 0) {
+      throw new Error('Choose at least one non-empty file or folder to build a .torrent.');
+    }
+
+    const totalBytes = collectedFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
+    if (totalBytes <= 0) {
+      throw new Error('Total file size must be greater than 0 bytes.');
+    }
+
+    const baseName = sanitizeFilename(
+      input.name?.trim() ||
+        (input.sourcePath ? path.basename(path.resolve(input.sourcePath.trim())) : '') ||
+        (collectedFiles.length === 1 ? collectedFiles[0].relParts[0] : 'RJSP-Shared-Bundle'),
+    );
+
+    const savePath = resolveSafeChildPath(settings.defaultTorrentDir, baseName);
+    fs.mkdirSync(savePath, { recursive: true });
+
+    // Copy or materialize files inside savePath so the seeding engine can read all piece blocks safely
+    for (const f of collectedFiles) {
+      const destFile = resolveSafeChildPath(savePath, path.join(...f.relParts));
+      fs.mkdirSync(path.dirname(destFile), { recursive: true });
+      if (f.buffer) {
+        fs.writeFileSync(destFile, f.buffer);
+      } else if (f.srcPath && path.resolve(f.srcPath) !== path.resolve(destFile)) {
+        fs.copyFileSync(f.srcPath, destFile);
+      }
+    }
+
+    let pieceLength = input.pieceLengthKb && input.pieceLengthKb > 0 ? input.pieceLengthKb * 1024 : 0;
+    if (!pieceLength) {
+      if (totalBytes < 4 * 1024 * 1024) pieceLength = 32 * 1024;
+      else if (totalBytes < 64 * 1024 * 1024) pieceLength = 256 * 1024;
+      else if (totalBytes < 512 * 1024 * 1024) pieceLength = 512 * 1024;
+      else pieceLength = 1024 * 1024;
+    }
+
+    // Stream file contents cleanly through SHA-1 piece hasher
+    const pieceHashes: Buffer[] = [];
+    let currentHash = crypto.createHash('sha1');
+    let currentLen = 0;
+
+    for (const f of collectedFiles) {
+      const diskPath = resolveSafeChildPath(savePath, path.join(...f.relParts));
+      const fd = await fs.promises.open(diskPath, 'r');
+      try {
+        const readBuf = Buffer.allocUnsafe(64 * 1024);
+        let pos = 0;
+        while (pos < f.sizeBytes) {
+          const { bytesRead } = await fd.read(readBuf, 0, Math.min(readBuf.length, f.sizeBytes - pos), pos);
+          if (bytesRead <= 0) break;
+          pos += bytesRead;
+          let sliceOffset = 0;
+          while (sliceOffset < bytesRead) {
+            const take = Math.min(pieceLength - currentLen, bytesRead - sliceOffset);
+            currentHash.update(readBuf.subarray(sliceOffset, sliceOffset + take));
+            currentLen += take;
+            sliceOffset += take;
+            if (currentLen === pieceLength) {
+              pieceHashes.push(currentHash.digest());
+              currentHash = crypto.createHash('sha1');
+              currentLen = 0;
+            }
+          }
+        }
+      } finally {
+        await fd.close();
+      }
+    }
+    if (currentLen > 0) {
+      pieceHashes.push(currentHash.digest());
+    }
+
+    const piecesRaw = Buffer.concat(pieceHashes);
+    const pieceCount = pieceHashes.length;
+    const isMultiFile = collectedFiles.length > 1 || (collectedFiles[0]?.relParts.length ?? 0) > 1;
+
+    const infoMap = new Map<string, unknown>();
+    infoMap.set('name', baseName);
+    infoMap.set('piece length', pieceLength);
+    infoMap.set('pieces', new Uint8Array(piecesRaw));
+    if (input.isPrivate) infoMap.set('private', 1);
+
+    if (isMultiFile) {
+      infoMap.set(
+        'files',
+        collectedFiles.map((f) => {
+          const entry = new Map<string, unknown>();
+          entry.set('length', f.sizeBytes);
+          entry.set('path', f.relParts);
+          return entry;
+        }),
+      );
+    } else {
+      infoMap.set('length', collectedFiles[0].sizeBytes);
+    }
+
+    const cleanTrackers = (input.trackers && input.trackers.length > 0 ? input.trackers : DEFAULT_PUBLIC_TRACKERS)
+      .map((u) => u.trim())
+      .filter((u) => /^(udp|http|https|ws|wss):\/\//i.test(u));
+
+    const rootMap = new Map<string, unknown>();
+    if (cleanTrackers.length > 0) {
+      rootMap.set('announce', cleanTrackers[0]);
+      rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
+    }
+    if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
+    rootMap.set('created by', 'RJSP Download Manager 1.7.0');
+    rootMap.set('creation date', Math.floor(Date.now() / 1000));
+    rootMap.set('info', infoMap);
+
+    const torrentBuffer = Buffer.from(bencode(rootMap));
+    const infoSlice = Buffer.from(bencode(infoMap));
+    const infoHash = crypto.createHash('sha1').update(infoSlice).digest('hex').toLowerCase();
+
+    const existing = db.findTorrentByHash(infoHash);
+    if (existing) {
+      throw new Error(`Torrent "${existing.name}" (${infoHash.slice(0, 8)}) already exists.`);
+    }
+
+    const id = `tor_${crypto.randomUUID().slice(0, 12)}`;
+    const now = Date.now();
+    const magnetUri = buildMagnetUri(infoHash, baseName, cleanTrackers);
+
+    const slots = Math.min(256, pieceCount);
+    const fullBitfield = Buffer.alloc(Math.max(1, Math.ceil(slots / 8)), 0xff).toString('hex');
+
+    const files = collectedFiles.map((f, idx) => ({
+      id: idx,
+      torrentId: id,
+      fileIndex: idx,
+      path: isMultiFile ? f.relParts.join('/') : baseName,
+      sizeBytes: f.sizeBytes,
+      downloadedBytes: f.sizeBytes,
+      priority: 'normal' as FilePriority,
+    }));
+
+    const trackers: TorrentTracker[] = cleanTrackers.map((url, idx) => ({
+      url,
+      tier: idx,
+      status: 'idle',
+      peers: 0,
+      seeds: 1,
+      leechers: 0,
+      lastAnnounce: null,
+      message: 'Ready to announce seed',
+    }));
+
+    const item: Omit<TorrentItem, 'peerList' | 'speedHistory'> = {
+      id,
+      infoHash,
+      name: baseName,
+      magnetUri,
+      sourceType: 'torrent-file',
+      savePath,
+      totalBytes,
+      downloadedBytes: totalBytes,
+      uploadedBytes: 0,
+      downSpeedBps: 0,
+      upSpeedBps: 0,
+      ratio: 0,
+      seeds: 1,
+      peers: 0,
+      availability: 1,
+      etaSeconds: 0,
+      status: 'seeding',
+      trackerStatus: 'Seeding local .torrent',
+      sequential: false,
+      ratioLimit: settings.defaultSeedingRatio,
+      seedTimeLimitMinutes: settings.defaultSeedingTimeMinutes,
+      pieceLength,
+      pieceCount,
+      piecesHex: fullBitfield,
+      errorMessage: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+      files,
+      trackers,
+    };
+
+    db.insertTorrent(item);
+    const cache = this.getMetaCachePaths(infoHash);
+    fs.writeFileSync(cache.torrentPath, torrentBuffer);
+    fs.writeFileSync(cache.infoPath, infoSlice);
+    fs.writeFileSync(cache.piecesPath, piecesRaw);
+
+    const inserted = db.getTorrent(id)!;
+    this.ensureSession(inserted, infoSlice, piecesRaw);
+    this.onChange();
+    void this.announceTrackers(id);
+
+    return {
+      torrent: inserted,
+      torrentFileName: `${sanitizeFilename(baseName)}.torrent`,
+      magnetUri,
+    };
   }
 
   async announceTrackers(torrentId: string): Promise<void> {
@@ -486,17 +777,49 @@ export class TorrentEngine {
       }),
     );
 
+    const addDiscovered = (source: 'DHT' | 'LPD', found: DiscoveredPeer[]) => {
+      if (found.length === 0) return;
+      session.addPeers(found);
+      const prev = this.dhtPeerCounts.get(torrentId) ?? 0;
+      const next = prev + found.length;
+      this.dhtPeerCounts.set(torrentId, next);
+      const cur = db.getTorrent(torrentId);
+      if (cur) {
+        db.updateTorrent(torrentId, {
+          peers: Math.max(cur.peers, next),
+          trackerStatus: `${source}: +${next} peers discovered`,
+        });
+      }
+      this.onChange();
+    };
+
+    // Real BEP-5 DHT trackerless lookup
+    if (settings.dhtEnabled) {
+      void this.dht.findPeers(torrent.infoHash, (found) => addDiscovered('DHT', found));
+    }
+
+    // Real BEP-14 Local Peer Discovery multicast announce + listen
+    if (settings.lpdEnabled) {
+      this.lpd.registerInfoHash(torrent.infoHash, (found) => addDiscovered('LPD', found));
+      this.lpd.announce(torrent.infoHash, settings.incomingPort || 6881);
+    }
+
     if (allDiscoveredPeers.length > 0) {
       session.addPeers(allDiscoveredPeers);
     }
 
+    const dhtTotal = this.dhtPeerCounts.get(torrentId) ?? 0;
     const trackerStatus = workingCount > 0
-      ? `Working (${workingCount}/${torrent.trackers.length}) · ${allDiscoveredPeers.length} endpoints`
-      : 'Searching for reachable trackers / peers';
+      ? `Working (${workingCount}/${torrent.trackers.length}) · ${allDiscoveredPeers.length + dhtTotal} peers`
+      : settings.dhtEnabled || settings.lpdEnabled
+        ? dhtTotal > 0
+          ? `DHT / LPD · ${dhtTotal} peer endpoints`
+          : 'Querying DHT & LAN peers…'
+        : 'Searching for reachable trackers / peers';
 
     db.updateTorrent(torrentId, {
       seeds: totalSeeds,
-      peers: Math.max(totalPeers, allDiscoveredPeers.length),
+      peers: Math.max(totalPeers, allDiscoveredPeers.length + dhtTotal),
       trackerStatus,
       status: torrent.status === 'metadata' && torrent.pieceCount > 0 ? 'downloading' : torrent.status,
     });
@@ -642,6 +965,9 @@ export class TorrentEngine {
       const cache = this.getMetaCachePaths(t.infoHash);
       fs.rmSync(cache.infoPath, { force: true });
       fs.rmSync(cache.piecesPath, { force: true });
+      fs.rmSync(cache.torrentPath, { force: true });
+      this.lpd.unregisterInfoHash(t.infoHash);
+      this.dhtPeerCounts.delete(id);
       if (deleteFiles && t.savePath) {
         try {
           const safe = assertInsideDirectory(DEFAULT_DOWNLOADS_DIR, t.savePath);
@@ -666,6 +992,8 @@ export class TorrentEngine {
       session.stop();
     }
     this.sessions.clear();
+    this.dht.stop();
+    this.lpd.stop();
     this.incomingServer?.close();
   }
 }

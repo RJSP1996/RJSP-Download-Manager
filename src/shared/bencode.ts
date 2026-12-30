@@ -281,6 +281,25 @@ export function parseCompactPeers(bytes: Uint8Array): Array<{ address: string; p
 }
 
 /**
+ * Parse 26-byte compact DHT IPv4 nodes (20-byte node ID + 4-byte IP + 2-byte big-endian port).
+ */
+export function parseCompactNodes(bytes: Uint8Array): Array<{ idHex: string; address: string; port: number }> {
+  const nodes: Array<{ idHex: string; address: string; port: number }> = [];
+  for (let i = 0; i + 26 <= bytes.length; i += 26) {
+    let idHex = '';
+    for (let j = 0; j < 20; j++) {
+      idHex += bytes[i + j].toString(16).padStart(2, '0');
+    }
+    const ip = `${bytes[i + 20]}.${bytes[i + 21]}.${bytes[i + 22]}.${bytes[i + 23]}`;
+    const port = (bytes[i + 24] << 8) | bytes[i + 25];
+    if (port > 0 && bytes[i + 20] !== 0) {
+      nodes.push({ idHex, address: ip, port });
+    }
+  }
+  return nodes;
+}
+
+/**
  * Parse 18-byte compact IPv6 peers (16-byte IPv6 + 2-byte big-endian port).
  */
 export function parseCompactPeers6(bytes: Uint8Array): Array<{ address: string; port: number }> {

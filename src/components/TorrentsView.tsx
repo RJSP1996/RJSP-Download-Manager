@@ -1,5 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import {
+  Download,
+  FilePlus2,
+  FolderOpen,
   Info,
   Magnet,
   Pause,
@@ -8,6 +11,7 @@ import {
   RefreshCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type { FilePriority, SpeedSample, TorrentItem } from '../shared/types';
 import {
@@ -18,15 +22,40 @@ import {
   formatRelativeTime,
   formatSpeed,
 } from '../shared/utils';
+import { api } from '../lib/api';
+import { desktopSelectTorrentSource, isNativeDesktop } from '../lib/desktop';
 import { SpeedChart } from './SpeedChart';
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
 
 interface TorrentsViewProps {
   title: string;
   torrents: TorrentItem[];
   globalSpeedHistory: SpeedSample[];
   engineNote: string;
+  dhtNodes?: number;
   onAddMagnet: (magnetUri: string) => Promise<void>;
   onUploadTorrent: (file: File) => Promise<void>;
+  onCreateTorrent: (payload: {
+    name?: string;
+    sourcePath?: string;
+    uploadedFiles?: Array<{ relativePath: string; contentBase64: string }>;
+    trackers?: string[];
+    pieceLengthKb?: number;
+    comment?: string;
+    isPrivate?: boolean;
+  }) => Promise<void>;
   onPause: (id: string) => Promise<void>;
   onResume: (id: string) => Promise<void>;
   onAnnounce: (id: string) => Promise<void>;
@@ -39,13 +68,21 @@ interface TorrentsViewProps {
 
 type InspectorTab = 'general' | 'files' | 'peers' | 'trackers' | 'pieces' | 'speed';
 
+const DEFAULT_CREATE_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+].join('\n');
+
 export function TorrentsView({
   title,
   torrents,
   globalSpeedHistory,
   engineNote,
+  dhtNodes = 0,
   onAddMagnet,
   onUploadTorrent,
+  onCreateTorrent,
   onPause,
   onResume,
   onAnnounce,
@@ -63,6 +100,19 @@ export function TorrentsView({
   const [ratioDraft, setRatioDraft] = useState<string>('');
   const [seedMinsDraft, setSeedMinsDraft] = useState<string>('');
 
+  // Create .torrent modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [createName, setCreateName] = useState('');
+  const [createSourcePath, setCreateSourcePath] = useState('');
+  const [createBrowserFiles, setCreateBrowserFiles] = useState<File[]>([]);
+  const [createTrackersText, setCreateTrackersText] = useState(DEFAULT_CREATE_TRACKERS);
+  const [createPieceKb, setCreatePieceKb] = useState<number>(0);
+  const [createComment, setCreateComment] = useState('');
+  const [createPrivate, setCreatePrivate] = useState(false);
+  const native = isNativeDesktop();
+
   const selected = torrents.find((t) => t.id === selectedId) ?? torrents[0] ?? null;
 
   const handleMagnetSubmit = async (e: FormEvent) => {
@@ -74,6 +124,55 @@ export function TorrentsView({
       setMagnetInput('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to add magnet link.');
+    }
+  };
+
+  const handleCreateSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!createSourcePath.trim() && createBrowserFiles.length === 0) {
+      setCreateError('Select at least one local file or folder to package.');
+      return;
+    }
+    setCreating(true);
+    setCreateError(null);
+    try {
+      let uploadedFiles: Array<{ relativePath: string; contentBase64: string }> | undefined;
+      if (!createSourcePath.trim() && createBrowserFiles.length > 0) {
+        uploadedFiles = [];
+        for (const f of createBrowserFiles) {
+          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+          uploadedFiles.push({
+            relativePath: rel,
+            contentBase64: await fileToBase64(f),
+          });
+        }
+      }
+      const trackers = createTrackersText
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.startsWith('udp://') || s.startsWith('http://') || s.startsWith('https://'));
+
+      await onCreateTorrent({
+        name: createName.trim() || undefined,
+        sourcePath: createSourcePath.trim() || undefined,
+        uploadedFiles,
+        trackers,
+        pieceLengthKb: createPieceKb > 0 ? createPieceKb : undefined,
+        comment: createComment.trim() || undefined,
+        isPrivate: createPrivate,
+      });
+
+      setCreateOpen(false);
+      setCreateName('');
+      setCreateSourcePath('');
+      setCreateBrowserFiles([]);
+      setCreateComment('');
+      setCreatePrivate(false);
+      setCreatePieceKb(0);
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : 'Failed to create .torrent file.');
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -112,11 +211,27 @@ export function TorrentsView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-[var(--text-main)]">{title}</h1>
-          <p className="text-xs text-[var(--text-secondary)] mt-0.5 flex items-center gap-1.5">
-            <Info className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-            <span>{engineNote}</span>
+          <p className="text-xs text-[var(--text-secondary)] mt-0.5 flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              <Info className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span>{engineNote}</span>
+            </span>
+            <span className="text-[11px] font-mono-tabular px-2 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-main)]">
+              DHT Nodes: {dhtNodes}
+            </span>
           </p>
         </div>
+        <button
+          type="button"
+          onClick={() => {
+            setCreateError(null);
+            setCreateOpen(true);
+          }}
+          className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-main)] flex items-center gap-1.5 whitespace-nowrap"
+        >
+          <FilePlus2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+          <span>Create .torrent</span>
+        </button>
       </div>
 
       {/* Add Magnet / .torrent bar */}
@@ -170,12 +285,12 @@ export function TorrentsView({
           <div className="px-6 py-12 text-center space-y-2">
             <p className="text-sm font-medium text-[var(--text-main)]">No torrents added</p>
             <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
-              Add a magnet link or upload a .torrent file to inspect real BEncode metadata, select file priorities, configure seeding limits, and announce to trackers.
+              Add a magnet link, upload a .torrent file, or create your own .torrent to seed files over DHT, LPD, and public trackers.
             </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[900px] text-xs">
+            <table className="w-full text-left border-collapse min-w-[920px] text-xs">
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[11px] font-medium text-[var(--text-secondary)]">
                   <th className="px-4 py-2.5">Name</th>
@@ -186,7 +301,7 @@ export function TorrentsView({
                   <th className="px-2 py-2.5 w-28 text-right whitespace-nowrap">Seeds / Peers</th>
                   <th className="px-2 py-2.5 w-16 text-right whitespace-nowrap">Ratio</th>
                   <th className="px-2 py-2.5 w-20 text-right whitespace-nowrap">ETA</th>
-                  <th className="px-4 py-2.5 w-28 text-right whitespace-nowrap">Actions</th>
+                  <th className="px-4 py-2.5 w-36 text-right whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -246,6 +361,17 @@ export function TorrentsView({
                       </td>
                       <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1">
+                          {t.hasTorrentFile && (
+                            <a
+                              href={api.getTorrentFileUrl(t.id)}
+                              download={`${t.name}.torrent`}
+                              aria-label={`Download ${t.name}.torrent`}
+                              title="Download .torrent file"
+                              className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </a>
+                          )}
                           {t.status === 'paused' ? (
                             <button
                               type="button"
@@ -269,7 +395,7 @@ export function TorrentsView({
                             type="button"
                             onClick={() => void onAnnounce(t.id)}
                             aria-label={`Re-announce ${t.name}`}
-                            title="Re-announce trackers"
+                            title="Re-announce trackers & DHT"
                             className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
@@ -346,6 +472,18 @@ export function TorrentsView({
                       <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">{selected.availability.toFixed(2)}</dd>
                     </div>
                   </div>
+                  {selected.hasTorrentFile && (
+                    <div className="pt-1">
+                      <a
+                        href={api.getTorrentFileUrl(selected.id)}
+                        download={`${selected.name}.torrent`}
+                        className="vk-btn inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-main)]"
+                      >
+                        <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
+                        <span>Download .torrent File</span>
+                      </a>
+                    </div>
+                  )}
                 </dl>
 
                 <div className="space-y-3 border-t md:border-t-0 md:border-l border-[var(--border-subtle)] pt-4 md:pt-0 md:pl-6">
@@ -574,6 +712,221 @@ export function TorrentsView({
             )}
           </div>
         </section>
+      )}
+
+      {/* Create .torrent Modal */}
+      {createOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create new .torrent file"
+        >
+          <div className="w-full max-w-lg rounded-xl bg-[var(--bg-card)] border border-[var(--border)] shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FilePlus2 className="w-4 h-4 text-[var(--accent)]" />
+                <h2 className="text-sm font-semibold text-[var(--text-main)]">Create &amp; Seed .torrent</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(false)}
+                aria-label="Close create torrent dialog"
+                className="vk-btn p-1 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCreateSubmit(e)} className="p-4 space-y-3.5 text-xs overflow-y-auto">
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">Source File or Folder</span>
+                {native ? (
+                  <div className="space-y-2">
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={createSourcePath}
+                        onChange={(e) => {
+                          setCreateSourcePath(e.target.value);
+                          setCreateBrowserFiles([]);
+                        }}
+                        placeholder="Select a file or folder on your PC…"
+                        className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void desktopSelectTorrentSource('file').then((picked) => {
+                            if (picked) {
+                              setCreateSourcePath(picked);
+                              setCreateBrowserFiles([]);
+                              if (!createName) {
+                                const seg = picked.split(/[\\/]/).pop() ?? '';
+                                setCreateName(seg);
+                              }
+                            }
+                          })
+                        }
+                        className="vk-btn h-8 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] whitespace-nowrap"
+                      >
+                        Pick File
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void desktopSelectTorrentSource('folder').then((picked) => {
+                            if (picked) {
+                              setCreateSourcePath(picked);
+                              setCreateBrowserFiles([]);
+                              if (!createName) {
+                                const seg = picked.split(/[\\/]/).pop() ?? '';
+                                setCreateName(seg);
+                              }
+                            }
+                          })
+                        }
+                        className="vk-btn h-8 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" /> Pick Folder
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-2">
+                      <label className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] inline-flex items-center gap-1.5 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" /> Select Files
+                        <input
+                          type="file"
+                          multiple
+                          className="sr-only"
+                          onChange={(e) => {
+                            const list = Array.from(e.target.files ?? []);
+                            if (list.length > 0) {
+                              setCreateBrowserFiles(list);
+                              setCreateSourcePath('');
+                              if (!createName) setCreateName(list[0].name);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <label className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] inline-flex items-center gap-1.5 cursor-pointer">
+                        <FolderOpen className="w-3.5 h-3.5" /> Select Folder
+                        <input
+                          type="file"
+                          multiple
+                          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                          className="sr-only"
+                          onChange={(e) => {
+                            const list = Array.from(e.target.files ?? []);
+                            if (list.length > 0) {
+                              setCreateBrowserFiles(list);
+                              setCreateSourcePath('');
+                              const firstRel = (list[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+                              const rootFolder = firstRel.split('/')[0];
+                              if (!createName && rootFolder) setCreateName(rootFolder);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {createBrowserFiles.length > 0 && (
+                      <div className="rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-[11px] font-mono-tabular text-[var(--text-secondary)]">
+                        {createBrowserFiles.length} file{createBrowserFiles.length > 1 ? 's' : ''} staged (
+                        {formatBytes(createBrowserFiles.reduce((acc, f) => acc + f.size, 0))})
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Torrent Name (optional)</span>
+                  <input
+                    type="text"
+                    value={createName}
+                    onChange={(e) => setCreateName(e.target.value)}
+                    placeholder="Auto-detected from source"
+                    className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Piece Size</span>
+                  <select
+                    value={createPieceKb}
+                    onChange={(e) => setCreatePieceKb(Number(e.target.value))}
+                    className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                  >
+                    <option value={0}>Auto (Recommended)</option>
+                    <option value={64}>64 KB</option>
+                    <option value={256}>256 KB</option>
+                    <option value={512}>512 KB</option>
+                    <option value={1024}>1 MB</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-[var(--text-secondary)]">Trackers (one URL per line)</span>
+                <textarea
+                  rows={3}
+                  value={createTrackersText}
+                  onChange={(e) => setCreateTrackersText(e.target.value)}
+                  className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
+                />
+              </label>
+
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-[var(--text-secondary)]">Comment (optional)</span>
+                <input
+                  type="text"
+                  value={createComment}
+                  onChange={(e) => setCreateComment(e.target.value)}
+                  placeholder="Created with RJSP Download Manager"
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={createPrivate}
+                  onChange={(e) => setCreatePrivate(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Private torrent (disable DHT/PEX redistribution)</span>
+              </label>
+
+              {createError && (
+                <p className="text-xs text-[var(--error)]" role="alert">
+                  {createError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(false)}
+                  className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creating}
+                  className="vk-btn h-8 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <span>{creating ? 'Hashing Pieces…' : 'Create & Seed'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );
