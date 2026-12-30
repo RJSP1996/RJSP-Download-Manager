@@ -22,7 +22,7 @@ import { validateExternalHttpUrl } from './security';
 const BLOCK_SIZE = 16384;
 const METADATA_PIECE_SIZE = 16384;
 const BT_PROTOCOL = 'BitTorrent protocol';
-const CONNECT_HANDSHAKE_TIMEOUT_MS = 5500;
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 7500;
 const IDLE_PEER_TIMEOUT_MS = 90000;
 const KEEPALIVE_INTERVAL_MS = 45000;
 const IN_FLIGHT_TIMEOUT_MS = 10000;
@@ -64,14 +64,14 @@ export async function announceUdpTracker(
   let targetAddress = host;
   let family: 4 | 6 = net.isIPv6(host) ? 6 : 4;
   if (net.isIP(host) === 0) {
-    try {
-      const resolved = await dns.promises.lookup(host);
-      targetAddress = resolved.address;
-      family = resolved.family === 6 ? 6 : 4;
-    } catch {
-      targetAddress = host;
-      family = 4;
+    const records = await dns.promises.lookup(host, { all: true });
+    if (!records || records.length === 0) {
+      throw new Error(`Could not resolve tracker host ${host}`);
     }
+    const ipv4 = records.find((r) => r.family === 4);
+    const chosen = ipv4 ?? records[0];
+    targetAddress = chosen.address;
+    family = chosen.family === 6 ? 6 : 4;
   }
 
   return new Promise((resolve, reject) => {
@@ -80,9 +80,28 @@ export async function announceUdpTracker(
     let stage: 'connect' | 'announce' = 'connect';
     const txId = crypto.randomInt(0, 0x7fffffff);
 
+    const buildConnectReq = () => {
+      const connectReq = Buffer.alloc(16);
+      connectReq.writeBigUInt64BE(0x41727101980n, 0);
+      connectReq.writeUInt32BE(0, 8);
+      connectReq.writeUInt32BE(txId, 12);
+      return connectReq;
+    };
+
+    const retryTimer = setTimeout(() => {
+      if (!settled && stage === 'connect') {
+        try {
+          socket.send(buildConnectReq(), trackerPort, targetAddress);
+        } catch {
+          // ignore
+        }
+      }
+    }, 2500);
+
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
+        clearTimeout(retryTimer);
         try {
           socket.close();
         } catch {
@@ -90,11 +109,12 @@ export async function announceUdpTracker(
         }
         reject(new Error('UDP tracker timed out'));
       }
-    }, 5000);
+    }, 6000);
 
     const finish = (err: Error | null, result?: UdpTrackerResponse) => {
       if (settled) return;
       settled = true;
+      clearTimeout(retryTimer);
       clearTimeout(timer);
       try {
         socket.close();
@@ -120,6 +140,7 @@ export async function announceUdpTracker(
       }
 
       if (stage === 'connect' && action === 0 && msg.length >= 16) {
+        clearTimeout(retryTimer);
         const connId = msg.subarray(8, 16);
         stage = 'announce';
 
@@ -153,11 +174,7 @@ export async function announceUdpTracker(
     });
 
     // BEP-15 Connect Request
-    const connectReq = Buffer.alloc(16);
-    connectReq.writeBigUInt64BE(0x41727101980n, 0);
-    connectReq.writeUInt32BE(0, 8);
-    connectReq.writeUInt32BE(txId, 12);
-    socket.send(connectReq, trackerPort, targetAddress);
+    socket.send(buildConnectReq(), trackerPort, targetAddress);
   });
 }
 
@@ -698,7 +715,7 @@ export class TorrentSwarmSession {
     const maxEstablished = settings.lowResourceMode
       ? Math.min(20, settings.maxGlobalConnections)
       : Math.min(50, settings.maxGlobalConnections);
-    const maxConnecting = settings.lowResourceMode ? 12 : 20;
+    const maxConnecting = settings.lowResourceMode ? 16 : 30;
 
     let establishedCount = 0;
     let connectingCount = 0;
@@ -904,7 +921,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.14.0',
+      v: 'RJSP Download Manager 1.18.0',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;
@@ -1526,7 +1543,7 @@ export class TorrentSwarmSession {
         maxBytes: Math.max(1024 * 1024, endByte - startByte + 4096),
         headers: {
           Range: `bytes=${startByte}-${endByte}`,
-          'User-Agent': 'RJSP-Download-Manager/1.14.0',
+          'User-Agent': 'RJSP-Download-Manager/1.18.0',
         },
       });
       if (resp.statusCode !== 206 && resp.statusCode !== 200) {
@@ -1541,7 +1558,7 @@ export class TorrentSwarmSession {
         {
           headers: {
             Range: `bytes=${startByte}-${endByte}`,
-            'User-Agent': 'RJSP-Download-Manager/1.14.0',
+            'User-Agent': 'RJSP-Download-Manager/1.18.0',
           },
           timeout: 10000,
         },

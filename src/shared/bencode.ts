@@ -22,6 +22,7 @@ export interface ParsedTorrentBuffer {
   infoEnd: number;
   comment: string | null;
   createdBy: string | null;
+  isPrivate: boolean;
 }
 
 type BencodeValue =
@@ -211,6 +212,7 @@ export function parseTorrentBuffer(data: Uint8Array): ParsedTorrentBuffer {
     infoEnd: state.infoEnd,
     comment: asString(root.get('comment')),
     createdBy: asString(root.get('created by')),
+    isPrivate: asNumber(info.get('private')) === 1,
   };
 }
 
@@ -329,6 +331,31 @@ export function parseCompactPeers6(bytes: Uint8Array): Array<{ address: string; 
     }
   }
   return peers;
+}
+
+/**
+ * Computes big-endian bitwise XOR distance between two equal-length 160-bit node/infoHash buffers.
+ */
+export function xorDistance(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const len = Math.min(a.length, b.length);
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = a[i] ^ b[i];
+  }
+  return out;
+}
+
+/**
+ * Compares two 160-bit IDs by XOR distance to a target hash (< 0 means `a` is closer to `target` than `b`).
+ */
+export function compareXorDistance(target: Uint8Array, a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(target.length, a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const da = target[i] ^ a[i];
+    const db = target[i] ^ b[i];
+    if (da !== db) return da - db;
+  }
+  return a.length - b.length;
 }
 
 /**

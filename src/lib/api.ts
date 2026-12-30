@@ -237,6 +237,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ url }),
     }),
+  addPublicTrackers: (id: string) =>
+    requestJson<{ ok: true; added: number; total: number }>(`/api/torrents/${encodeURIComponent(id)}/public-trackers`, {
+      method: 'POST',
+    }),
   setTorrentSpeedLimit: (id: string, downLimitKbps: number, upLimitKbps: number) =>
     requestJson<{ ok: true }>(`/api/torrents/${encodeURIComponent(id)}/speed-limit`, {
       method: 'POST',

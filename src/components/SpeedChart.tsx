@@ -59,7 +59,7 @@ export function SpeedChart({ samples, height = 140, showLegend = true }: SpeedCh
               </span>
             </span>
           </div>
-          <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] whitespace-nowrap">
+          <span className="text-[0.6875rem] font-mono-tabular text-[var(--text-muted)] whitespace-nowrap">
             Peak scale: {formatSpeed(maxVal)}
           </span>
         </div>
@@ -68,7 +68,7 @@ export function SpeedChart({ samples, height = 140, showLegend = true }: SpeedCh
       <div className="w-full overflow-hidden rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2 pt-1">
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-auto block"
+          className="w-full h-auto max-h-[7.25rem] block"
           role="img"
           aria-label="Live network download and upload speed graph"
           preserveAspectRatio="none"

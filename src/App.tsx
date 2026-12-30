@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type {
   AppSettings,
   AppSnapshot,
+  DesktopDisplayMetrics,
   DownloadCategory,
   DownloadItem,
   FilePriority,
@@ -11,10 +12,20 @@ import type {
   TorrentItem,
   YouTubeFormat,
 } from './shared/types';
-import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, formatBytes, isYouTubeCollectionUrl, validateDownloadUrl } from './shared/utils';
+import {
+  buildMagnetUri,
+  computeAdaptiveRootFontSize,
+  detectLinkType,
+  extractFilenameFromUrl,
+  formatBytes,
+  isYouTubeCollectionUrl,
+  validateDownloadUrl,
+} from './shared/utils';
 import { api } from './lib/api';
 import { Upload } from 'lucide-react';
 import {
+  desktopGetDisplayMetrics,
+  desktopOnDisplayMetricsChanged,
   desktopOnExternalTorrent,
   desktopOnMiniModeChanged,
   desktopOnTrayNavigate,
@@ -89,6 +100,7 @@ export default function App() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [diskWarningDismissed, setDiskWarningDismissed] = useState(false);
+  const [displayMetrics, setDisplayMetrics] = useState<DesktopDisplayMetrics | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmState>({
     open: false,
@@ -203,6 +215,42 @@ export default function App() {
       html.classList.add('dark');
     }
   }, [snapshot?.settings.theme, snapshot?.settings.accent]);
+
+  // Track native Electron monitor workArea & DPI scale changes
+  useEffect(() => {
+    let active = true;
+    void desktopGetDisplayMetrics().then((metrics) => {
+      if (active) setDisplayMetrics(metrics);
+    });
+    const offDisplay = desktopOnDisplayMetricsChanged((metrics) => {
+      setDisplayMetrics(metrics);
+    });
+    return () => {
+      active = false;
+      offDisplay();
+    };
+  }, []);
+
+  // Automatically adapt root font-size (rem UI scale) to window & monitor resolution
+  useEffect(() => {
+    const preference = snapshot?.settings.uiScale ?? 'auto';
+    const applyScale = () => {
+      const rootPx = computeAdaptiveRootFontSize({
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        workAreaWidth: displayMetrics?.workAreaWidth,
+        workAreaHeight: displayMetrics?.workAreaHeight,
+        devicePixelRatio: displayMetrics?.scaleFactor ?? window.devicePixelRatio ?? 1,
+        preference,
+      });
+      document.documentElement.style.fontSize = `${rootPx}px`;
+      document.documentElement.dataset.uiScale = preference;
+    };
+
+    applyScale();
+    window.addEventListener('resize', applyScale);
+    return () => window.removeEventListener('resize', applyScale);
+  }, [snapshot?.settings.uiScale, displayMetrics]);
 
   // Clipboard link monitoring (opt-in via Settings -> General)
   useEffect(() => {
@@ -983,6 +1031,16 @@ export default function App() {
             onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => notify('Seeding policy updated.', 'success'))}
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
             onAddTracker={(id, url) => api.addTorrentTracker(id, url).then(() => notify('Tracker added.', 'success'))}
+            onAddPublicTrackers={(id) =>
+              api.addPublicTrackers(id).then((res) =>
+                notify(
+                  res.added > 0
+                    ? `Added ${res.added} public trackers & re-announcing…`
+                    : 'All public trackers already present — re-announcing…',
+                  'success',
+                ),
+              )
+            }
             onRemove={handleRemoveTorrentRequest}
             initialSelectedId={selectedTorrentId}
             onCopy={handleCopyText}
@@ -1029,6 +1087,7 @@ export default function App() {
             onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => {})}
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
             onAddTracker={(id, url) => api.addTorrentTracker(id, url).then(() => {})}
+            onAddPublicTrackers={(id) => api.addPublicTrackers(id).then(() => {})}
             onRemove={handleRemoveTorrentRequest}
             onCopy={handleCopyText}
           />
@@ -1271,7 +1330,7 @@ export default function App() {
           onCloseMobile={() => setMobileNavOpen(false)}
         />
 
-        <main className="flex-1 min-w-0 h-full overflow-y-auto px-3.5 sm:px-5 py-4 sm:py-5 bg-[var(--bg-main)]">
+        <main className="flex-1 min-w-0 h-full overflow-y-auto px-3 sm:px-4 py-3 sm:py-4 bg-[var(--bg-main)]">
           {!diskWarningDismissed &&
             snapshot.storage.available &&
             snapshot.storage.totalBytes > 0 &&

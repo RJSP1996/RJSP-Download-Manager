@@ -264,9 +264,9 @@ export function DownloadsTableView({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[840px]">
+            <table className="w-full text-left border-collapse min-w-[44rem]">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[11px] font-medium text-[var(--text-secondary)]">
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[0.6875rem] font-medium text-[var(--text-secondary)]">
                   {onReorderQueue && <th className="w-7 pl-2 py-2.5" aria-label="Drag priority handle" />}
                   <th className={`w-10 ${onReorderQueue ? 'pl-1' : 'pl-4'} pr-2 py-2.5`}>
                     <input

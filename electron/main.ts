@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { computeConstrainedWindowBounds, type ConstrainedWindowBounds } from '../src/shared/utils';
 
 const execFileAsync = promisify(execFile);
 
@@ -34,31 +35,75 @@ const queuedExternalArgs: string[] = [...process.argv];
 
 const getBoundsFile = () => path.join(app.getPath('userData'), 'window-bounds.json');
 
-function loadWindowBounds(): WindowBounds {
-  const fallback: WindowBounds = { width: 1280, height: 800 };
+function getCurrentDisplayMetrics() {
+  const display =
+    mainWindow && !mainWindow.isDestroyed()
+      ? screen.getDisplayMatching(mainWindow.getBounds())
+      : screen.getPrimaryDisplay();
+  return {
+    scaleFactor: display.scaleFactor || 1,
+    workAreaWidth: display.workArea.width,
+    workAreaHeight: display.workArea.height,
+    boundsWidth: display.bounds.width,
+    boundsHeight: display.bounds.height,
+  };
+}
+
+function loadWindowBounds(): ConstrainedWindowBounds {
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea;
   try {
     const raw = fs.readFileSync(getBoundsFile(), 'utf8');
     const saved = JSON.parse(raw) as WindowBounds;
-    if (!saved || typeof saved.width !== 'number' || typeof saved.height !== 'number') return fallback;
+    if (!saved || typeof saved.width !== 'number' || typeof saved.height !== 'number') {
+      return computeConstrainedWindowBounds(null, primaryWorkArea);
+    }
 
     const displays = screen.getAllDisplays();
-    const visible =
-      typeof saved.x === 'number' &&
-      typeof saved.y === 'number' &&
-      displays.some((d) => {
-        const b = d.workArea;
-        return saved.x! >= b.x - 100 && saved.x! < b.x + b.width - 100 && saved.y! >= b.y - 40 && saved.y! < b.y + b.height - 100;
-      });
+    const matchedDisplay =
+      typeof saved.x === 'number' && typeof saved.y === 'number'
+        ? displays.find((d) => {
+            const b = d.workArea;
+            return (
+              saved.x! >= b.x - 100 &&
+              saved.x! < b.x + b.width - 80 &&
+              saved.y! >= b.y - 40 &&
+              saved.y! < b.y + b.height - 80
+            );
+          })
+        : undefined;
 
-    return {
-      width: Math.max(920, Math.min(saved.width, 3840)),
-      height: Math.max(600, Math.min(saved.height, 2160)),
-      x: visible ? saved.x : undefined,
-      y: visible ? saved.y : undefined,
-      maximized: Boolean(saved.maximized),
-    };
+    const targetDisplay = matchedDisplay ?? screen.getPrimaryDisplay();
+    return computeConstrainedWindowBounds(
+      {
+        x: matchedDisplay ? saved.x : undefined,
+        y: matchedDisplay ? saved.y : undefined,
+        width: saved.width,
+        height: saved.height,
+        maximized: saved.maximized,
+      },
+      targetDisplay.workArea,
+    );
   } catch {
-    return fallback;
+    return computeConstrainedWindowBounds(null, primaryWorkArea);
+  }
+}
+
+function enforceDisplayWorkAreaFit(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
+  if (isMiniMode) return;
+
+  const display = screen.getDisplayMatching(mainWindow.getBounds());
+  const current = mainWindow.isMaximized() ? undefined : mainWindow.getBounds();
+  const constrained = computeConstrainedWindowBounds(current, display.workArea);
+  mainWindow.setMinimumSize(constrained.minWidth, constrained.minHeight);
+  if (!mainWindow.isMaximized()) {
+    mainWindow.setBounds({
+      x: constrained.x,
+      y: constrained.y,
+      width: constrained.width,
+      height: constrained.height,
+    });
   }
 }
 
@@ -166,13 +211,15 @@ function setMiniModeState(enabled: boolean, notifyRenderer = false): boolean {
     if (fullWindowWasMaximized) mainWindow.unmaximize();
     fullWindowBoundsBeforeMini = mainWindow.getBounds();
     isMiniMode = true;
-    mainWindow.setMinimumSize(340, 180);
     const wa = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
+    const miniWidth = Math.min(400, Math.max(300, Math.round(wa.width * 0.34)));
+    const miniHeight = Math.min(210, Math.max(168, Math.round(wa.height * 0.28)));
+    mainWindow.setMinimumSize(Math.min(300, miniWidth), Math.min(168, miniHeight));
     mainWindow.setBounds({
-      x: Math.max(wa.x, wa.x + wa.width - 420),
-      y: Math.max(wa.y, wa.y + wa.height - 230),
-      width: 400,
-      height: 210,
+      x: Math.max(wa.x, wa.x + wa.width - miniWidth - 16),
+      y: Math.max(wa.y, wa.y + wa.height - miniHeight - 16),
+      width: miniWidth,
+      height: miniHeight,
     });
     mainWindow.setAlwaysOnTop(true, 'floating');
     mainWindow.show();
@@ -183,10 +230,15 @@ function setMiniModeState(enabled: boolean, notifyRenderer = false): boolean {
   if (!enabled && isMiniMode) {
     isMiniMode = false;
     mainWindow.setAlwaysOnTop(false);
-    mainWindow.setMinimumSize(920, 600);
-    if (fullWindowBoundsBeforeMini) {
-      mainWindow.setBounds(fullWindowBoundsBeforeMini);
-    }
+    const wa = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
+    const restored = computeConstrainedWindowBounds(fullWindowBoundsBeforeMini, wa);
+    mainWindow.setMinimumSize(restored.minWidth, restored.minHeight);
+    mainWindow.setBounds({
+      x: restored.x,
+      y: restored.y,
+      width: restored.width,
+      height: restored.height,
+    });
     if (fullWindowWasMaximized) {
       mainWindow.maximize();
     }
@@ -455,6 +507,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
   ipcMain.handle('window:close', () => mainWindow?.close());
+  ipcMain.handle('screen:get-metrics', () => getCurrentDisplayMetrics());
 
   ipcMain.handle('dialog:select-folder', async (_evt, defaultPath?: string) => {
     if (!mainWindow) return null;
@@ -755,8 +808,8 @@ async function createMainWindow(): Promise<void> {
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    minWidth: 920,
-    minHeight: 600,
+    minWidth: bounds.minWidth,
+    minHeight: bounds.minHeight,
     frame: false,
     show: false,
     backgroundColor: '#17191D',
@@ -775,7 +828,20 @@ async function createMainWindow(): Promise<void> {
   mainWindow.on('maximize', () => mainWindow?.webContents.send('window:state', { maximized: true }));
   mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window:state', { maximized: false }));
   mainWindow.on('resize', saveWindowBounds);
-  mainWindow.on('move', saveWindowBounds);
+  mainWindow.on('move', () => {
+    saveWindowBounds();
+    mainWindow?.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.setZoomFactor(1);
+    void mainWindow.webContents.setVisualZoomLevelLimits(1, 1);
+    mainWindow.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
+  });
+
+  screen.on('display-metrics-changed', enforceDisplayWorkAreaFit);
+  screen.on('display-removed', enforceDisplayWorkAreaFit);
 
   mainWindow.on('close', (e) => {
     if (!isQuitting) {
@@ -783,6 +849,11 @@ async function createMainWindow(): Promise<void> {
       saveWindowBounds();
       mainWindow?.hide();
     }
+  });
+
+  mainWindow.on('closed', () => {
+    screen.removeListener('display-metrics-changed', enforceDisplayWorkAreaFit);
+    screen.removeListener('display-removed', enforceDisplayWorkAreaFit);
   });
 
   mainWindow.once('ready-to-show', () => {

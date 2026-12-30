@@ -1,4 +1,4 @@
-import type { BrowserHostStatus, NavSection, QueueCompleteAction } from '../shared/types';
+import type { BrowserHostStatus, DesktopDisplayMetrics, NavSection, QueueCompleteAction } from '../shared/types';
 
 export const isNativeDesktop = (): boolean => Boolean(window.vektorDesktop?.isNative);
 
@@ -137,6 +137,31 @@ export function desktopOnMiniModeChanged(cb: (enabled: boolean) => void): () => 
 export function desktopOnTrayNavigate(cb: (section: NavSection) => void): () => void {
   if (window.vektorDesktop?.onTrayNavigate) {
     return window.vektorDesktop.onTrayNavigate(cb);
+  }
+  return () => {};
+}
+
+export async function desktopGetDisplayMetrics(): Promise<DesktopDisplayMetrics> {
+  if (window.vektorDesktop?.getDisplayMetrics) {
+    try {
+      return await window.vektorDesktop.getDisplayMetrics();
+    } catch {
+      // Fallback to browser window screen values below
+    }
+  }
+  const scr = typeof window !== 'undefined' ? window.screen : undefined;
+  return {
+    scaleFactor: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+    workAreaWidth: scr?.availWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280),
+    workAreaHeight: scr?.availHeight || (typeof window !== 'undefined' ? window.innerHeight : 720),
+    boundsWidth: scr?.width || (typeof window !== 'undefined' ? window.innerWidth : 1280),
+    boundsHeight: scr?.height || (typeof window !== 'undefined' ? window.innerHeight : 720),
+  };
+}
+
+export function desktopOnDisplayMetricsChanged(cb: (metrics: DesktopDisplayMetrics) => void): () => void {
+  if (window.vektorDesktop?.onDisplayMetricsChanged) {
+    return window.vektorDesktop.onDisplayMetricsChanged(cb);
   }
   return () => {};
 }

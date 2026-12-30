@@ -12,6 +12,29 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
     ipcRenderer.on('window:state', listener);
     return () => ipcRenderer.removeListener('window:state', listener);
   },
+  getDisplayMetrics: () => ipcRenderer.invoke('screen:get-metrics'),
+  onDisplayMetricsChanged: (
+    cb: (metrics: {
+      scaleFactor: number;
+      workAreaWidth: number;
+      workAreaHeight: number;
+      boundsWidth: number;
+      boundsHeight: number;
+    }) => void,
+  ) => {
+    const listener = (
+      _evt: unknown,
+      metrics: {
+        scaleFactor: number;
+        workAreaWidth: number;
+        workAreaHeight: number;
+        boundsWidth: number;
+        boundsHeight: number;
+      },
+    ) => cb(metrics);
+    ipcRenderer.on('display:metrics-changed', listener);
+    return () => ipcRenderer.removeListener('display:metrics-changed', listener);
+  },
   selectFolder: (defaultPath?: string) => ipcRenderer.invoke('dialog:select-folder', defaultPath),
   openPath: (targetPath: string) => ipcRenderer.invoke('shell:open-path', targetPath),
   showItemInFolder: (targetPath: string) => ipcRenderer.invoke('shell:show-in-folder', targetPath),

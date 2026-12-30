@@ -104,7 +104,7 @@ export function DashboardMetricsAndHealth({ snapshot, onNavigate }: DashboardMet
 
   return (
     <>
-      <section aria-label="Transfer statistics" className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+      <section aria-label="Transfer statistics" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         {kpiCards.map((card) => {
           const Icon = card.icon;
           return (
@@ -112,16 +112,16 @@ export function DashboardMetricsAndHealth({ snapshot, onNavigate }: DashboardMet
               key={card.label}
               type="button"
               onClick={card.onClick}
-              className="vk-btn text-left rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-[var(--border)] p-3.5 flex flex-col gap-2"
+              className="vk-btn text-left rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-[var(--border)] p-3 flex flex-col gap-1.5"
             >
-              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+              <div className="flex items-center justify-between gap-1.5 text-[0.6875rem] text-[var(--text-secondary)]">
                 <span className="truncate">{card.label}</span>
                 <Icon className={`w-3.5 h-3.5 shrink-0 ${card.accent}`} />
               </div>
-              <div className="text-lg font-semibold font-mono-tabular text-[var(--text-main)] leading-none truncate">
+              <div className="text-base font-semibold font-mono-tabular text-[var(--text-main)] leading-none truncate">
                 {card.value}
               </div>
-              <div className="text-[11px] text-[var(--text-muted)] font-mono-tabular truncate">
+              <div className="text-[0.625rem] text-[var(--text-muted)] font-mono-tabular truncate">
                 {card.sub}
               </div>
             </button>
@@ -129,21 +129,21 @@ export function DashboardMetricsAndHealth({ snapshot, onNavigate }: DashboardMet
         })}
       </section>
 
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-stretch">
-        <section className="xl:col-span-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col">
-          <div className="flex items-center justify-between gap-2 mb-2">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-stretch">
+        <section className="lg:col-span-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-3.5 flex flex-col">
+          <div className="flex items-center justify-between gap-2 mb-1.5">
             <h2 className="text-sm font-semibold text-[var(--text-main)]">Current Network Activity</h2>
-            <span className="text-[11px] text-[var(--text-muted)] font-mono-tabular">
+            <span className="text-[0.6875rem] text-[var(--text-muted)] font-mono-tabular">
               {snapshot.settings.lowResourceMode ? 'Low-resource polling' : 'Real-time SSE stream'}
             </span>
           </div>
           <div className="flex-1 flex flex-col justify-center">
-            <SpeedChart samples={snapshot.speedHistory} height={138} />
+            <SpeedChart samples={snapshot.speedHistory} height={122} />
           </div>
         </section>
 
-        <section className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col justify-between gap-3">
-          <div className="space-y-2.5">
+        <section className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-3.5 flex flex-col justify-between gap-2.5">
+          <div className="space-y-2">
             <h2 className="text-sm font-semibold text-[var(--text-main)]">Storage &amp; Runtime</h2>
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
@@ -161,34 +161,34 @@ export function DashboardMetricsAndHealth({ snapshot, onNavigate }: DashboardMet
                   }}
                 />
               </div>
-              <div className="text-[11px] text-[var(--text-muted)] font-mono-tabular truncate" title={storage.downloadDir}>
+              <div className="text-[0.6875rem] text-[var(--text-muted)] font-mono-tabular truncate" title={storage.downloadDir}>
                 {storage.downloadDir}
               </div>
             </div>
           </div>
 
-          <div className="border-t border-[var(--border-subtle)] pt-2.5 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+          <div className="border-t border-[var(--border-subtle)] pt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Speed Split (Direct / P2P)</div>
+              <div className="text-[0.6875rem] text-[var(--text-muted)]">Speed Split (Direct / P2P)</div>
               <div className="font-mono-tabular text-[var(--text-main)] mt-0.5 truncate">
                 {formatSpeed(directDownBps)} / {formatSpeed(torrentDownBps)}
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Queue Slots</div>
+              <div className="text-[0.6875rem] text-[var(--text-muted)]">Queue Slots</div>
               <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">
                 D: {stats.activeDownloads}/{snapshot.settings.maxSimultaneousDownloads} · T: {stats.activeTorrents}/{snapshot.settings.maxActiveTorrents}
                 {queuedTorrentsCount > 0 ? ` (+${queuedTorrentsCount}q)` : ''}
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">DHT &amp; Environment</div>
+              <div className="text-[0.6875rem] text-[var(--text-muted)]">DHT &amp; Environment</div>
               <div className="font-mono-tabular text-[var(--text-main)] mt-0.5 truncate">
                 {snapshot.runtime.dhtNodes ?? 0} nodes · {snapshot.runtime.mode === 'electron-native' ? 'Desktop' : 'Web'}
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Memory / Automation</div>
+              <div className="text-[0.6875rem] text-[var(--text-muted)]">Memory / Automation</div>
               <div className="font-mono-tabular text-[var(--text-main)] mt-0.5 truncate">
                 {formatBytes(snapshot.runtime.memoryRssBytes, 0)}
                 {snapshot.settings.autoExtractArchives ? ' · Unpack' : ''}

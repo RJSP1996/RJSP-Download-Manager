@@ -94,6 +94,7 @@ export function getDefaultSettings(): AppSettings {
     theme: 'charcoal',
     accent: 'sky',
     density: 'comfortable',
+    uiScale: 'auto',
     proxy: {
       enabled: false,
       type: 'socks5',

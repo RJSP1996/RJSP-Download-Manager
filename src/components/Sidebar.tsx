@@ -105,12 +105,12 @@ export function Sidebar({
   const content = (
     <aside
       aria-label="Primary navigation"
-      className="w-[224px] shrink-0 h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col justify-between py-3 px-2.5 overflow-y-auto"
+      className="w-[13.5rem] shrink-0 h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col justify-between py-2 px-2.5 overflow-y-auto"
     >
-      <nav className="space-y-4">
+      <nav className="space-y-2">
         {NAV_GROUPS.map((group) => (
           <div key={group.title}>
-            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            <div className="px-2.5 pb-0.5 text-[0.625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               {group.title}
             </div>
             <ul className="space-y-0.5">
@@ -137,13 +137,13 @@ export function Sidebar({
                         onCloseMobile();
                       }}
                       aria-current={isActive ? 'page' : undefined}
-                      className={`vk-btn w-full h-8 px-2.5 rounded-lg flex items-center justify-between gap-2 text-[13px] whitespace-nowrap transition-colors border ${
+                      className={`vk-btn w-full h-[1.675rem] px-2.5 rounded-lg flex items-center justify-between gap-2 text-[0.8125rem] whitespace-nowrap transition-colors border ${
                         isActive
                           ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold border-[var(--accent)]/30'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)]/65 border-transparent font-medium'
                       }`}
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
+                      <span className="flex items-center gap-2 min-w-0">
                         <Icon
                           className={`w-4 h-4 shrink-0 transition-colors ${
                             isActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
@@ -152,7 +152,7 @@ export function Sidebar({
                         <span className="truncate">{item.label}</span>
                       </span>
                       {typeof count === 'number' && count > 0 && (
-                        <span className={`text-[11px] font-mono-tabular shrink-0 ${countColor}`}>
+                        <span className={`text-[0.6875rem] font-mono-tabular shrink-0 ${countColor}`}>
                           {count}
                         </span>
                       )}
@@ -166,12 +166,12 @@ export function Sidebar({
       </nav>
 
       {/* Low Resource Mode Switch & Author Branding */}
-      <div className="pt-3 mt-3 border-t border-[var(--border-subtle)] px-1 space-y-2">
+      <div className="pt-2 mt-2 border-t border-[var(--border-subtle)] px-1 space-y-1.5">
         <button
           type="button"
           onClick={onToggleLowResource}
           aria-pressed={lowResourceMode}
-          className={`vk-btn w-full px-2.5 py-2 rounded-lg border flex items-center justify-between text-left ${
+          className={`vk-btn w-full px-2.5 py-1.5 rounded-lg border flex items-center justify-between text-left ${
             lowResourceMode
               ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--text-main)]'
               : 'bg-[var(--bg-secondary)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
@@ -186,7 +186,7 @@ export function Sidebar({
             <span className="text-xs font-medium truncate">Low Resource Mode</span>
           </span>
           <span
-            className={`text-[10px] font-mono-tabular font-semibold ${
+            className={`text-[0.625rem] font-mono-tabular font-semibold ${
               lowResourceMode ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
             }`}
           >
@@ -194,11 +194,11 @@ export function Sidebar({
           </span>
         </button>
 
-        <div className="pt-1 px-1 text-center select-none">
-          <div className="text-[11px] font-semibold text-[var(--text-main)] tracking-tight">
+        <div className="pt-0.5 px-1 text-center select-none">
+          <div className="text-[0.6875rem] font-semibold text-[var(--text-main)] tracking-tight">
             RJSP Download Manager
           </div>
-          <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
+          <div className="text-[0.625rem] text-[var(--text-muted)] mt-0.5">
             Made by <span className="text-[var(--text-secondary)] font-medium">RJSP (Rodney Jan S. Parian)</span>
           </div>
         </div>

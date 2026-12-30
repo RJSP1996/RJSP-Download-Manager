@@ -63,6 +63,8 @@ export type AccentPreset = 'sky' | 'emerald' | 'violet' | 'amber' | 'rose';
 
 export type LayoutDensity = 'comfortable' | 'compact';
 
+export type UiScalePreference = 'auto' | 'compact' | 'balanced' | 'standard' | 'large';
+
 export type FileConflictPolicy = 'auto-rename' | 'overwrite' | 'skip';
 
 export interface DownloadSegment {
@@ -437,6 +439,7 @@ export interface AppSettings {
   theme: ThemeMode;
   accent: AccentPreset;
   density: LayoutDensity;
+  uiScale?: UiScalePreference;
   // Network / Proxy
   proxy?: ProxySettings;
 }
@@ -552,6 +555,14 @@ export interface ProbeResult {
   };
 }
 
+export interface DesktopDisplayMetrics {
+  scaleFactor: number;
+  workAreaWidth: number;
+  workAreaHeight: number;
+  boundsWidth: number;
+  boundsHeight: number;
+}
+
 export interface VektorDesktopAPI {
   isNative: true;
   platform: string;
@@ -560,6 +571,8 @@ export interface VektorDesktopAPI {
   isMaximized: () => Promise<boolean>;
   close: () => Promise<void>;
   onWindowStateChange: (cb: (state: { maximized: boolean }) => void) => () => void;
+  getDisplayMetrics?: () => Promise<DesktopDisplayMetrics>;
+  onDisplayMetricsChanged?: (cb: (metrics: DesktopDisplayMetrics) => void) => () => void;
   selectFolder: (defaultPath?: string) => Promise<string | null>;
   openPath: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
   showItemInFolder: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;

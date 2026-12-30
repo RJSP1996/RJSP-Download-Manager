@@ -6,7 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { bencode, decodeBencode, parseCompactPeers, parseCompactPeers6, parseTorrentBuffer } from '../src/shared/bencode';
 import type { FilePriority, SpeedSample, TorrentItem, TorrentPeer, TorrentTracker } from '../src/shared/types';
-import { buildMagnetUri, parseMagnetUri, sanitizeFilename } from '../src/shared/utils';
+import { buildMagnetUri, parseMagnetUri, sanitizeFilename, selectFallbackTrackers } from '../src/shared/utils';
 import { db, DATA_DIR, DEFAULT_DOWNLOADS_DIR } from './database';
 import { DhtDiscoveryClient, LpdDiscoveryClient } from './dhtClient';
 import { fetchUrlBuffer, isProxyActiveFor } from './proxyAgent';
@@ -15,10 +15,18 @@ import { announceUdpTracker, type DiscoveredPeer, TorrentSwarmSession } from './
 
 const TORRENT_META_CACHE_DIR = path.join(DATA_DIR, 'torrent-meta');
 
-const DEFAULT_PUBLIC_TRACKERS = [
+export const DEFAULT_PUBLIC_TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
-  'udp://open.tracker.cl:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://open.demonii.com:1337/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://tracker.bittor.pw:1337/announce',
+  'udp://tracker-udp.gbitt.info:80/announce',
   'https://tracker.tamersunion.org:443/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+  'udp://open.tracker.cl:1337/announce',
 ];
 
 /**
@@ -44,8 +52,9 @@ export class TorrentEngine {
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK1140-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1180-'), crypto.randomBytes(12)]);
     fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
+    this.dht.setOnNodesChanged(() => this.onChange());
     this.startIncomingListener();
     this.restoreActiveSessions();
     this.reannounceTimer = setInterval(() => {
@@ -500,7 +509,8 @@ export class TorrentEngine {
     const savePath = path.join(baseTorrentDir, sanitizeFilename(parsed.name));
     fs.mkdirSync(savePath, { recursive: true });
 
-    const trackers: TorrentTracker[] = parsed.trackers.map((url, idx) => ({
+    const initialTrackers = parsed.trackers.length > 0 ? parsed.trackers : DEFAULT_PUBLIC_TRACKERS;
+    const trackers: TorrentTracker[] = initialTrackers.map((url, idx) => ({
       url,
       tier: idx,
       status: 'idle',
@@ -612,7 +622,9 @@ export class TorrentEngine {
       priority: 'normal' as FilePriority,
     }));
 
-    const trackers: TorrentTracker[] = parsed.trackers.map((url, idx) => ({
+    const initialTrackers =
+      parsed.trackers.length > 0 || parsed.isPrivate ? parsed.trackers : DEFAULT_PUBLIC_TRACKERS;
+    const trackers: TorrentTracker[] = initialTrackers.map((url, idx) => ({
       url,
       tier: idx,
       status: 'idle',
@@ -850,7 +862,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.14.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.18.0');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 
@@ -946,6 +958,50 @@ export class TorrentEngine {
     };
   }
 
+  private isPrivateTorrent(infoHash: string): boolean {
+    try {
+      const cache = this.getMetaCachePaths(infoHash);
+      if (fs.existsSync(cache.infoPath)) {
+        const infoVal = decodeBencode(new Uint8Array(fs.readFileSync(cache.infoPath)));
+        if (infoVal instanceof Map && infoVal.get('private') === 1) {
+          return true;
+        }
+      }
+      if (fs.existsSync(cache.torrentPath)) {
+        const parsed = parseTorrentBuffer(new Uint8Array(fs.readFileSync(cache.torrentPath)));
+        if (parsed.isPrivate) return true;
+      }
+    } catch {
+      // Ignore cache read error
+    }
+    return false;
+  }
+
+  async addPublicTrackers(torrentId: string): Promise<{ added: number; total: number }> {
+    const torrent = db.getTorrent(torrentId);
+    if (!torrent) {
+      throw new Error('Torrent not found.');
+    }
+    const isPrivate = this.isPrivateTorrent(torrent.infoHash);
+    if (isPrivate) {
+      throw new Error('Cannot add public trackers to a private-tracker torrent (BEP-27).');
+    }
+    const missing = selectFallbackTrackers(
+      torrent.trackers.map((t) => t.url),
+      DEFAULT_PUBLIC_TRACKERS,
+      isPrivate,
+    );
+    for (const url of missing) {
+      db.addTorrentTracker(torrentId, url);
+    }
+    this.onChange();
+    if (torrent.status !== 'paused') {
+      void this.announceTrackers(torrentId);
+    }
+    const updated = db.getTorrent(torrentId);
+    return { added: missing.length, total: updated?.trackers.length ?? torrent.trackers.length + missing.length };
+  }
+
   async announceTrackers(torrentId: string): Promise<void> {
     const torrent = db.getTorrent(torrentId);
     if (!torrent || torrent.status === 'paused') return;
@@ -953,85 +1009,9 @@ export class TorrentEngine {
     this.lastAnnounceAt.set(torrentId, Date.now());
     const session = this.ensureSession(torrent);
     const settings = db.getSettings();
+    const isPrivate = this.isPrivateTorrent(torrent.infoHash);
     const infoHashBytes = Buffer.from(torrent.infoHash, 'hex');
     const left = Math.max(0, torrent.totalBytes - torrent.downloadedBytes);
-
-    let workingCount = 0;
-    let totalSeeds = 0;
-    let totalPeers = 0;
-    const allDiscoveredPeers: DiscoveredPeer[] = [];
-
-    await Promise.all(
-      torrent.trackers.map(async (tracker) => {
-        if (tracker.url.startsWith('http://') || tracker.url.startsWith('https://')) {
-          db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'Announcing…' });
-          try {
-            const checkedUrl = await validateExternalHttpUrl(tracker.url);
-            const announceUrl = new URL(checkedUrl.toString());
-            const encodedHash = Array.from(infoHashBytes)
-              .map((b) => `%${b.toString(16).padStart(2, '0')}`)
-              .join('');
-            const encodedPeer = Array.from(this.peerId)
-              .map((b) => `%${b.toString(16).padStart(2, '0')}`)
-              .join('');
-
-            const query = `info_hash=${encodedHash}&peer_id=${encodedPeer}&port=${settings.incomingPort}&uploaded=${torrent.uploadedBytes}&downloaded=${torrent.downloadedBytes}&left=${left}&compact=1&numwant=50&event=started`;
-            const sep = announceUrl.search ? '&' : '?';
-            const fullUrl = `${announceUrl.origin}${announceUrl.pathname}${announceUrl.search}${sep}${query}`;
-            const res = await this.fetchHttpTracker(fullUrl);
-            workingCount++;
-            totalSeeds = Math.max(totalSeeds, res.seeds);
-            totalPeers = Math.max(totalPeers, res.peers);
-            allDiscoveredPeers.push(...res.peerList);
-            db.updateTorrentTracker(torrentId, tracker.url, {
-              status: 'working',
-              seeds: res.seeds,
-              leechers: res.leechers,
-              peers: res.peerList.length || res.peers,
-              lastAnnounce: Date.now(),
-              message: res.message,
-            });
-          } catch (err) {
-            db.updateTorrentTracker(torrentId, tracker.url, {
-              status: 'error',
-              lastAnnounce: Date.now(),
-              message: err instanceof Error ? err.message.slice(0, 120) : 'Tracker unreachable',
-            });
-          }
-        } else if (tracker.url.startsWith('udp://')) {
-          db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'UDP Announcing…' });
-          try {
-            const udpRes = await announceUdpTracker(
-              tracker.url,
-              infoHashBytes,
-              this.peerId,
-              torrent.downloadedBytes,
-              left,
-              torrent.uploadedBytes,
-              settings.incomingPort || 6881,
-            );
-            workingCount++;
-            totalSeeds = Math.max(totalSeeds, udpRes.seeds);
-            totalPeers = Math.max(totalPeers, udpRes.seeds + udpRes.leechers, udpRes.peers.length);
-            allDiscoveredPeers.push(...udpRes.peers);
-            db.updateTorrentTracker(torrentId, tracker.url, {
-              status: 'working',
-              seeds: udpRes.seeds,
-              leechers: udpRes.leechers,
-              peers: udpRes.peers.length || (udpRes.seeds + udpRes.leechers),
-              lastAnnounce: Date.now(),
-              message: `UDP Announced (${udpRes.seeds}S / ${udpRes.leechers}L · ${udpRes.peers.length} endpoints)`,
-            });
-          } catch (err) {
-            db.updateTorrentTracker(torrentId, tracker.url, {
-              status: 'error',
-              lastAnnounce: Date.now(),
-              message: err instanceof Error ? err.message.slice(0, 120) : 'UDP tracker unreachable',
-            });
-          }
-        }
-      }),
-    );
 
     const addDiscovered = (source: 'DHT' | 'LPD', found: DiscoveredPeer[]) => {
       if (found.length === 0) return;
@@ -1044,34 +1024,144 @@ export class TorrentEngine {
       if (cur) {
         db.updateTorrent(torrentId, {
           peers: Math.max(cur.peers, next),
-          trackerStatus: `${source}: +${next} peers discovered`,
+          trackerStatus: `${source}: +${next} peer endpoints found`,
         });
       }
       this.onChange();
     };
 
-    // Real BEP-5 DHT trackerless lookup
-    if (settings.dhtEnabled) {
+    // Launch BEP-5 DHT and BEP-14 LAN LPD immediately (never block on HTTP/UDP tracker timeouts)
+    if (!isPrivate && settings.dhtEnabled) {
       void this.dht.findPeers(torrent.infoHash, (found) => addDiscovered('DHT', found));
     }
-
-    // Real BEP-14 Local Peer Discovery multicast announce + listen
-    if (settings.lpdEnabled) {
+    if (!isPrivate && settings.lpdEnabled) {
       this.lpd.registerInfoHash(torrent.infoHash, (found) => addDiscovered('LPD', found));
       this.lpd.announce(torrent.infoHash, settings.incomingPort || 6881);
     }
 
-    if (allDiscoveredPeers.length > 0) {
-      session.addPeers(allDiscoveredPeers.map((p) => ({ ...p, source: p.source ?? 'tracker' })));
+    let workingCount = 0;
+    let totalSeeds = 0;
+    let totalPeers = 0;
+    const allDiscoveredPeers: DiscoveredPeer[] = [];
+
+    const announceList = async (list: TorrentTracker[]) => {
+      await Promise.all(
+        list.map(async (tracker) => {
+          if (tracker.url.startsWith('http://') || tracker.url.startsWith('https://')) {
+            db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'Announcing…' });
+            try {
+              const checkedUrl = await validateExternalHttpUrl(tracker.url);
+              const announceUrl = new URL(checkedUrl.toString());
+              const encodedHash = Array.from(infoHashBytes)
+                .map((b) => `%${b.toString(16).padStart(2, '0')}`)
+                .join('');
+              const encodedPeer = Array.from(this.peerId)
+                .map((b) => `%${b.toString(16).padStart(2, '0')}`)
+                .join('');
+
+              const query = `info_hash=${encodedHash}&peer_id=${encodedPeer}&port=${settings.incomingPort}&uploaded=${torrent.uploadedBytes}&downloaded=${torrent.downloadedBytes}&left=${left}&compact=1&numwant=50&event=started`;
+              const sep = announceUrl.search ? '&' : '?';
+              const fullUrl = `${announceUrl.origin}${announceUrl.pathname}${announceUrl.search}${sep}${query}`;
+              const res = await this.fetchHttpTracker(fullUrl);
+              workingCount++;
+              totalSeeds = Math.max(totalSeeds, res.seeds);
+              totalPeers = Math.max(totalPeers, res.peers);
+              allDiscoveredPeers.push(...res.peerList);
+              if (res.peerList.length > 0) {
+                session.addPeers(res.peerList.map((p) => ({ ...p, source: 'tracker' })));
+              }
+              db.updateTorrentTracker(torrentId, tracker.url, {
+                status: 'working',
+                seeds: res.seeds,
+                leechers: res.leechers,
+                peers: res.peerList.length || res.peers,
+                lastAnnounce: Date.now(),
+                message: res.message,
+              });
+            } catch (err) {
+              db.updateTorrentTracker(torrentId, tracker.url, {
+                status: 'error',
+                lastAnnounce: Date.now(),
+                message: err instanceof Error ? err.message.slice(0, 120) : 'Tracker unreachable',
+              });
+            }
+          } else if (tracker.url.startsWith('udp://')) {
+            db.updateTorrentTracker(torrentId, tracker.url, { status: 'updating', message: 'UDP Announcing…' });
+            try {
+              const udpRes = await announceUdpTracker(
+                tracker.url,
+                infoHashBytes,
+                this.peerId,
+                torrent.downloadedBytes,
+                left,
+                torrent.uploadedBytes,
+                settings.incomingPort || 6881,
+              );
+              workingCount++;
+              totalSeeds = Math.max(totalSeeds, udpRes.seeds);
+              totalPeers = Math.max(totalPeers, udpRes.seeds + udpRes.leechers, udpRes.peers.length);
+              allDiscoveredPeers.push(...udpRes.peers);
+              if (udpRes.peers.length > 0) {
+                session.addPeers(udpRes.peers.map((p) => ({ ...p, source: 'tracker' })));
+              }
+              db.updateTorrentTracker(torrentId, tracker.url, {
+                status: 'working',
+                seeds: udpRes.seeds,
+                leechers: udpRes.leechers,
+                peers: udpRes.peers.length || (udpRes.seeds + udpRes.leechers),
+                lastAnnounce: Date.now(),
+                message: `UDP Announced (${udpRes.seeds}S / ${udpRes.leechers}L · ${udpRes.peers.length} endpoints)`,
+              });
+            } catch (err) {
+              db.updateTorrentTracker(torrentId, tracker.url, {
+                status: 'error',
+                lastAnnounce: Date.now(),
+                message: err instanceof Error ? err.message.slice(0, 120) : 'UDP tracker unreachable',
+              });
+            }
+          }
+        }),
+      );
+    };
+
+    await announceList(torrent.trackers);
+
+    // If all embedded trackers failed (e.g. legacy 2013-2020 .torrent files), auto-supplement live public trackers
+    if (workingCount === 0 && !isPrivate) {
+      const missingPublic = selectFallbackTrackers(
+        torrent.trackers.map((t) => t.url),
+        DEFAULT_PUBLIC_TRACKERS,
+        false,
+      );
+      if (missingPublic.length > 0) {
+        const addedTrackers: TorrentTracker[] = [];
+        for (const url of missingPublic) {
+          db.addTorrentTracker(torrentId, url);
+          addedTrackers.push({
+            url,
+            tier: 99,
+            status: 'idle',
+            peers: 0,
+            seeds: 0,
+            leechers: 0,
+            lastAnnounce: null,
+            message: 'Auto-added live public tracker',
+          });
+        }
+        this.onChange();
+        await announceList(addedTrackers);
+      }
     }
 
+    const latest = db.getTorrent(torrentId);
+    const totalTrackerCount = latest?.trackers.length ?? torrent.trackers.length;
     const dhtTotal = this.dhtPeerCounts.get(torrentId) ?? 0;
     const trackerStatus = workingCount > 0
-      ? `Working (${workingCount}/${torrent.trackers.length}) · ${allDiscoveredPeers.length + dhtTotal} peers`
-      : settings.dhtEnabled || settings.lpdEnabled
+      ? `Working (${workingCount}/${totalTrackerCount}) · ${allDiscoveredPeers.length + dhtTotal} peers`
+      : !isPrivate && (settings.dhtEnabled || settings.lpdEnabled)
         ? dhtTotal > 0
           ? `DHT / LPD · ${dhtTotal} peer endpoints`
-          : 'Querying DHT & LAN peers…'
+          : `Querying DHT (${this.dht.getKnownNodeCount()} nodes) & LAN…`
         : 'Searching for reachable trackers / peers';
 
     db.updateTorrent(torrentId, {
@@ -1136,7 +1226,16 @@ export class TorrentEngine {
 
     return new Promise((resolve, reject) => {
       const client = urlStr.startsWith('https://') ? https : http;
-      const req = client.get(urlStr, { timeout: 7000 }, (res) => {
+      const req = client.get(
+        urlStr,
+        {
+          timeout: 7000,
+          headers: {
+            'User-Agent': 'RJSP-Download-Manager/1.18.0',
+            Accept: '*/*',
+          },
+        },
+        (res) => {
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400 && res.headers.location && redirectDepth < 3) {
           res.resume();

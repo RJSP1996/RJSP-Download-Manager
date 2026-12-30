@@ -66,7 +66,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.16.0';
+  return '1.18.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -1404,6 +1404,15 @@ async function startServer(): Promise<void> {
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid tracker URL.' });
+    }
+  });
+
+  app.post('/api/torrents/:id/public-trackers', async (req, res) => {
+    try {
+      const summary = await torrentEngine.addPublicTrackers(req.params.id);
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add public trackers.' });
     }
   });
 

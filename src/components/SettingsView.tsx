@@ -10,8 +10,9 @@ import type {
   RuntimeInfo,
   SitePreset,
   ThemeMode,
+  UiScalePreference,
 } from '../shared/types';
-import { formatBytes } from '../shared/utils';
+import { computeAdaptiveRootFontSize, formatBytes } from '../shared/utils';
 import { isNativeDesktop } from '../lib/desktop';
 import { FolderPickerOverlay } from './FolderPickerOverlay';
 import { SwitchRow } from './settings/SwitchRow';
@@ -606,6 +607,54 @@ export function SettingsView({
                     {d}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-[var(--text-main)]">Interface Scale (Monitor Resolution Adaptation)</span>
+                <span className="text-[0.6875rem] font-mono-tabular text-[var(--text-muted)]">
+                  Viewport {typeof window !== 'undefined' ? `${window.innerWidth}×${window.innerHeight}` : '—'} ·{' '}
+                  {Math.round(
+                    (computeAdaptiveRootFontSize({
+                      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
+                      viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 720,
+                      devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio : 1,
+                      preference: settings.uiScale ?? 'auto',
+                    }) /
+                      16) *
+                      100,
+                  )}
+                  % scale
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto', sub: 'Fits screen' },
+                    { id: 'compact', label: 'Compact', sub: '81% · 720p' },
+                    { id: 'balanced', label: 'Balanced', sub: '89% · 768p' },
+                    { id: 'standard', label: 'Standard', sub: '100% · 1080p+' },
+                    { id: 'large', label: 'Large', sub: '109% · 4K' },
+                  ] as Array<{ id: UiScalePreference; label: string; sub: string }>
+                ).map((opt) => {
+                  const active = (settings.uiScale ?? 'auto') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => void onUpdate({ uiScale: opt.id })}
+                      className={`vk-btn px-3 py-2 rounded-lg border text-left ${
+                        active
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-main)] font-medium'
+                          : 'border-[var(--border)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="text-xs font-medium text-[var(--text-main)]">{opt.label}</div>
+                      <div className="text-[0.625rem] font-mono-tabular text-[var(--text-muted)] mt-0.5">{opt.sub}</div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import type { AutoRule, DownloadCategory, DownloadItem, LinkType, MediaConvertFormat, SitePreset, TorrentHealthSummary, TorrentItem } from './types';
+import type { AutoRule, DownloadCategory, DownloadItem, LinkType, MediaConvertFormat, SitePreset, TorrentHealthSummary, TorrentItem, UiScalePreference } from './types';
 
 export const INTERNAL_TEST_SCHEME = 'vektor-test://';
 
@@ -1172,4 +1172,155 @@ export function computeRetryBackoffMs(retryAttempt: number, jitterRatio = 0): nu
   const clampedJitter = Math.max(0, Math.min(0.5, jitterRatio));
   return Math.round(base * (1 + clampedJitter));
 }
+
+export interface AdaptiveScaleInput {
+  viewportWidth: number;
+  viewportHeight: number;
+  workAreaWidth?: number;
+  workAreaHeight?: number;
+  devicePixelRatio?: number;
+  preference?: UiScalePreference | null;
+}
+
+/**
+ * Computes an adaptive root `html` font-size (px) so rem-scaled Tailwind typography,
+ * padding, and component dimensions automatically stay crisp and proportional on
+ * lower-resolution Windows displays (1024x768, 1280x720, 1366x768, 125%-150% DPI)
+ * as well as Full HD, 2K, and 4K monitors.
+ */
+export function computeAdaptiveRootFontSize(input: AdaptiveScaleInput): number {
+  const pref = input.preference ?? 'auto';
+  if (pref === 'compact') return 13;
+  if (pref === 'balanced') return 14.25;
+  if (pref === 'standard') return 16;
+  if (pref === 'large') return 17.5;
+
+  const vw = Math.max(320, Number.isFinite(input.viewportWidth) ? input.viewportWidth : 1280);
+  const vh = Math.max(320, Number.isFinite(input.viewportHeight) ? input.viewportHeight : 720);
+
+  if (vw < 640) {
+    return 14;
+  }
+
+  // Evaluate effective usable area (viewport inside window, optionally bounded by screen workArea)
+  const effectiveW = input.workAreaWidth && input.workAreaWidth > 0 ? Math.min(vw, input.workAreaWidth) : vw;
+  const effectiveH = input.workAreaHeight && input.workAreaHeight > 0 ? Math.min(vh, input.workAreaHeight) : vh;
+
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const wFactor = clamp01((effectiveW - 920) / (1520 - 920));
+  const hFactor = clamp01((effectiveH - 540) / (860 - 540));
+
+  // Height is usually the scarcest resource on 720p/768p laptops; use bottleneck blend
+  let factor = Math.min(wFactor, hFactor) * 0.72 + ((wFactor + hFactor) / 2) * 0.28;
+
+  // Slightly trim high-DPI laptops (>100% OS scaling) only when effective CSS area is modest
+  const dpr = input.devicePixelRatio && Number.isFinite(input.devicePixelRatio) ? input.devicePixelRatio : 1;
+  if (dpr >= 1.4 && effectiveW <= 1440) {
+    factor = Math.max(0, factor - 0.06);
+  }
+
+  const minPx = 12.75;
+  const maxPx = 16;
+  const rawPx = minPx + factor * (maxPx - minPx);
+  // Snap to 0.25px increments for clean text rasterization
+  return Math.max(12.5, Math.min(16.5, Math.round(rawPx * 4) / 4));
+}
+
+export interface ScreenWorkArea {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SavedWindowBoundsInput {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  maximized?: boolean;
+}
+
+export interface ConstrainedWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  minWidth: number;
+  minHeight: number;
+  maximized: boolean;
+}
+
+/**
+ * Computes resolution-aware Electron window bounds and minimum dimensions clamped inside
+ * a monitor's usable workArea (preventing taskbar clipping or off-screen placement).
+ */
+export function computeConstrainedWindowBounds(
+  saved: SavedWindowBoundsInput | null | undefined,
+  workArea: ScreenWorkArea,
+): ConstrainedWindowBounds {
+  const waX = Number.isFinite(workArea.x) ? Math.round(workArea.x) : 0;
+  const waY = Number.isFinite(workArea.y) ? Math.round(workArea.y) : 0;
+  const waW = Math.max(480, Math.round(Number.isFinite(workArea.width) ? workArea.width : 1280));
+  const waH = Math.max(360, Math.round(Number.isFinite(workArea.height) ? workArea.height : 720));
+
+  const minWidth = Math.min(820, Math.max(560, Math.floor(waW * 0.72)), waW);
+  const minHeight = Math.min(520, Math.max(400, Math.floor(waH * 0.72)), waH);
+
+  const defaultW = Math.min(1340, Math.max(minWidth, Math.round(waW * 0.88)), waW);
+  const defaultH = Math.min(840, Math.max(minHeight, Math.round(waH * 0.88)), waH);
+
+  const rawW = typeof saved?.width === 'number' && Number.isFinite(saved.width) ? Math.round(saved.width) : defaultW;
+  const rawH = typeof saved?.height === 'number' && Number.isFinite(saved.height) ? Math.round(saved.height) : defaultH;
+
+  const width = Math.max(minWidth, Math.min(waW, rawW));
+  const height = Math.max(minHeight, Math.min(waH, rawH));
+
+  const centeredX = waX + Math.floor((waW - width) / 2);
+  const centeredY = waY + Math.floor((waH - height) / 2);
+
+  const rawX = typeof saved?.x === 'number' && Number.isFinite(saved.x) ? Math.round(saved.x) : centeredX;
+  const rawY = typeof saved?.y === 'number' && Number.isFinite(saved.y) ? Math.round(saved.y) : centeredY;
+
+  const maxX = waX + Math.max(0, waW - width);
+  const maxY = waY + Math.max(0, waH - height);
+
+  const x = Math.max(waX, Math.min(maxX, rawX));
+  const y = Math.max(waY, Math.min(maxY, rawY));
+
+  return {
+    x,
+    y,
+    width,
+    height,
+    minWidth,
+    minHeight,
+    maximized: Boolean(saved?.maximized),
+  };
+}
+
+/**
+ * Selects public fallback trackers not yet present on a torrent, strictly respecting
+ * BEP-27 private torrents (`isPrivate = true` always returns an empty array).
+ */
+export function selectFallbackTrackers(
+  existingUrls: string[],
+  candidates: string[],
+  isPrivate = false,
+): string[] {
+  if (isPrivate) return [];
+  const seen = new Set(existingUrls.map((u) => u.trim().toLowerCase()).filter(Boolean));
+  const missing: string[] = [];
+  for (const raw of candidates) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      missing.push(trimmed);
+    }
+  }
+  return missing;
+}
+
 

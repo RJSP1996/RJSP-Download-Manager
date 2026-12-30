@@ -8,6 +8,8 @@ import {
   applyBatchRenamePattern,
   buildSitePresetHeaders,
   categorizeFile,
+  computeAdaptiveRootFontSize,
+  computeConstrainedWindowBounds,
   computeEtaSeconds,
   computeOverallProgress,
   computePieceBuckets,
@@ -42,12 +44,22 @@ import {
   parsePlaylistRange,
   parseRssXml,
   sanitizeFilename,
+  selectFallbackTrackers,
   shouldBypassProxy,
   smoothSpeedBps,
   validateDownloadUrl,
 } from './utils';
 import type { AutoRule } from './types';
-import { bencode, parseCompactNodes, parseCompactPeers, parseCompactPeers6, parseInfoDict, parseTorrentBuffer } from './bencode';
+import {
+  bencode,
+  compareXorDistance,
+  parseCompactNodes,
+  parseCompactPeers,
+  parseCompactPeers6,
+  parseInfoDict,
+  parseTorrentBuffer,
+  xorDistance,
+} from './bencode';
 import { extractArchiveFile, isSupportedArchive } from '../../server/archiveExtractor';
 import { assertAllowedStorageDir, getAllowedStorageRoots } from '../../server/security';
 import {
@@ -1021,6 +1033,106 @@ test('isRetryableDownloadError and computeRetryBackoffMs handle transient vs per
   assert.equal(computeRetryBackoffMs(10, 0), 60000);
   assert.equal(computeRetryBackoffMs(1, 0.25), 2500);
 });
+
+test('computeAdaptiveRootFontSize scales smoothly down on lower resolutions and respects presets', () => {
+  const low1024 = computeAdaptiveRootFontSize({ viewportWidth: 1024, viewportHeight: 600, preference: 'auto' });
+  const hd720 = computeAdaptiveRootFontSize({ viewportWidth: 1280, viewportHeight: 720, preference: 'auto' });
+  const laptop1366 = computeAdaptiveRootFontSize({ viewportWidth: 1366, viewportHeight: 768, preference: 'auto' });
+  const fullHd = computeAdaptiveRootFontSize({ viewportWidth: 1920, viewportHeight: 1080, preference: 'auto' });
+  const mobile = computeAdaptiveRootFontSize({ viewportWidth: 390, viewportHeight: 844, preference: 'auto' });
+
+  assert.ok(low1024 >= 12.75 && low1024 <= 13.5, `Expected ~13px for 1024x600, got ${low1024}`);
+  assert.ok(hd720 > low1024 && hd720 <= 14.75, `Expected ~14px-14.5px for 1280x720, got ${hd720}`);
+  assert.ok(laptop1366 >= hd720 && laptop1366 < fullHd, `Expected 1366x768 (${laptop1366}) < Full HD (${fullHd})`);
+  assert.equal(fullHd, 16);
+  assert.equal(mobile, 14);
+
+  // Explicit presets override auto scaling
+  assert.equal(computeAdaptiveRootFontSize({ viewportWidth: 1920, viewportHeight: 1080, preference: 'compact' }), 13);
+  assert.equal(computeAdaptiveRootFontSize({ viewportWidth: 1024, viewportHeight: 600, preference: 'balanced' }), 14.25);
+  assert.equal(computeAdaptiveRootFontSize({ viewportWidth: 1024, viewportHeight: 600, preference: 'standard' }), 16);
+  assert.equal(computeAdaptiveRootFontSize({ viewportWidth: 1920, viewportHeight: 1080, preference: 'large' }), 17.5);
+});
+
+test('computeConstrainedWindowBounds prevents taskbar overflow and clamps off-screen windows', () => {
+  // 1280x720 screen (workArea 1280x680) with saved oversized 1280x800 bounds from 1080p
+  const hdWorkArea = { x: 0, y: 0, width: 1280, height: 680 };
+  const clamped = computeConstrainedWindowBounds({ x: 100, y: 90, width: 1280, height: 800, maximized: false }, hdWorkArea);
+  assert.ok(clamped.width <= 1280);
+  assert.ok(clamped.height <= 680);
+  assert.ok(clamped.x >= 0 && clamped.x + clamped.width <= 1280);
+  assert.ok(clamped.y >= 0 && clamped.y + clamped.height <= 680);
+  assert.ok(clamped.minHeight <= 520);
+
+  // Off-screen negative coordinates or secondary monitor offset
+  const secondMonitor = { x: 1920, y: 0, width: 1366, height: 728 };
+  const defaults = computeConstrainedWindowBounds(null, secondMonitor);
+  assert.ok(defaults.width < 1366 && defaults.width >= defaults.minWidth);
+  assert.ok(defaults.height < 728 && defaults.height >= defaults.minHeight);
+  assert.ok(defaults.x >= 1920 && defaults.x + defaults.width <= 1920 + 1366);
+  assert.ok(defaults.y >= 0 && defaults.y + defaults.height <= 728);
+});
+
+test('parseTorrentBuffer detects BEP-27 private flag and selectFallbackTrackers respects it', () => {
+  const publicTorrent = bencode({
+    announce: 'http://dead-tracker.example.org/announce',
+    info: {
+      name: 'public.iso',
+      length: 1024,
+      'piece length': 512,
+      pieces: new Uint8Array(40),
+    },
+  });
+  const privateTorrent = bencode({
+    announce: 'http://private-tracker.example.org/announce',
+    info: {
+      name: 'private.iso',
+      length: 1024,
+      'piece length': 512,
+      pieces: new Uint8Array(40),
+      private: 1,
+    },
+  });
+
+  assert.equal(parseTorrentBuffer(publicTorrent).isPrivate, false);
+  assert.equal(parseTorrentBuffer(privateTorrent).isPrivate, true);
+
+  const candidates = [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://open.stealth.si:80/announce',
+    'https://tracker.tamersunion.org:443/announce',
+  ];
+  const merged = selectFallbackTrackers(
+    ['UDP://tracker.opentrackr.org:1337/announce', 'http://old.example.com/announce'],
+    candidates,
+    false,
+  );
+  assert.deepEqual(merged, [
+    'udp://open.stealth.si:80/announce',
+    'https://tracker.tamersunion.org:443/announce',
+  ]);
+  assert.deepEqual(selectFallbackTrackers([], candidates, true), []);
+});
+
+test('compareXorDistance and xorDistance sort Kademlia nodes closest-first', () => {
+  const target = new Uint8Array(20).fill(0x80);
+  const close = new Uint8Array(20).fill(0x80);
+  close[19] = 0x81; // distance = 1 in LSB
+  const mid = new Uint8Array(20).fill(0x80);
+  mid[10] = 0x82; // distance in middle byte
+  const far = new Uint8Array(20).fill(0x00); // MSB differs -> 0x80 distance
+
+  const dist = xorDistance(target, close);
+  assert.equal(dist[0], 0);
+  assert.equal(dist[19], 1);
+
+  const sorted = [far, mid, close].sort((a, b) => compareXorDistance(target, a, b));
+  assert.equal(sorted[0], close);
+  assert.equal(sorted[1], mid);
+  assert.equal(sorted[2], far);
+});
+
+
 
 
 

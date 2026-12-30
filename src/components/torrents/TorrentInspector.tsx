@@ -42,6 +42,7 @@ interface TorrentInspectorProps {
   onSetSeedingLimits: (id: string, ratio: number, minutes: number) => Promise<void>;
   onSetFilePriority: (id: string, fileIndex: number, priority: FilePriority) => Promise<void>;
   onAddTracker: (id: string, url: string) => Promise<void>;
+  onAddPublicTrackers?: (id: string) => Promise<void>;
   onError: (msg: string | null) => void;
 }
 
@@ -60,6 +61,7 @@ export function TorrentInspector({
   onSetSeedingLimits,
   onSetFilePriority,
   onAddTracker,
+  onAddPublicTrackers,
   onError,
 }: TorrentInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('general');
@@ -226,6 +228,16 @@ export function TorrentInspector({
                   <RefreshCw className="w-3 h-3 text-[var(--accent)]" />
                   <span>Re-announce All</span>
                 </button>
+                {onAddPublicTrackers && selectedHealth.workingTrackers === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void onAddPublicTrackers(selected.id)}
+                    className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--accent)]/40 hover:bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--accent)] inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add Public Trackers</span>
+                  </button>
+                )}
                 {onRecheck && (
                   <button
                     type="button"
@@ -610,14 +622,26 @@ export function TorrentInspector({
                   {trackerDiagnostics.error} error
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => void onAnnounce(selected.id)}
-                className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] inline-flex items-center gap-1"
-              >
-                <RefreshCw className="w-3 h-3 text-[var(--accent)]" />
-                <span>Re-announce All</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onAddPublicTrackers && (
+                  <button
+                    type="button"
+                    onClick={() => void onAddPublicTrackers(selected.id)}
+                    className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3 text-[var(--accent)]" />
+                    <span>Public Trackers</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void onAnnounce(selected.id)}
+                  className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3 text-[var(--accent)]" />
+                  <span>Re-announce All</span>
+                </button>
+              </div>
             </div>
             <form onSubmit={(e) => void handleAddTracker(e)} className="flex gap-2">
               <input

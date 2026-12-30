@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
-import { bencode, decodeBencode, parseCompactNodes, parseCompactPeers } from '../src/shared/bencode';
+import {
+  bencode,
+  compareXorDistance,
+  decodeBencode,
+  parseCompactNodes,
+  parseCompactPeers,
+} from '../src/shared/bencode';
 import type { DiscoveredPeer } from './torrentSwarm';
 
 const DHT_BOOTSTRAP_ROUTERS: Array<{ host: string; port: number }> = [
@@ -9,57 +15,121 @@ const DHT_BOOTSTRAP_ROUTERS: Array<{ host: string; port: number }> = [
   { host: 'dht.transmissionbt.com', port: 6881 },
   { host: 'router.utorrent.com', port: 6881 },
   { host: 'dht.libtorrent.org', port: 25401 },
+  { host: 'dht.aelitis.com', port: 6881 },
 ];
 
 const LPD_MULTICAST_ADDR = '239.192.152.143';
 const LPD_MULTICAST_PORT = 6771;
 
+const MAX_ROUTING_NODES = 400;
+const LOOKUP_ALPHA = 8;
+const LOOKUP_MAX_QUERIES = 96;
+const LOOKUP_MAX_DEPTH = 7;
+const QUERY_TIMEOUT_MS = 3500;
+
 interface DhtNodeEndpoint {
   address: string;
   port: number;
   idHex?: string;
+  idBuf?: Buffer;
   lastSeen: number;
 }
 
-interface PendingQuery {
+interface LookupCandidate {
+  address: string;
+  port: number;
+  idBuf?: Buffer;
+  depth: number;
+}
+
+interface LookupSession {
   targetHashHex: string;
-  onPeers: (peers: DiscoveredPeer[]) => void;
+  targetHashBuf: Buffer;
+  mode: 'find_node' | 'get_peers';
+  onPeers?: (peers: DiscoveredPeer[]) => void;
+  candidates: LookupCandidate[];
+  seenNodes: Set<string>;
+  queriesSent: number;
+  inFlight: number;
+  peersFound: number;
+  stopped: boolean;
+}
+
+interface PendingQuery {
+  session: LookupSession;
   timer: NodeJS.Timeout;
   depth: number;
-  seenNodes: Set<string>;
 }
 
 /**
  * Pure Node.js BEP-5 Kademlia DHT client over UDP.
- * Supports KRPC `get_peers` and `find_node` iterative lookups plus incoming `ping` replies.
+ * Supports startup routing-table bootstrapping (`find_node`), XOR-sorted iterative
+ * `get_peers` lookups across up to 7 Kademlia hops, and incoming `ping` replies.
  */
 export class DhtDiscoveryClient {
   private socket: dgram.Socket | null = null;
+  private boundReady: Promise<boolean>;
   private nodeId: Buffer = crypto.randomBytes(20);
   private txCounter = 1;
   private routingNodes = new Map<string, DhtNodeEndpoint>();
   private pending = new Map<string, PendingQuery>();
+  private activeSessions = new Set<LookupSession>();
   private bootstrapResolved = false;
   private bootstrapInFlight: Promise<void> | null = null;
+  private refreshTimer: NodeJS.Timeout | null = null;
+  private onNodesChanged?: () => void;
+  private lastNotifyAt = 0;
 
-  constructor() {
-    this.initSocket();
+  constructor(opts?: { autoBootstrap?: boolean; onNodesChanged?: () => void }) {
+    this.onNodesChanged = opts?.onNodesChanged;
+    this.boundReady = this.initSocket();
+    if (opts?.autoBootstrap !== false) {
+      void this.boundReady.then((ok) => {
+        if (ok) {
+          void this.bootstrap();
+        }
+      });
+      this.refreshTimer = setInterval(() => {
+        if (this.routingNodes.size < 24) {
+          void this.bootstrap();
+        }
+      }, 60_000);
+      this.refreshTimer.unref?.();
+    }
   }
 
-  private initSocket(): void {
-    try {
-      const sock = dgram.createSocket('udp4');
-      sock.on('error', () => {
-        // Ignore transient UDP socket errors in sandboxed/offline environments
-      });
-      sock.on('message', (msg, rinfo) => {
-        this.handleMessage(msg, rinfo);
-      });
-      sock.bind(0, '0.0.0.0');
-      this.socket = sock;
-    } catch {
-      this.socket = null;
-    }
+  setOnNodesChanged(cb: () => void): void {
+    this.onNodesChanged = cb;
+  }
+
+  private initSocket(): Promise<boolean> {
+    return new Promise((resolve) => {
+      try {
+        const sock = dgram.createSocket('udp4');
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (!settled) {
+            settled = true;
+            resolve(ok);
+          }
+        };
+        sock.on('error', () => {
+          done(false);
+        });
+        sock.on('message', (msg, rinfo) => {
+          this.handleMessage(msg, rinfo);
+        });
+        sock.once('listening', () => {
+          done(true);
+        });
+        sock.bind(0, '0.0.0.0');
+        sock.unref?.();
+        this.socket = sock;
+      } catch {
+        this.socket = null;
+        resolve(false);
+      }
+    });
   }
 
   getKnownNodeCount(): number {
@@ -69,15 +139,46 @@ export class DhtDiscoveryClient {
   private addRoutingNode(address: string, port: number, idHex?: string): void {
     if (!address || port <= 0 || port > 65535) return;
     const key = `${address}:${port}`;
-    this.routingNodes.set(key, { address, port, idHex, lastSeen: Date.now() });
-    if (this.routingNodes.size > 240) {
-      const oldestKey = this.routingNodes.keys().next().value;
-      if (oldestKey) this.routingNodes.delete(oldestKey);
+    const existing = this.routingNodes.get(key);
+    let resolvedIdHex = idHex || existing?.idHex;
+    let idBuf = existing?.idBuf;
+    if (idHex && /^[a-f0-9]{40}$/i.test(idHex)) {
+      resolvedIdHex = idHex.toLowerCase();
+      idBuf = Buffer.from(resolvedIdHex, 'hex');
+    }
+
+    this.routingNodes.set(key, {
+      address,
+      port,
+      idHex: resolvedIdHex,
+      idBuf,
+      lastSeen: Date.now(),
+    });
+
+    if (this.routingNodes.size > MAX_ROUTING_NODES) {
+      // Evict oldest entry without an ID first, otherwise oldest entry overall
+      let evictKey: string | undefined;
+      for (const [k, v] of this.routingNodes.entries()) {
+        if (!v.idBuf) {
+          evictKey = k;
+          break;
+        }
+        if (!evictKey) evictKey = k;
+      }
+      if (evictKey) this.routingNodes.delete(evictKey);
+    }
+
+    if (this.onNodesChanged) {
+      const now = Date.now();
+      if (now - this.lastNotifyAt > 1500) {
+        this.lastNotifyAt = now;
+        this.onNodesChanged();
+      }
     }
   }
 
   private async ensureBootstrapNodes(): Promise<void> {
-    if (this.bootstrapResolved && this.routingNodes.size > 0) return;
+    if (this.bootstrapResolved && this.routingNodes.size >= 4) return;
     if (this.bootstrapInFlight) {
       await this.bootstrapInFlight;
       return;
@@ -86,9 +187,13 @@ export class DhtDiscoveryClient {
       DHT_BOOTSTRAP_ROUTERS.map(
         (router) =>
           new Promise<void>((resolve) => {
-            dns.lookup(router.host, { family: 4 }, (err, address) => {
-              if (!err && address) {
-                this.addRoutingNode(address, router.port);
+            dns.lookup(router.host, { family: 4, all: true }, (err, records) => {
+              if (!err && Array.isArray(records)) {
+                for (const rec of records) {
+                  if (rec.address) {
+                    this.addRoutingNode(rec.address, router.port);
+                  }
+                }
               }
               resolve();
             });
@@ -113,65 +218,178 @@ export class DhtDiscoveryClient {
     return b;
   }
 
-  private sendGetPeers(
-    endpoint: { address: string; port: number },
-    infoHashBuf: Buffer,
-    targetHashHex: string,
-    onPeers: (peers: DiscoveredPeer[]) => void,
-    depth: number,
-    seenNodes: Set<string>,
-  ): void {
-    if (!this.socket) return;
-    const nodeKey = `${endpoint.address}:${endpoint.port}`;
-    if (seenNodes.has(nodeKey) || seenNodes.size > 48) return;
-    seenNodes.add(nodeKey);
-
-    const tx = this.nextTxId();
-    const txHex = tx.toString('hex');
-    const msg = bencode({
-      t: new Uint8Array(tx),
-      y: 'q',
-      q: 'get_peers',
-      a: {
-        id: new Uint8Array(this.nodeId),
-        info_hash: new Uint8Array(infoHashBuf),
-      },
+  private sortCandidatesForTarget(session: LookupSession): void {
+    const target = session.targetHashBuf;
+    session.candidates.sort((a, b) => {
+      if (a.idBuf && b.idBuf) {
+        return compareXorDistance(target, a.idBuf, b.idBuf);
+      }
+      if (a.idBuf) return -1;
+      if (b.idBuf) return 1;
+      return a.depth - b.depth;
     });
-
-    const timer = setTimeout(() => {
-      this.pending.delete(txHex);
-    }, 3500);
-
-    this.pending.set(txHex, {
-      targetHashHex,
-      onPeers,
-      timer,
-      depth,
-      seenNodes,
-    });
-
-    try {
-      this.socket.send(Buffer.from(msg), endpoint.port, endpoint.address);
-    } catch {
-      clearTimeout(timer);
-      this.pending.delete(txHex);
+    if (session.candidates.length > 160) {
+      session.candidates.length = 160;
     }
   }
 
-  async findPeers(infoHashHex: string, onPeers: (peers: DiscoveredPeer[]) => void): Promise<void> {
+  private enqueueCandidates(session: LookupSession, list: LookupCandidate[]): void {
+    let added = false;
+    for (const item of list) {
+      const key = `${item.address}:${item.port}`;
+      if (session.seenNodes.has(key)) continue;
+      if (item.depth > LOOKUP_MAX_DEPTH) continue;
+      session.candidates.push(item);
+      added = true;
+    }
+    if (added) {
+      this.sortCandidatesForTarget(session);
+    }
+  }
+
+  private pumpLookup(session: LookupSession): void {
+    if (!this.socket || session.stopped) return;
+    if (session.mode === 'get_peers' && session.peersFound >= 50) return;
+
+    while (
+      session.inFlight < LOOKUP_ALPHA &&
+      session.queriesSent < LOOKUP_MAX_QUERIES &&
+      session.candidates.length > 0
+    ) {
+      const next = session.candidates.shift()!;
+      const nodeKey = `${next.address}:${next.port}`;
+      if (session.seenNodes.has(nodeKey)) continue;
+      if (next.depth > LOOKUP_MAX_DEPTH) continue;
+      session.seenNodes.add(nodeKey);
+      this.sendQuery(session, next);
+    }
+
+    if (session.inFlight === 0 && (session.candidates.length === 0 || session.queriesSent >= LOOKUP_MAX_QUERIES)) {
+      session.stopped = true;
+      this.activeSessions.delete(session);
+    }
+  }
+
+  private sendQuery(session: LookupSession, targetNode: LookupCandidate): void {
     if (!this.socket) return;
+    const tx = this.nextTxId();
+    const txHex = tx.toString('hex');
+
+    const payload =
+      session.mode === 'find_node'
+        ? bencode({
+            t: new Uint8Array(tx),
+            y: 'q',
+            q: 'find_node',
+            a: {
+              id: new Uint8Array(this.nodeId),
+              target: new Uint8Array(session.targetHashBuf),
+            },
+          })
+        : bencode({
+            t: new Uint8Array(tx),
+            y: 'q',
+            q: 'get_peers',
+            a: {
+              id: new Uint8Array(this.nodeId),
+              info_hash: new Uint8Array(session.targetHashBuf),
+            },
+          });
+
+    session.queriesSent++;
+    session.inFlight++;
+
+    const timer = setTimeout(() => {
+      if (!this.pending.delete(txHex)) return;
+      session.inFlight = Math.max(0, session.inFlight - 1);
+      this.pumpLookup(session);
+    }, QUERY_TIMEOUT_MS);
+    timer.unref?.();
+
+    this.pending.set(txHex, {
+      session,
+      timer,
+      depth: targetNode.depth,
+    });
+
+    try {
+      this.socket.send(Buffer.from(payload), targetNode.port, targetNode.address);
+    } catch {
+      clearTimeout(timer);
+      this.pending.delete(txHex);
+      session.inFlight = Math.max(0, session.inFlight - 1);
+    }
+  }
+
+  /**
+   * Populates routing table nodes on startup using BEP-5 `find_node` queries.
+   */
+  async bootstrap(): Promise<void> {
+    const ready = await this.boundReady;
+    if (!ready || !this.socket) return;
+    await this.ensureBootstrapNodes();
+    if (this.routingNodes.size === 0) return;
+
+    const session: LookupSession = {
+      targetHashHex: this.nodeId.toString('hex'),
+      targetHashBuf: Buffer.from(this.nodeId),
+      mode: 'find_node',
+      candidates: Array.from(this.routingNodes.values()).map((n) => ({
+        address: n.address,
+        port: n.port,
+        idBuf: n.idBuf,
+        depth: 0,
+      })),
+      seenNodes: new Set<string>(),
+      queriesSent: 0,
+      inFlight: 0,
+      peersFound: 0,
+      stopped: false,
+    };
+
+    this.activeSessions.add(session);
+    this.sortCandidatesForTarget(session);
+    this.pumpLookup(session);
+  }
+
+  /**
+   * Executes an iterative XOR-sorted BEP-5 `get_peers` search for `infoHashHex`.
+   */
+  async findPeers(infoHashHex: string, onPeers: (peers: DiscoveredPeer[]) => void): Promise<void> {
+    const ready = await this.boundReady;
+    if (!ready || !this.socket) return;
     const cleanHex = infoHashHex.trim().toLowerCase();
     if (!/^[a-f0-9]{40}$/.test(cleanHex)) return;
     const infoHashBuf = Buffer.from(cleanHex, 'hex');
 
     await this.ensureBootstrapNodes();
-    const endpoints = Array.from(this.routingNodes.values()).slice(-16);
-    if (endpoints.length === 0) return;
+    if (this.routingNodes.size === 0) return;
 
-    const seenNodes = new Set<string>();
-    for (const ep of endpoints) {
-      this.sendGetPeers(ep, infoHashBuf, cleanHex, onPeers, 0, seenNodes);
+    const session: LookupSession = {
+      targetHashHex: cleanHex,
+      targetHashBuf: infoHashBuf,
+      mode: 'get_peers',
+      onPeers,
+      candidates: Array.from(this.routingNodes.values()).map((n) => ({
+        address: n.address,
+        port: n.port,
+        idBuf: n.idBuf,
+        depth: 0,
+      })),
+      seenNodes: new Set<string>(),
+      queriesSent: 0,
+      inFlight: 0,
+      peersFound: 0,
+      stopped: false,
+    };
+
+    this.activeSessions.add(session);
+    this.sortCandidatesForTarget(session);
+    // Keep top 48 closest known nodes + routers as initial seed candidates
+    if (session.candidates.length > 48) {
+      session.candidates = session.candidates.slice(0, 48);
     }
+    this.pumpLookup(session);
   }
 
   private handleMessage(msg: Buffer, rinfo: dgram.RemoteInfo): void {
@@ -193,6 +411,19 @@ export class DhtDiscoveryClient {
             r: { id: new Uint8Array(this.nodeId) },
           });
           this.socket?.send(Buffer.from(resp), rinfo.port, rinfo.address);
+        } else if (q === 'get_peers') {
+          const closestNodes = this.packClosestNodesBytes(20);
+          const token = crypto.createHash('sha1').update(`${rinfo.address}:${this.nodeId.toString('hex')}`).digest().subarray(0, 4);
+          const resp = bencode({
+            t: tBytes,
+            y: 'r',
+            r: {
+              id: new Uint8Array(this.nodeId),
+              token: new Uint8Array(token),
+              nodes: new Uint8Array(closestNodes),
+            },
+          });
+          this.socket?.send(Buffer.from(resp), rinfo.port, rinfo.address);
         }
         return;
       }
@@ -204,10 +435,21 @@ export class DhtDiscoveryClient {
         clearTimeout(query.timer);
         this.pending.delete(txHex);
 
-        this.addRoutingNode(rinfo.address, rinfo.port);
+        const session = query.session;
+        session.inFlight = Math.max(0, session.inFlight - 1);
 
         const rMap = val.get('r');
-        if (!(rMap instanceof Map)) return;
+        if (!(rMap instanceof Map)) {
+          this.pumpLookup(session);
+          return;
+        }
+
+        const idVal = rMap.get('id');
+        const responderIdHex =
+          idVal instanceof Uint8Array && idVal.length === 20
+            ? Buffer.from(idVal).toString('hex')
+            : undefined;
+        this.addRoutingNode(rinfo.address, rinfo.port, responderIdHex);
 
         const valuesVal = rMap.get('values');
         const foundPeers: DiscoveredPeer[] = [];
@@ -217,34 +459,64 @@ export class DhtDiscoveryClient {
               foundPeers.push(...parseCompactPeers(entry));
             }
           }
+        } else if (valuesVal instanceof Uint8Array) {
+          foundPeers.push(...parseCompactPeers(valuesVal));
         }
-        if (foundPeers.length > 0) {
-          query.onPeers(foundPeers);
+
+        if (foundPeers.length > 0 && session.onPeers) {
+          session.peersFound += foundPeers.length;
+          session.onPeers(foundPeers);
         }
 
         const nodesVal = rMap.get('nodes');
-        if (nodesVal instanceof Uint8Array && query.depth < 2) {
+        if (nodesVal instanceof Uint8Array && query.depth < LOOKUP_MAX_DEPTH) {
           const parsedNodes = parseCompactNodes(nodesVal);
-          const infoHashBuf = Buffer.from(query.targetHashHex, 'hex');
-          for (const node of parsedNodes.slice(0, 8)) {
+          const nextCandidates: LookupCandidate[] = [];
+          for (const node of parsedNodes) {
             this.addRoutingNode(node.address, node.port, node.idHex);
-            this.sendGetPeers(
-              { address: node.address, port: node.port },
-              infoHashBuf,
-              query.targetHashHex,
-              query.onPeers,
-              query.depth + 1,
-              query.seenNodes,
-            );
+            nextCandidates.push({
+              address: node.address,
+              port: node.port,
+              idBuf: Buffer.from(node.idHex, 'hex'),
+              depth: query.depth + 1,
+            });
           }
+          this.enqueueCandidates(session, nextCandidates);
         }
+
+        this.pumpLookup(session);
       }
     } catch {
       // Ignore malformed UDP DHT frames
     }
   }
 
+  private packClosestNodesBytes(limit = 8): Buffer {
+    const out: Buffer[] = [];
+    for (const n of this.routingNodes.values()) {
+      if (!n.idBuf || n.idBuf.length !== 20) continue;
+      const parts = n.address.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) continue;
+      const rec = Buffer.allocUnsafe(26);
+      n.idBuf.copy(rec, 0);
+      rec[20] = parts[0];
+      rec[21] = parts[1];
+      rec[22] = parts[2];
+      rec[23] = parts[3];
+      rec.writeUInt16BE(n.port, 24);
+      out.push(rec);
+      if (out.length >= limit) break;
+    }
+    return Buffer.concat(out);
+  }
+
   stop(): void {
+    if (this.refreshTimer) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+    for (const s of this.activeSessions) s.stopped = true;
+    this.activeSessions.clear();
     for (const q of this.pending.values()) clearTimeout(q.timer);
     this.pending.clear();
     try {
@@ -285,6 +557,7 @@ export class LpdDiscoveryClient {
           // Ignore membership failures on loopback-only envs
         }
       });
+      sock.unref?.();
       this.socket = sock;
     } catch {
       this.socket = null;

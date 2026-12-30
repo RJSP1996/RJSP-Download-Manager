@@ -61,6 +61,7 @@ interface TorrentsViewProps {
   onSetSeedingLimits: (id: string, ratio: number, minutes: number) => Promise<void>;
   onSetFilePriority: (id: string, fileIndex: number, priority: FilePriority) => Promise<void>;
   onAddTracker: (id: string, url: string) => Promise<void>;
+  onAddPublicTrackers?: (id: string) => Promise<void>;
   onRemove: (item: TorrentItem) => void;
   initialSelectedId?: string | null;
   onCopy?: (text: string, label: string) => void;
@@ -87,6 +88,7 @@ export function TorrentsView({
   onSetSeedingLimits,
   onSetFilePriority,
   onAddTracker,
+  onAddPublicTrackers,
   onRemove,
   initialSelectedId,
   onCopy,
@@ -410,9 +412,9 @@ export function TorrentsView({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[920px] text-xs">
+            <table className="w-full text-left border-collapse min-w-[48rem] text-xs">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[11px] font-medium text-[var(--text-secondary)]">
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[0.6875rem] font-medium text-[var(--text-secondary)]">
                   <th className="px-4 py-2.5">
                     <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
                       Name <ArrowUpDown className="w-3 h-3" />
@@ -619,6 +621,7 @@ export function TorrentsView({
           onSetSeedingLimits={onSetSeedingLimits}
           onSetFilePriority={onSetFilePriority}
           onAddTracker={onAddTracker}
+          onAddPublicTrackers={onAddPublicTrackers}
           onError={setError}
         />
       )}
