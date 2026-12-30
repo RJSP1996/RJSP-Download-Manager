@@ -46,6 +46,10 @@ const AddDownloadModal = lazy(() =>
 const FilePreviewModal = lazy(() =>
   import('./components/FilePreviewModal').then((m) => ({ default: m.FilePreviewModal })),
 );
+const SaveLocationModal = lazy(() =>
+  import('./components/SaveLocationModal').then((m) => ({ default: m.SaveLocationModal })),
+);
+import type { PendingSaveTarget } from './components/SaveLocationModal';
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -70,6 +74,7 @@ export default function App() {
   const [selectedTorrentId, setSelectedTorrentId] = useState<string | null>(null);
   const [previewDownloadId, setPreviewDownloadId] = useState<string | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [pendingSaveTarget, setPendingSaveTarget] = useState<PendingSaveTarget | null>(null);
   const [modalInitialUrl, setModalInitialUrl] = useState<string | undefined>(undefined);
   const [clipboardOffer, setClipboardOffer] = useState<{ url: string; label: string } | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -266,7 +271,9 @@ export default function App() {
         setCategoryFilter(null);
         setActiveNav('settings');
       } else if (e.key === 'Escape') {
-        if (previewDownloadId) {
+        if (pendingSaveTarget) {
+          setPendingSaveTarget(null);
+        } else if (previewDownloadId) {
           setPreviewDownloadId(null);
         } else if (addModalOpen) {
           setAddModalOpen(false);
@@ -279,7 +286,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [previewDownloadId, addModalOpen, selectedDownloadId]);
+  }, [pendingSaveTarget, previewDownloadId, addModalOpen, selectedDownloadId]);
 
   // Windows taskbar progress bar synchronization
   useEffect(() => {
@@ -337,6 +344,19 @@ export default function App() {
     opts?: { youtubeFormat?: YouTubeFormat; youtubeQuality?: string },
   ) => {
     const proto = detectLinkType(url);
+    if (snapshot?.settings.askSaveLocation) {
+      if (proto === 'magnet') {
+        setPendingSaveTarget({ kind: 'magnet', magnetUri: url });
+      } else {
+        setPendingSaveTarget({
+          kind: 'direct',
+          url,
+          youtubeFormat: opts?.youtubeFormat,
+          youtubeQuality: opts?.youtubeQuality,
+        });
+      }
+      return;
+    }
     if (proto === 'magnet') {
       await api.addMagnet(url);
       notify('Magnet link added to Torrents.', 'success');
@@ -351,9 +371,18 @@ export default function App() {
     }
   };
 
-  const handleUploadTorrent = async (file: File) => {
+  const handleUploadTorrent = async (file: File, saveDir?: string | null) => {
     const b64 = await fileToBase64(file);
-    const added = await api.uploadTorrent(b64);
+    if (saveDir === undefined && snapshot?.settings.askSaveLocation) {
+      setPendingSaveTarget({
+        kind: 'torrent-file',
+        fileName: file.name,
+        contentBase64: b64,
+        totalBytes: file.size,
+      });
+      return;
+    }
+    const added = await api.uploadTorrent(b64, saveDir ? { saveDir } : undefined);
     notify(`Parsed torrent: ${added.name}`, 'success');
     setActiveNav('torrents');
   };
@@ -444,6 +473,10 @@ export default function App() {
       const uri = entry.urlOrHash.toLowerCase().startsWith('magnet:')
         ? entry.urlOrHash
         : buildMagnetUri(entry.urlOrHash, entry.name, []);
+      if (snapshot?.settings.askSaveLocation) {
+        setPendingSaveTarget({ kind: 'magnet', magnetUri: uri });
+        return;
+      }
       await api.addMagnet(uri);
       notify(`Added torrent: ${entry.name}`, 'success');
       setActiveNav('torrents');
@@ -454,6 +487,15 @@ export default function App() {
           ? 'mp3'
           : 'mp4'
         : undefined;
+      if (snapshot?.settings.askSaveLocation) {
+        setPendingSaveTarget({
+          kind: 'direct',
+          url: entry.urlOrHash,
+          filename: entry.name,
+          youtubeFormat: ytFmt,
+        });
+        return;
+      }
       const added = await api.addDownload({
         url: entry.urlOrHash,
         filename: entry.name,
@@ -582,6 +624,7 @@ export default function App() {
               setSelectedTorrentId(torrent.id);
               setActiveNav('torrents');
             }}
+            onToggleAskSaveLocation={(next) => handleUpdateSettings({ askSaveLocation: next })}
           />
         );
 
@@ -742,7 +785,14 @@ export default function App() {
             globalSpeedHistory={snapshot.speedHistory}
             engineNote={snapshot.runtime.torrentEngineNote}
             dhtNodes={snapshot.runtime.dhtNodes}
-            onAddMagnet={(uri) => api.addMagnet(uri).then(() => notify('Magnet link parsed and added.', 'success'))}
+            onAddMagnet={async (uri) => {
+              if (snapshot.settings.askSaveLocation) {
+                setPendingSaveTarget({ kind: 'magnet', magnetUri: uri });
+                return;
+              }
+              await api.addMagnet(uri);
+              notify('Magnet link parsed and added.', 'success');
+            }}
             onUploadTorrent={handleUploadTorrent}
             onCreateTorrent={async (payload) => {
               const res = await api.createTorrent(payload);
@@ -773,7 +823,14 @@ export default function App() {
             globalSpeedHistory={snapshot.speedHistory}
             engineNote={snapshot.runtime.torrentEngineNote}
             dhtNodes={snapshot.runtime.dhtNodes}
-            onAddMagnet={(uri) => api.addMagnet(uri).then(() => notify('Magnet link parsed and added.', 'success'))}
+            onAddMagnet={async (uri) => {
+              if (snapshot.settings.askSaveLocation) {
+                setPendingSaveTarget({ kind: 'magnet', magnetUri: uri });
+                return;
+              }
+              await api.addMagnet(uri);
+              notify('Magnet link parsed and added.', 'success');
+            }}
             onUploadTorrent={handleUploadTorrent}
             onCreateTorrent={async (payload) => {
               const res = await api.createTorrent(payload);
@@ -1019,6 +1076,10 @@ export default function App() {
             open={addModalOpen}
             initialUrl={modalInitialUrl}
             defaultConnections={snapshot.settings.defaultConnectionsPerDownload}
+            defaultDownloadDir={snapshot.settings.defaultDownloadDir}
+            defaultTorrentDir={snapshot.settings.defaultTorrentDir}
+            categoryFoldersEnabled={snapshot.settings.categoryFoldersEnabled}
+            categoryFolderMap={snapshot.settings.categoryFolderMap}
             sitePresets={snapshot.sitePresets}
             onClose={() => {
               setAddModalOpen(false);
@@ -1032,12 +1093,63 @@ export default function App() {
               const res = await api.addBatchDownloads(payload);
               notify(`Queued ${res.addedCount} download(s) from batch.`, 'success');
             }}
-            onAddMagnet={async (uri, sequential) => {
-              await api.addMagnet(uri, { sequential });
+            onAddMagnet={async (uri, sequential, saveDir) => {
+              await api.addMagnet(uri, { sequential, saveDir });
               notify('Magnet link added to Torrents.', 'success');
               setActiveNav('torrents');
             }}
             onUploadTorrent={handleUploadTorrent}
+          />
+        )}
+
+        {pendingSaveTarget && (
+          <SaveLocationModal
+            open={Boolean(pendingSaveTarget)}
+            target={pendingSaveTarget}
+            settings={snapshot.settings}
+            onCancel={() => setPendingSaveTarget(null)}
+            onConfirmDirect={async (payload, dontAskAgain) => {
+              const added = await api.addDownload(payload);
+              if (dontAskAgain) {
+                await handleUpdateSettings({
+                  askSaveLocation: false,
+                  defaultDownloadDir: payload.destinationDir,
+                  categoryFoldersEnabled: false,
+                });
+              }
+              setPendingSaveTarget(null);
+              notify(`Started: ${added.filename}`, 'success');
+            }}
+            onConfirmMagnet={async (payload, dontAskAgain) => {
+              await api.addMagnet(payload.magnetUri, {
+                sequential: payload.sequential,
+                saveDir: payload.saveDir,
+              });
+              if (dontAskAgain) {
+                await handleUpdateSettings({
+                  askSaveLocation: false,
+                  defaultTorrentDir: payload.saveDir,
+                });
+              }
+              setPendingSaveTarget(null);
+              notify('Magnet link added to Torrents.', 'success');
+              setActiveNav('torrents');
+            }}
+            onConfirmTorrentFile={async (payload, dontAskAgain) => {
+              const added = await api.uploadTorrent(payload.contentBase64, {
+                sequential: payload.sequential,
+                saveDir: payload.saveDir,
+              });
+              if (dontAskAgain) {
+                await handleUpdateSettings({
+                  askSaveLocation: false,
+                  defaultTorrentDir: payload.saveDir,
+                });
+              }
+              setPendingSaveTarget(null);
+              notify(`Parsed torrent: ${added.name}`, 'success');
+              setActiveNav('torrents');
+            }}
           />
         )}
       </Suspense>

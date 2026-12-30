@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $ProjectRoot
 $appVersion = (node -p "require('./package.json').version").Trim()
-if (-not $appVersion) { $appVersion = "1.10.0" }
+if (-not $appVersion) { $appVersion = "1.11.2" }
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host "         RJSP Download Manager - Windows Desktop Build Kit v$appVersion   " -ForegroundColor Cyan
@@ -40,6 +40,17 @@ New-Item -ItemType Directory -Force -Path "dist-electron-main" | Out-Null
 npx esbuild electron/main.ts --bundle --platform=node --format=esm --external:electron --outfile=dist-electron-main/main.js
 npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron-main/preload.js
 npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron-main/server.mjs
+
+# 6b. Ensure bundled FFmpeg binary (ffmpeg.exe) exists for YouTube MP4/MP3 merging
+$ffmpegExe = "node_modules\ffmpeg-static\ffmpeg.exe"
+if (-not (Test-Path $ffmpegExe) -or (Get-Item $ffmpegExe).Length -lt 10MB) {
+    Write-Host "Downloading bundled FFmpeg binary (ffmpeg.exe)..." -ForegroundColor Yellow
+    node node_modules\ffmpeg-static\install.js
+}
+if (-not (Test-Path $ffmpegExe) -or (Get-Item $ffmpegExe).Length -lt 10MB) {
+    throw "Missing valid ffmpeg.exe at $ffmpegExe. Check your internet connection/antivirus and retry."
+}
+Write-Host "Verified bundled FFmpeg binary: $ffmpegExe ($([math]::Round((Get-Item $ffmpegExe).Length / 1MB, 1)) MB)" -ForegroundColor Green
 
 # 7. Package Windows x64 NSIS Installer (.exe) + Portable Executable
 Write-Host "[5/5] Generating Windows NSIS installer and Portable build..." -ForegroundColor Yellow

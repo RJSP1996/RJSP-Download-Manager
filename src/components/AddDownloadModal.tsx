@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronDown, ChevronRight, Download, Globe, KeyRound, Layers, Music, Search, Upload, Video, X } from 'lucide-react';
-import type { FileConflictPolicy, ProbeResult, SitePreset, YouTubeFormat } from '../shared/types';
+import { ChevronDown, ChevronRight, Download, FolderOpen, Globe, KeyRound, Layers, Music, Search, Upload, Video, X } from 'lucide-react';
+import type { DownloadCategory, FileConflictPolicy, ProbeResult, SitePreset, YouTubeFormat } from '../shared/types';
 import {
+  categorizeFile,
   detectLinkType,
   ensureMediaExtension,
   extractDownloadLinksFromText,
@@ -14,6 +15,7 @@ import {
   parseMirrorUrlsText,
 } from '../shared/utils';
 import { api } from '../lib/api';
+import { FolderPickerOverlay } from './FolderPickerOverlay';
 
 interface GrabCandidate {
   url: string;
@@ -26,11 +28,16 @@ interface AddDownloadModalProps {
   open: boolean;
   initialUrl?: string;
   defaultConnections: number;
+  defaultDownloadDir: string;
+  defaultTorrentDir: string;
+  categoryFoldersEnabled: boolean;
+  categoryFolderMap?: Partial<Record<DownloadCategory, string>>;
   sitePresets?: SitePreset[];
   onClose: () => void;
   onAddDirect: (payload: {
     url: string;
     filename?: string;
+    destinationDir?: string | null;
     connections: number;
     checksumExpected?: string;
     scheduledAt?: number | null;
@@ -44,20 +51,25 @@ interface AddDownloadModalProps {
   }) => Promise<void>;
   onAddBatch: (payload: {
     urls: string[];
+    destinationDir?: string | null;
     connections: number;
     startImmediately: boolean;
     speedLimitKbps?: number;
     customHeaders?: Record<string, string> | null;
     conflictPolicy?: FileConflictPolicy | null;
   }) => Promise<void>;
-  onAddMagnet: (magnetUri: string, sequential: boolean) => Promise<void>;
-  onUploadTorrent: (file: File) => Promise<void>;
+  onAddMagnet: (magnetUri: string, sequential: boolean, saveDir?: string | null) => Promise<void>;
+  onUploadTorrent: (file: File, saveDir?: string | null) => Promise<void>;
 }
 
 export function AddDownloadModal({
   open,
   initialUrl,
   defaultConnections,
+  defaultDownloadDir,
+  defaultTorrentDir,
+  categoryFoldersEnabled,
+  categoryFolderMap,
   sitePresets,
   onClose,
   onAddDirect,
@@ -80,6 +92,9 @@ export function AddDownloadModal({
   const [conflictPolicy, setConflictPolicy] = useState<'default' | FileConflictPolicy>('default');
   const [youtubeFormat, setYoutubeFormat] = useState<YouTubeFormat>('mp4');
   const [youtubeQuality, setYoutubeQuality] = useState<string>('best');
+  const [destinationDir, setDestinationDir] = useState('');
+  const [folderTouched, setFolderTouched] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
 
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
@@ -95,13 +110,58 @@ export function AddDownloadModal({
   const [batchFilter, setBatchFilter] = useState<string>('All');
 
   useEffect(() => {
-    if (open && initialUrl) {
-      setMode('single');
-      setUrl(initialUrl);
-      setProbe(null);
-      setError(null);
+    if (open) {
+      setFolderTouched(false);
+      setDestinationDir(defaultDownloadDir);
+      if (initialUrl) {
+        setMode('single');
+        setUrl(initialUrl);
+        setProbe(null);
+        setError(null);
+      }
     }
-  }, [open, initialUrl]);
+  }, [open, initialUrl, defaultDownloadDir]);
+
+  const detectedForEffect = detectLinkType(url);
+
+  useEffect(() => {
+    if (!open || folderTouched) return;
+    if (detectedForEffect === 'magnet') {
+      setDestinationDir(defaultTorrentDir);
+      return;
+    }
+    const targetName = filename.trim() || probe?.filename || (url.trim() ? url.trim() : '');
+    const cat: DownloadCategory =
+      detectedForEffect === 'youtube'
+        ? youtubeFormat === 'mp3'
+          ? 'Audio'
+          : 'Videos'
+        : targetName
+        ? categorizeFile(targetName)
+        : 'Other';
+    const mapped = categoryFolderMap?.[cat]?.trim();
+    if (mapped) {
+      setDestinationDir(mapped);
+    } else if (categoryFoldersEnabled && cat !== 'Other') {
+      const sep = defaultDownloadDir.includes('\\') ? '\\' : '/';
+      const clean = defaultDownloadDir.replace(/[\\/]+$/, '');
+      setDestinationDir(`${clean}${sep}${cat}`);
+    } else {
+      setDestinationDir(defaultDownloadDir);
+    }
+  }, [
+    open,
+    folderTouched,
+    detectedForEffect,
+    youtubeFormat,
+    filename,
+    probe?.filename,
+    url,
+    defaultDownloadDir,
+    defaultTorrentDir,
+    categoryFoldersEnabled,
+    categoryFolderMap,
+  ]);
 
   const parsedHeaders = useMemo(() => parseCustomHeadersText(headersText), [headersText]);
   const parsedMirrors = useMemo(() => parseMirrorUrlsText(mirrorsText), [mirrorsText]);
@@ -206,6 +266,7 @@ export function AddDownloadModal({
       try {
         await onAddBatch({
           urls,
+          destinationDir: folderTouched && destinationDir.trim() ? destinationDir.trim() : null,
           connections,
           startImmediately,
           speedLimitKbps,
@@ -238,12 +299,13 @@ export function AddDownloadModal({
     setError(null);
     try {
       if (detected === 'magnet') {
-        await onAddMagnet(trimmed, sequential);
+        await onAddMagnet(trimmed, sequential, destinationDir.trim() || null);
       } else {
         const scheduledAt = !startImmediately && scheduleTime ? new Date(scheduleTime).getTime() : null;
         await onAddDirect({
           url: trimmed,
           filename: filename.trim() || undefined,
+          destinationDir: destinationDir.trim() || null,
           connections,
           checksumExpected: checksum.trim() || undefined,
           scheduledAt: scheduledAt && Number.isFinite(scheduledAt) ? scheduledAt : null,
@@ -388,7 +450,9 @@ export function AddDownloadModal({
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         if (file) {
-                          void onUploadTorrent(file).then(onClose).catch((err) => setError(err instanceof Error ? err.message : 'Invalid .torrent file.'));
+                          void onUploadTorrent(file, folderTouched && destinationDir.trim() ? destinationDir.trim() : null)
+                            .then(onClose)
+                            .catch((err) => setError(err instanceof Error ? err.message : 'Invalid .torrent file.'));
                         }
                       }}
                     />
@@ -652,6 +716,44 @@ export function AddDownloadModal({
                   <span>Download pieces sequentially</span>
                 </label>
               )}
+
+              {/* Save To Destination Folder Selector */}
+              <div className="space-y-1.5 pt-1 border-t border-[var(--border-subtle)]">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="modal-save-dir" className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    Save To Folder
+                  </label>
+                  {folderTouched && (
+                    <button
+                      type="button"
+                      onClick={() => setFolderTouched(false)}
+                      className="text-[10px] text-[var(--accent)] hover:underline"
+                    >
+                      Reset to auto-folder
+                    </button>
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    id="modal-save-dir"
+                    type="text"
+                    value={destinationDir}
+                    onChange={(e) => {
+                      setDestinationDir(e.target.value);
+                      setFolderTouched(true);
+                    }}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFolderPickerOpen(true)}
+                    className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1.5 shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    <span>Browse…</span>
+                  </button>
+                </div>
+              </div>
             </>
           ) : (
             <div className="space-y-3">
@@ -797,6 +899,18 @@ export function AddDownloadModal({
           </div>
         </form>
       </div>
+
+      <FolderPickerOverlay
+        open={folderPickerOpen}
+        initialDir={destinationDir || defaultDownloadDir}
+        title={detected === 'magnet' ? 'Select Torrent Save Folder' : 'Select Download Save Folder'}
+        onCancel={() => setFolderPickerOpen(false)}
+        onSelect={(picked) => {
+          setDestinationDir(picked);
+          setFolderTouched(true);
+          setFolderPickerOpen(false);
+        }}
+      />
     </div>
   );
 }

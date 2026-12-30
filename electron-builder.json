@@ -28,6 +28,11 @@
     {
       "from": "electron/native-host",
       "to": "native-host"
+    },
+    {
+      "from": "node_modules/ffmpeg-static",
+      "to": "ffmpeg",
+      "filter": ["ffmpeg.exe", "ffmpeg.LICENSE"]
     }
   ],
   "win": {

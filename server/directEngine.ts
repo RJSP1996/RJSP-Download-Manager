@@ -17,9 +17,15 @@ import {
   sanitizeFilename,
 } from '../src/shared/utils';
 import { extractArchiveFile, isSupportedArchive, type ExtractResult } from './archiveExtractor';
-import { db, DEFAULT_DOWNLOADS_DIR } from './database';
+import { DATA_DIR, db, DEFAULT_DOWNLOADS_DIR } from './database';
 import { downloadFtpRange, probeFtp } from './ftpClient';
-import { assertInsideDirectory, resolveSafeChildPath, validateExternalFtpUrl, validateExternalHttpUrl } from './security';
+import {
+  assertAllowedStorageDir,
+  assertInsideDirectory,
+  resolveSafeChildPath,
+  validateExternalFtpUrl,
+  validateExternalHttpUrl,
+} from './security';
 import { downloadYouTubeMedia, probeYouTubeVideo } from './youtubeClient';
 
 interface ActiveJob {
@@ -94,10 +100,15 @@ function resolveCategoryDir(
 export class DirectDownloadEngine {
   private activeJobs = new Map<string, ActiveJob>();
   private retryTimers = new Map<string, NodeJS.Timeout>();
+  private liveStageLabels = new Map<string, string>();
   private onChange: () => void;
   private keepAliveHttp = new http.Agent({ keepAlive: true, maxSockets: 64 });
   private keepAliveHttps = new https.Agent({ keepAlive: true, maxSockets: 64 });
   private effectiveDownloadLimitBps = 0;
+
+  getLiveStageLabel(id: string): string | null {
+    return this.liveStageLabels.get(id) ?? null;
+  }
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
@@ -454,6 +465,7 @@ export class DirectDownloadEngine {
   async addDownload(input: {
     url: string;
     filename?: string;
+    destinationDir?: string | null;
     connections?: number;
     checksumExpected?: string;
     scheduledAt?: number | null;
@@ -516,12 +528,25 @@ export class DirectDownloadEngine {
         ? ensureMediaExtension(rawName, youtubeFormat)
         : sanitizeFilename(rawName);
     const category = protocol === 'youtube' ? (youtubeFormat === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(filename);
-    const destDir = resolveCategoryDir(
-      settings.defaultDownloadDir,
-      category,
-      settings.categoryFoldersEnabled,
-      settings.categoryFolderMap,
-    );
+    let destDir: string;
+    if (input.destinationDir?.trim()) {
+      const configuredRoots = [
+        DATA_DIR,
+        DEFAULT_DOWNLOADS_DIR,
+        settings.defaultDownloadDir,
+        settings.defaultTorrentDir,
+        ...Object.values(settings.categoryFolderMap ?? {}),
+      ];
+      destDir = assertAllowedStorageDir(input.destinationDir.trim(), configuredRoots);
+      fs.mkdirSync(destDir, { recursive: true });
+    } else {
+      destDir = resolveCategoryDir(
+        settings.defaultDownloadDir,
+        category,
+        settings.categoryFoldersEnabled,
+        settings.categoryFolderMap,
+      );
+    }
     const effectivePolicy: FileConflictPolicy = input.conflictPolicy ?? settings.fileConflictPolicy ?? 'auto-rename';
 
     if (effectivePolicy === 'skip') {
@@ -1041,24 +1066,31 @@ export class DirectDownloadEngine {
             this.onChange();
           }
         },
-        onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSeconds }) => {
+        onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSeconds, status, stageLabel }) => {
           if (job.aborted || job.paused) return;
+          if (stageLabel) {
+            this.liveStageLabels.set(item.id, stageLabel);
+          } else {
+            this.liveStageLabels.delete(item.id);
+          }
           job.smoothedSpeedBps = speedBps;
           if (totalBytes > 0) job.totalBytes = totalBytes;
-          db.updateSegment(item.id, 0, downloadedBytes, 'active');
+          const nextStatus = status ?? 'downloading';
+          db.updateSegment(item.id, 0, downloadedBytes, nextStatus === 'verifying' ? 'completed' : 'active');
           db.updateDownload(item.id, {
             downloadedBytes,
             ...(totalBytes > 0 ? { totalBytes } : {}),
             speedBps,
             etaSeconds,
-            activeConnections: 1,
-            status: 'downloading',
+            activeConnections: nextStatus === 'verifying' ? 0 : 1,
+            status: nextStatus,
           });
           this.onChange();
         },
       });
 
       if (job.aborted || job.paused) return;
+      this.liveStageLabels.delete(item.id);
 
       db.updateSegment(item.id, 0, result.totalBytes, 'completed');
       const finalPatch: Partial<DownloadItem> = {
@@ -1074,6 +1106,7 @@ export class DirectDownloadEngine {
       const dbSegs = db.getSegments(item.id);
       await this.assembleAndVerify(item, dbSegs, job);
     } finally {
+      this.liveStageLabels.delete(item.id);
       job.controllers.delete(controller);
       job.activeSegments.delete(0);
     }
@@ -1608,13 +1641,23 @@ export class DirectDownloadEngine {
     void this.startDownload(id);
   }
 
-  private assertAllowedDownloadPath(target: string): string {
+  private assertAllowedDownloadPath(target: string, itemDestDir?: string): string {
     const settings = db.getSettings();
     const roots = [
+      DATA_DIR,
       DEFAULT_DOWNLOADS_DIR,
       settings.defaultDownloadDir,
+      settings.defaultTorrentDir,
       ...Object.values(settings.categoryFolderMap ?? {}),
     ].filter((r): r is string => Boolean(r && r.trim()));
+
+    if (itemDestDir?.trim()) {
+      try {
+        roots.push(assertAllowedStorageDir(itemDestDir, roots));
+      } catch {
+        // Ignore unpermitted custom root
+      }
+    }
 
     for (const root of roots) {
       try {
@@ -1632,7 +1675,7 @@ export class DirectDownloadEngine {
     if (item && deleteFile) {
       const target = path.join(item.destinationDir, item.filename);
       try {
-        const safe = this.assertAllowedDownloadPath(target);
+        const safe = this.assertAllowedDownloadPath(target, item.destinationDir);
         if (fs.existsSync(safe)) fs.rmSync(safe, { force: true });
       } catch {
         // Ignore if outside root
@@ -1647,7 +1690,7 @@ export class DirectDownloadEngine {
     if (!item || item.status !== 'completed') return null;
     try {
       const target = path.join(item.destinationDir, item.filename);
-      const safe = this.assertAllowedDownloadPath(target);
+      const safe = this.assertAllowedDownloadPath(target, item.destinationDir);
       return fs.existsSync(safe) ? safe : null;
     } catch {
       return null;

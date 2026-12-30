@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { DownloadCategory, DownloadItem, TorrentItem } from '../shared/types';
 import { formatBytes } from '../shared/utils';
-import { desktopSelectFolder, isNativeDesktop } from '../lib/desktop';
+import { FolderPickerOverlay } from './FolderPickerOverlay';
 
 interface CategoriesViewProps {
   downloads: DownloadItem[];
@@ -49,8 +49,8 @@ export function CategoriesView({
 }: CategoriesViewProps) {
   const [editingCat, setEditingCat] = useState<DownloadCategory | null>(null);
   const [folderDraft, setFolderDraft] = useState('');
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  const native = isNativeDesktop();
 
   const getDefaultFolderFor = (cat: DownloadCategory): string => {
     if (cat === 'Torrents') return `${baseDir} (configured in BitTorrent settings)`;
@@ -149,20 +149,14 @@ export function CategoriesView({
                           aria-label={`${cat.id} custom destination`}
                           className="flex-1 min-w-0 h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
                         />
-                        {native && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void desktopSelectFolder(folderDraft).then((picked) => {
-                                if (picked) setFolderDraft(picked);
-                              })
-                            }
-                            aria-label={`Browse folder for ${cat.id}`}
-                            className="vk-btn h-7 px-2 rounded bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-main)]"
-                          >
-                            <FolderOpen className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setPickerOpen(true)}
+                          aria-label={`Browse folder for ${cat.id}`}
+                          className="vk-btn h-7 px-2 rounded bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-main)]"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                       <div className="flex items-center justify-between gap-1">
                         <button
@@ -222,6 +216,17 @@ export function CategoriesView({
           );
         })}
       </div>
+
+      <FolderPickerOverlay
+        open={pickerOpen}
+        initialDir={folderDraft || baseDir}
+        title={editingCat ? `Choose Folder for ${editingCat}` : 'Choose Category Folder'}
+        onCancel={() => setPickerOpen(false)}
+        onSelect={(picked) => {
+          setFolderDraft(picked);
+          setPickerOpen(false);
+        }}
+      />
     </div>
   );
 }

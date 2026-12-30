@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { sanitizeFilename } from '../src/shared/utils';
 
@@ -153,3 +154,62 @@ export function assertInsideDirectory(allowedRoot: string, targetPath: string): 
   }
   return resolved;
 }
+
+/**
+ * Returns deduplicated, resolved base directories permitted for user download storage & browsing.
+ */
+export function getAllowedStorageRoots(extraRoots: Array<string | null | undefined> = []): string[] {
+  const candidates = [
+    os.homedir(),
+    ...extraRoots.filter((r): r is string => Boolean(r && r.trim())),
+  ];
+  const unique = new Set<string>();
+  for (const candidate of candidates) {
+    try {
+      unique.add(path.resolve(candidate.trim()));
+    } catch {
+      // Ignore malformed root path
+    }
+  }
+  return Array.from(unique);
+}
+
+function isUnsafeWindowsSystemDir(resolved: string): boolean {
+  const norm = resolved.replace(/\//g, '\\').toLowerCase();
+  return /^[a-z]:\\(windows|program files|program files \(x86\)|programdata|\$recycle\.bin|system volume information)($|\\)/i.test(
+    norm,
+  );
+}
+
+/**
+ * Confines a user-selected directory inside allowed storage roots using path.resolve + path.sep checks.
+ */
+export function assertAllowedStorageDir(
+  targetDir: string,
+  extraRoots: Array<string | null | undefined> = [],
+): string {
+  const trimmed = targetDir.trim();
+  if (!trimmed) {
+    throw new Error('Destination folder path is required.');
+  }
+  const resolved = path.resolve(trimmed);
+  const roots = getAllowedStorageRoots(extraRoots);
+  for (const root of roots) {
+    try {
+      return assertInsideDirectory(root, resolved);
+    } catch {
+      // Check next root
+    }
+  }
+  const isElectronDesktop = process.env.VEKTOR_ELECTRON === '1' || process.env.RJSP_ELECTRON === '1';
+  if (
+    isElectronDesktop &&
+    process.platform === 'win32' &&
+    /^[a-zA-Z]:\\/.test(resolved) &&
+    !isUnsafeWindowsSystemDir(resolved)
+  ) {
+    return resolved;
+  }
+  throw new Error('Selected folder is outside permitted user storage directories.');
+}
+

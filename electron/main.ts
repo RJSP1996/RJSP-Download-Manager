@@ -91,16 +91,36 @@ function resolveIconPath(): string {
   return path.join(__dirname, '..', 'public', 'app-icon.png');
 }
 
+function resolveBundledFfmpegPath(): string | null {
+  const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [
+    path.join(process.resourcesPath, 'ffmpeg', exeName),
+    path.join(process.resourcesPath, 'bin', exeName),
+    path.join(process.resourcesPath, 'app', 'node_modules', 'ffmpeg-static', exeName),
+    path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'ffmpeg-static', exeName),
+    path.join(__dirname, '..', 'node_modules', 'ffmpeg-static', exeName),
+    path.join(path.dirname(process.execPath), 'resources', 'ffmpeg', exeName),
+    path.join(path.dirname(process.execPath), exeName),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
 function startBackendServer(): void {
   const bundledServer = path.join(__dirname, 'server.mjs');
   const serverEntry = path.join(__dirname, '..', 'server.ts');
+  const bundledFfmpeg = resolveBundledFfmpegPath();
   const env = {
     ...process.env,
     NODE_ENV: 'production',
     PORT: String(DEFAULT_PORT),
     RJSP_ELECTRON: '1',
+    RJSP_RESOURCES_PATH: process.resourcesPath,
     RJSP_DATA_DIR: path.join(app.getPath('userData'), 'data'),
     RJSP_DOWNLOADS_DIR: path.join(app.getPath('downloads'), 'RJSP Downloads'),
+    ...(bundledFfmpeg ? { FFMPEG_PATH: bundledFfmpeg, FFMPEG_BIN: bundledFfmpeg } : {}),
   };
   if (fs.existsSync(bundledServer)) {
     serverProcess = spawn(process.execPath, [bundledServer], {

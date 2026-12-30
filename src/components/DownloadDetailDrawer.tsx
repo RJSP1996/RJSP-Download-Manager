@@ -99,8 +99,14 @@ export function DownloadDetailDrawer({
             />
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[var(--text-muted)]">
-            <span>Speed: {isActive ? formatSpeed(item.speedBps) : '0 B/s'}</span>
-            <span>ETA: {isActive ? formatEta(item.etaSeconds) : '—'}</span>
+            <span>
+              {item.stageLabel
+                ? item.stageLabel
+                : `Speed: ${isActive ? formatSpeed(item.speedBps) : '0 B/s'}`}
+            </span>
+            <span>
+              ETA: {isActive ? (item.etaSeconds !== null ? formatEta(item.etaSeconds) : item.status === 'verifying' ? 'Calculating…' : '—') : '—'}
+            </span>
           </div>
         </div>
 

@@ -45,6 +45,7 @@ export function getDefaultSettings(): AppSettings {
     notificationsEnabled: true,
     language: 'en-US',
     defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
+    askSaveLocation: true,
     categoryFoldersEnabled: true,
     categoryFolderMap: {},
     autoExtractArchives: false,

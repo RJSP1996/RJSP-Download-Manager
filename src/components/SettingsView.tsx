@@ -17,10 +17,10 @@ import { formatBytes, formatCustomHeadersText, parseCustomHeadersText } from '..
 import {
   desktopGetBrowserHostStatus,
   desktopRegisterBrowserHost,
-  desktopSelectFolder,
   isNativeDesktop,
 } from '../lib/desktop';
 import { api, downloadBuildKitZip } from '../lib/api';
+import { FolderPickerOverlay } from './FolderPickerOverlay';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -70,10 +70,11 @@ export function SettingsView({
   const [presetCookie, setPresetCookie] = useState('');
   const [presetHeadersText, setPresetHeadersText] = useState('');
   const [savingPreset, setSavingPreset] = useState(false);
+  const [browsingKey, setBrowsingKey] = useState<'defaultDownloadDir' | 'defaultTorrentDir' | 'torrentWatchFolderDir' | null>(null);
 
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.10.0';
+  const appVersion = runtime.appVersion || '1.11.2';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -182,14 +183,8 @@ export function SettingsView({
     { id: 'desktop', label: 'Desktop & Browser', color: 'text-indigo-400', border: 'border-indigo-400' },
   ];
 
-  const handleBrowseFolder = async (key: 'defaultDownloadDir' | 'defaultTorrentDir' | 'torrentWatchFolderDir') => {
-    const picked = await desktopSelectFolder(settings[key]);
-    if (picked) {
-      await onUpdate({ [key]: picked });
-      onNotify('Folder updated.', 'success');
-    } else if (!native) {
-      onNotify('Native folder picker is available in the installed Windows desktop app.', 'info');
-    }
+  const handleBrowseFolder = (key: 'defaultDownloadDir' | 'defaultTorrentDir' | 'torrentWatchFolderDir') => {
+    setBrowsingKey(key);
   };
 
   const handleImport = async (file: File | null) => {
@@ -401,6 +396,12 @@ export function SettingsView({
             </div>
 
             <div className="pt-1">
+              <SwitchRow
+                label="Ask where to save each download and torrent"
+                desc="Show a pop-up destination picker overlay whenever starting a quick download, magnet, or .torrent file"
+                checked={settings.askSaveLocation}
+                onChange={(v) => void onUpdate({ askSaveLocation: v })}
+              />
               <SwitchRow
                 label="Sort files into category folders"
                 desc="Automatically create Programs, Compressed, Videos, Documents, etc."
@@ -1058,6 +1059,27 @@ export function SettingsView({
           </div>
         )}
       </div>
+
+      <FolderPickerOverlay
+        open={Boolean(browsingKey)}
+        initialDir={browsingKey ? settings[browsingKey] : settings.defaultDownloadDir}
+        title={
+          browsingKey === 'defaultTorrentDir'
+            ? 'Choose Default Torrent Folder'
+            : browsingKey === 'torrentWatchFolderDir'
+            ? 'Choose .torrent Watch Folder'
+            : 'Choose Default Download Folder'
+        }
+        onCancel={() => setBrowsingKey(null)}
+        onSelect={(picked) => {
+          if (browsingKey) {
+            void onUpdate({ [browsingKey]: picked }).then(() => {
+              onNotify('Folder updated.', 'success');
+            });
+          }
+          setBrowsingKey(null);
+        }}
+      />
     </div>
   );
 }

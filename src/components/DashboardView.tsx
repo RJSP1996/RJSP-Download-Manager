@@ -4,6 +4,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Download,
+  FolderOpen,
   HardDrive,
   Magnet,
   Music,
@@ -34,6 +35,7 @@ interface DashboardViewProps {
   onQuickAdd: (url: string, opts?: { youtubeFormat?: YouTubeFormat; youtubeQuality?: string }) => Promise<void>;
   onUploadTorrentFile: (file: File) => Promise<void>;
   onOpenAddModal: () => void;
+  onToggleAskSaveLocation: (next: boolean) => Promise<void>;
   onPauseDownload: (id: string) => Promise<void>;
   onResumeDownload: (id: string) => Promise<void>;
   onRestartDownload: (id: string) => Promise<void>;
@@ -51,6 +53,7 @@ export function DashboardView({
   onQuickAdd,
   onUploadTorrentFile,
   onOpenAddModal,
+  onToggleAskSaveLocation,
   onPauseDownload,
   onResumeDownload,
   onRestartDownload,
@@ -85,7 +88,7 @@ export function DashboardView({
     }
   };
 
-  const appVersion = snapshot.runtime.appVersion || '1.10.0';
+  const appVersion = snapshot.runtime.appVersion || '1.11.2';
   const kitSizeLabel = snapshot.runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
   const detected = detectLinkType(quickUrl);
@@ -467,6 +470,16 @@ export function DashboardView({
             >
               Advanced Options (Checksum / Schedule)
             </button>
+            <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={snapshot.settings.askSaveLocation}
+                onChange={(e) => void onToggleAskSaveLocation(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              <FolderOpen className="w-3 h-3 text-[var(--accent)]" />
+              <span>Ask where to save</span>
+            </label>
           </div>
         </form>
       </section>
@@ -687,11 +700,25 @@ export function DashboardView({
                         />
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)] font-mono-tabular">
-                        <span className="capitalize text-[var(--text-secondary)]">{item.status}</span>
+                        <span className="capitalize text-[var(--text-secondary)]">
+                          {item.stageLabel ? 'processing' : item.status}
+                        </span>
                         <span aria-hidden="true">·</span>
-                        <span>{formatBytes(item.downloadedBytes)} / {item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}</span>
+                        <span>
+                          {item.stageLabel
+                            ? item.stageLabel
+                            : `${formatBytes(item.downloadedBytes)} / ${item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}`}
+                        </span>
                         <span aria-hidden="true">·</span>
-                        <span>{isActive ? formatSpeed(item.speedBps) : formatEta(item.etaSeconds)}</span>
+                        <span>
+                          {item.stageLabel
+                            ? item.etaSeconds !== null
+                              ? `ETA ${formatEta(item.etaSeconds)}`
+                              : 'Calculating ETA…'
+                            : isActive
+                            ? formatSpeed(item.speedBps)
+                            : formatEta(item.etaSeconds)}
+                        </span>
                         {item.activeConnections > 0 && (
                           <>
                             <span aria-hidden="true">·</span>

@@ -493,17 +493,17 @@ export function DownloadsTableView({
                             {pct.toFixed(0)}%
                           </span>
                         </div>
-                        <div className="text-[10px] text-[var(--text-muted)] font-mono-tabular mt-0.5">
-                          {formatBytes(item.downloadedBytes)} downloaded
+                        <div className="text-[10px] text-[var(--text-muted)] font-mono-tabular mt-0.5 truncate">
+                          {item.stageLabel ? item.stageLabel : `${formatBytes(item.downloadedBytes)} downloaded`}
                         </div>
                       </td>
                       <td className={`px-2 ${rowPad} font-mono-tabular text-right whitespace-nowrap ${
                         isActive ? 'text-[var(--accent)] font-medium' : 'text-[var(--text-muted)]'
                       }`}>
-                        {isActive ? formatSpeed(item.speedBps) : '—'}
+                        {isActive && !item.stageLabel ? formatSpeed(item.speedBps) : '—'}
                       </td>
                       <td className={`px-2 ${rowPad} font-mono-tabular text-right text-[var(--text-secondary)] whitespace-nowrap`}>
-                        {isActive ? formatEta(item.etaSeconds) : '—'}
+                        {isActive ? (item.etaSeconds !== null ? formatEta(item.etaSeconds) : item.status === 'verifying' ? '…' : '—') : '—'}
                       </td>
                       <td className={`px-2 ${rowPad} whitespace-nowrap`}>
                         <span
@@ -522,7 +522,7 @@ export function DownloadsTableView({
                           {item.status === 'completed' && <CheckCircle2 className="w-3.5 h-3.5" />}
                           {item.status === 'verifying' && <ShieldCheck className="w-3.5 h-3.5" />}
                           {(item.status === 'failed' || item.status === 'cancelled') && <XCircle className="w-3.5 h-3.5" />}
-                          {item.status}
+                          {item.stageLabel ? 'processing' : item.status}
                         </span>
                       </td>
                       <td className={`px-4 ${rowPad}`} onClick={(e) => e.stopPropagation()}>

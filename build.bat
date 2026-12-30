@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-set "APP_VERSION=1.10.0"
+set "APP_VERSION=1.11.2"
 if exist "package.json" (
     for /f "tokens=2 delims=:, " %%a in ('findstr /C:"\"version\"" package.json 2^>nul') do (
         set "APP_VERSION=%%~a"
@@ -104,6 +104,32 @@ if errorlevel 1 (
 call npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron-main/server.mjs
 if errorlevel 1 (
     echo [ERROR] Failed to bundle server.ts.
+    echo.
+    pause
+    exit /b 1
+)
+
+echo Verifying bundled FFmpeg binary ^(ffmpeg.exe^)...
+if not exist "node_modules\ffmpeg-static\ffmpeg.exe" (
+    echo [INFO] Downloading bundled FFmpeg binary for YouTube MP4/MP3 support...
+    call node node_modules\ffmpeg-static\install.js
+)
+if not exist "node_modules\ffmpeg-static\ffmpeg.exe" (
+    echo [ERROR] node_modules\ffmpeg-static\ffmpeg.exe is missing.
+    echo Please check your internet connection or antivirus and run build.bat again.
+    echo.
+    pause
+    exit /b 1
+)
+for %%F in ("node_modules\ffmpeg-static\ffmpeg.exe") do (
+    if %%~zF LSS 10000000 (
+        echo [INFO] FFmpeg binary appears incomplete; re-downloading...
+        del /f /q "node_modules\ffmpeg-static\ffmpeg.exe" >nul 2>nul
+        call node node_modules\ffmpeg-static\install.js
+    )
+)
+if not exist "node_modules\ffmpeg-static\ffmpeg.exe" (
+    echo [ERROR] Failed to obtain valid ffmpeg.exe for packaging.
     echo.
     pause
     exit /b 1

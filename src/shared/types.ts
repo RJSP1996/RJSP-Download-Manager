@@ -100,6 +100,7 @@ export interface DownloadItem {
   conflictPolicy?: FileConflictPolicy | null;
   youtubeFormat?: YouTubeFormat | null;
   youtubeQuality?: string | null;
+  stageLabel?: string | null;
   segments?: DownloadSegment[];
 }
 
@@ -233,6 +234,7 @@ export interface AppSettings {
   language: string;
   // Downloads
   defaultDownloadDir: string;
+  askSaveLocation: boolean;
   categoryFoldersEnabled: boolean;
   categoryFolderMap?: Partial<Record<DownloadCategory, string>>;
   maxSimultaneousDownloads: number;
@@ -398,6 +400,20 @@ export interface BuildKitInfo {
   staticUrl: string;
   instructions?: string[];
   exists?: boolean;
+}
+
+export interface StorageQuickRoot {
+  label: string;
+  path: string;
+}
+
+export interface StorageBrowseResult {
+  currentDir: string;
+  parentDir: string | null;
+  freeBytes: number;
+  separator: string;
+  roots: StorageQuickRoot[];
+  folders: Array<{ name: string; path: string }>;
 }
 
 declare global {

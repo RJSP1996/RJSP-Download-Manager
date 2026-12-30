@@ -32,6 +32,16 @@ import {
 } from './utils';
 import { bencode, parseCompactNodes, parseCompactPeers, parseCompactPeers6, parseInfoDict, parseTorrentBuffer } from './bencode';
 import { extractArchiveFile, isSupportedArchive } from '../../server/archiveExtractor';
+import { assertAllowedStorageDir, getAllowedStorageRoots } from '../../server/security';
+import {
+  buildChunkedStreamUrl,
+  getClientStreamHeaders,
+  getFfmpegSearchCandidates,
+  isDownloadableFormat,
+  parseFfmpegDurationSeconds,
+  parseFfmpegProgressBlock,
+  sortMuxedForAudio,
+} from '../../server/youtubeClient';
 import type { SitePreset } from './types';
 
 test('detectLinkType identifies supported protocols accurately', () => {
@@ -459,4 +469,93 @@ test('YouTube URL detection, video ID extraction, validation, and format extensi
   assert.equal(ensureMediaExtension('Clip Title', 'mp3'), 'Clip Title.mp3');
   assert.equal(categorizeFile('Clip Title.mp3'), 'Audio');
   assert.equal(categorizeFile('Clip Title.mp4'), 'Videos');
+});
+
+test('storage path confinement allows configured roots and rejects traversal outside them', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rjsp-sec-test-'));
+  try {
+    const allowedSub = path.join(tmpRoot, 'Downloads', 'Videos');
+    const roots = getAllowedStorageRoots([tmpRoot]);
+    assert.ok(roots.includes(path.resolve(tmpRoot)));
+
+    const resolved = assertAllowedStorageDir(allowedSub, [tmpRoot]);
+    assert.equal(resolved, path.resolve(allowedSub));
+
+    // Reject path traversal escaping configured root and home directory
+    assert.throws(() => assertAllowedStorageDir('/etc', [tmpRoot]));
+    assert.throws(() => assertAllowedStorageDir(path.join(tmpRoot, '..', '..', '..', 'etc'), [tmpRoot]));
+    assert.throws(() => assertAllowedStorageDir('', [tmpRoot]));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('YouTube stream helpers match client User-Agent, add chunked range/cpn params, and skip OTF/DRM formats', () => {
+  const vrUrl = 'https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&c=ANDROID_VR&clen=50000000';
+  const vrHeaders = getClientStreamHeaders(vrUrl, 'ANDROID_VR');
+  assert.match(vrHeaders['User-Agent'], /youtube\.vr\.oculus/i);
+  assert.equal(vrHeaders.Origin, undefined);
+
+  const webUrl = 'https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&c=WEB';
+  const webHeaders = getClientStreamHeaders(webUrl, 'WEB', 'SID=abc');
+  assert.match(webHeaders['User-Agent'], /Chrome/i);
+  assert.equal(webHeaders.Origin, 'https://www.youtube.com');
+  assert.equal(webHeaders.Cookie, 'SID=abc');
+
+  const forcedWeb = getClientStreamHeaders(vrUrl, 'ANDROID_VR', null, true);
+  assert.match(forcedWeb['User-Agent'], /Chrome/i);
+  assert.equal(forcedWeb.Referer, 'https://www.youtube.com/');
+
+  const chunked = new URL(buildChunkedStreamUrl(vrUrl, 0, 10485759, 'TestCpn123456789', true));
+  assert.equal(chunked.searchParams.get('cpn'), 'TestCpn123456789');
+  assert.equal(chunked.searchParams.get('range'), '0-10485759');
+
+  const noRange = new URL(buildChunkedStreamUrl(chunked.toString(), 0, null, 'OtherCpn', false));
+  assert.equal(noRange.searchParams.get('range'), null);
+  assert.equal(noRange.searchParams.get('cpn'), 'TestCpn123456789');
+
+  assert.equal(isDownloadableFormat({ url: vrUrl, is_type_otf: false, drm_families: [] } as never), true);
+  assert.equal(isDownloadableFormat({ url: vrUrl, is_type_otf: true, drm_families: [] } as never), false);
+  assert.equal(isDownloadableFormat({ url: vrUrl, is_type_otf: false, drm_families: ['WIDEVINE'] } as never), false);
+  assert.equal(isDownloadableFormat({ is_type_otf: false, drm_families: [] } as never), false);
+});
+
+test('FFmpeg search prioritizes explicit env override and bundled resources folder', () => {
+  const prevPath = process.env.FFMPEG_PATH;
+  const prevRes = process.env.RJSP_RESOURCES_PATH;
+  try {
+    process.env.FFMPEG_PATH = '/custom/bin/ffmpeg-custom';
+    process.env.RJSP_RESOURCES_PATH = '/mock/resources';
+    const candidates = getFfmpegSearchCandidates();
+    assert.equal(candidates[0], '/custom/bin/ffmpeg-custom');
+    const exeName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+    assert.ok(candidates.includes(path.join('/mock/resources', 'ffmpeg', exeName)));
+  } finally {
+    if (prevPath === undefined) delete process.env.FFMPEG_PATH;
+    else process.env.FFMPEG_PATH = prevPath;
+    if (prevRes === undefined) delete process.env.RJSP_RESOURCES_PATH;
+    else process.env.RJSP_RESOURCES_PATH = prevRes;
+  }
+});
+
+test('FFmpeg progress parsers and smallest-muxed MP3 fallback selection work accurately', () => {
+  assert.equal(parseFfmpegDurationSeconds('  Duration: 01:02:03.50, start: 0.000000'), 3723.5);
+  assert.equal(parseFfmpegDurationSeconds('no duration here'), 0);
+
+  const prog = parseFfmpegProgressBlock({ out_time_us: '125500000', speed: '18.4x', progress: 'continue' });
+  assert.ok(prog);
+  assert.equal(prog.currentSec, 125.5);
+  assert.equal(prog.speedMultiplier, 18.4);
+
+  const fallbackProg = parseFfmpegProgressBlock({ out_time: '00:05:10.00', speed: '9.2x' });
+  assert.ok(fallbackProg);
+  assert.equal(fallbackProg.currentSec, 310);
+
+  const sorted = sortMuxedForAudio([
+    { has_video: true, has_audio: true, url: 'https://a.googlevideo.com/720', height: 720, content_length: 800_000_000, bitrate: 1500_000 } as never,
+    { has_video: true, has_audio: true, url: 'https://a.googlevideo.com/360', height: 360, content_length: 120_000_000, bitrate: 400_000 } as never,
+    { has_video: false, has_audio: true, url: 'https://a.googlevideo.com/aud', height: 0, content_length: 80_000_000, bitrate: 128_000 } as never,
+  ]);
+  assert.equal(sorted.length, 2);
+  assert.equal(sorted[0].height, 360);
 });

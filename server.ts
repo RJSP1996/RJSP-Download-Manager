@@ -7,12 +7,13 @@ import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import type { AppSettings, AppSnapshot, BuildKitInfo, FileConflictPolicy, FilePriority, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
 import { extractDownloadLinksFromText } from './src/shared/utils';
-import { db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
+import { DATA_DIR, db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
-import { validateExternalHttpUrl } from './server/security';
+import { assertAllowedStorageDir, resolveSafeChildPath, validateExternalHttpUrl } from './server/security';
 import { TorrentEngine } from './server/torrentEngine';
 import { DownloadScheduler } from './server/scheduler';
 
@@ -34,7 +35,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.10.0';
+  return '1.11.2';
 }
 
 const APP_VERSION = readAppVersion();
@@ -250,7 +251,10 @@ function getBrowserHostIntegrationStatus(): {
 }
 
 function buildSnapshot(): AppSnapshot {
-  const downloads = db.listDownloads();
+  const downloads = db.listDownloads().map((d) => ({
+    ...d,
+    stageLabel: directEngine.getLiveStageLabel(d.id),
+  }));
   const torrents = db.listTorrents().map((t) => ({
     ...t,
     peerList: torrentEngine.getLivePeerList(t.id),
@@ -499,10 +503,13 @@ async function startServer(): Promise<void> {
       const trimmed = rawUrl.trim();
       try {
         if (trimmed.toLowerCase().startsWith('magnet:?')) {
-          await torrentEngine.addMagnet(trimmed);
+          await torrentEngine.addMagnet(trimmed, {
+            saveDir: typeof req.body?.destinationDir === 'string' ? req.body.destinationDir : null,
+          });
         } else {
           await directEngine.addDownload({
             url: trimmed,
+            destinationDir: typeof req.body?.destinationDir === 'string' ? req.body.destinationDir : null,
             connections,
             startImmediately,
             speedLimitKbps,
@@ -531,6 +538,7 @@ async function startServer(): Promise<void> {
       const item = await directEngine.addDownload({
         url,
         filename: typeof req.body?.filename === 'string' ? req.body.filename : undefined,
+        destinationDir: typeof req.body?.destinationDir === 'string' ? req.body.destinationDir : null,
         connections: typeof req.body?.connections === 'number' ? req.body.connections : undefined,
         checksumExpected: typeof req.body?.checksumExpected === 'string' ? req.body.checksumExpected : undefined,
         scheduledAt: typeof req.body?.scheduledAt === 'number' ? req.body.scheduledAt : null,
@@ -662,6 +670,7 @@ async function startServer(): Promise<void> {
         sequential: Boolean(req.body?.sequential),
         ratioLimit: typeof req.body?.ratioLimit === 'number' ? req.body.ratioLimit : undefined,
         seedTimeLimitMinutes: typeof req.body?.seedTimeLimitMinutes === 'number' ? req.body.seedTimeLimitMinutes : undefined,
+        saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
       });
       res.status(201).json(item);
     } catch (err) {
@@ -685,6 +694,7 @@ async function startServer(): Promise<void> {
         sequential: Boolean(req.body?.sequential),
         ratioLimit: typeof req.body?.ratioLimit === 'number' ? req.body.ratioLimit : undefined,
         seedTimeLimitMinutes: typeof req.body?.seedTimeLimitMinutes === 'number' ? req.body.seedTimeLimitMinutes : undefined,
+        saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
       });
       res.status(201).json(item);
     } catch (err) {
@@ -894,6 +904,133 @@ async function startServer(): Promise<void> {
     db.clearHistory();
     scheduleBroadcast();
     res.json({ ok: true });
+  });
+
+  app.get('/api/storage/browse', (req, res) => {
+    try {
+      const settings = db.getSettings();
+      const configuredRoots = [
+        DATA_DIR,
+        DEFAULT_DOWNLOADS_DIR,
+        settings.defaultDownloadDir,
+        settings.defaultTorrentDir,
+        ...Object.values(settings.categoryFolderMap ?? {}),
+      ].filter((r): r is string => Boolean(r && r.trim()));
+
+      const requested = typeof req.query.dir === 'string' && req.query.dir.trim()
+        ? req.query.dir.trim()
+        : settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR;
+
+      const safeDir = assertAllowedStorageDir(requested, configuredRoots);
+      if (!fs.existsSync(safeDir) && (safeDir === path.resolve(settings.defaultDownloadDir) || safeDir === path.resolve(settings.defaultTorrentDir) || safeDir === DEFAULT_DOWNLOADS_DIR)) {
+        fs.mkdirSync(safeDir, { recursive: true });
+      }
+      if (!fs.existsSync(safeDir)) {
+        res.status(404).json({ error: 'Folder does not exist on disk.' });
+        return;
+      }
+      const stat = fs.statSync(safeDir);
+      if (!stat.isDirectory()) {
+        res.status(400).json({ error: 'Selected path is not a folder.' });
+        return;
+      }
+
+      const folders = fs
+        .readdirSync(safeDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 200)
+        .map((entry) => ({
+          name: entry.name,
+          path: path.join(safeDir, entry.name),
+        }));
+
+      const rawParent = path.dirname(safeDir);
+      let parentDir: string | null = null;
+      if (rawParent && rawParent !== safeDir) {
+        try {
+          parentDir = assertAllowedStorageDir(rawParent, configuredRoots);
+        } catch {
+          parentDir = null;
+        }
+      }
+
+      let freeBytes = 0;
+      try {
+        const fsStat = fs.statfsSync(safeDir);
+        freeBytes = fsStat.bfree * fsStat.bsize;
+      } catch {
+        // Ignore statfs error
+      }
+
+      const dlRoot = path.resolve(settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR);
+      const torRoot = path.resolve(settings.defaultTorrentDir || path.join(DEFAULT_DOWNLOADS_DIR, 'Torrents'));
+      const homeDir = path.resolve(os.homedir());
+      const desktopDir = path.join(homeDir, 'Desktop');
+      const systemDownloadsDir = path.join(homeDir, 'Downloads');
+
+      const candidateRoots: Array<{ label: string; path: string }> = [
+        { label: 'Default Downloads', path: dlRoot },
+        { label: 'Torrents Folder', path: torRoot },
+        { label: 'Videos', path: settings.categoryFolderMap?.Videos || path.join(dlRoot, 'Videos') },
+        { label: 'Audio', path: settings.categoryFolderMap?.Audio || path.join(dlRoot, 'Audio') },
+        { label: 'Documents', path: settings.categoryFolderMap?.Documents || path.join(dlRoot, 'Documents') },
+        { label: 'Programs', path: settings.categoryFolderMap?.Programs || path.join(dlRoot, 'Programs') },
+        { label: 'Compressed', path: settings.categoryFolderMap?.Compressed || path.join(dlRoot, 'Compressed') },
+      ];
+      if (fs.existsSync(systemDownloadsDir)) {
+        candidateRoots.push({ label: 'User Downloads', path: systemDownloadsDir });
+      }
+      if (fs.existsSync(desktopDir)) {
+        candidateRoots.push({ label: 'Desktop', path: desktopDir });
+      }
+      candidateRoots.push({ label: 'Home Folder', path: homeDir });
+
+      const seenPaths = new Set<string>();
+      const roots = candidateRoots.filter((item) => {
+        const norm = path.resolve(item.path);
+        if (seenPaths.has(norm)) return false;
+        seenPaths.add(norm);
+        return true;
+      });
+
+      res.json({
+        currentDir: safeDir,
+        parentDir,
+        freeBytes,
+        separator: path.sep,
+        roots,
+        folders,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to browse folder.' });
+    }
+  });
+
+  app.post('/api/storage/mkdir', (req, res) => {
+    try {
+      const settings = db.getSettings();
+      const configuredRoots = [
+        DATA_DIR,
+        DEFAULT_DOWNLOADS_DIR,
+        settings.defaultDownloadDir,
+        settings.defaultTorrentDir,
+        ...Object.values(settings.categoryFolderMap ?? {}),
+      ].filter((r): r is string => Boolean(r && r.trim()));
+
+      const parentRaw = typeof req.body?.parentDir === 'string' ? req.body.parentDir.trim() : '';
+      const nameRaw = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      if (!parentRaw || !nameRaw) {
+        res.status(400).json({ error: 'Parent folder and new folder name are required.' });
+        return;
+      }
+      const safeParent = assertAllowedStorageDir(parentRaw, configuredRoots);
+      const targetPath = resolveSafeChildPath(safeParent, nameRaw);
+      fs.mkdirSync(targetPath, { recursive: true });
+      res.status(201).json({ ok: true, path: targetPath });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create folder.' });
+    }
   });
 
   app.post('/api/storage/cleanup-temp', (_req, res) => {

@@ -7,6 +7,7 @@ import type {
   ProbeResult,
   ScheduleRule,
   SitePreset,
+  StorageBrowseResult,
   TorrentItem,
   YouTubeFormat,
 } from '../shared/types';
@@ -46,6 +47,7 @@ export const api = {
 
   addBatchDownloads: (payload: {
     urls: string[];
+    destinationDir?: string | null;
     connections?: number;
     startImmediately?: boolean;
     speedLimitKbps?: number;
@@ -60,6 +62,7 @@ export const api = {
   addDownload: (payload: {
     url: string;
     filename?: string;
+    destinationDir?: string | null;
     connections?: number;
     checksumExpected?: string;
     scheduledAt?: number | null;
@@ -114,13 +117,19 @@ export const api = {
   pauseAll: () => requestJson<{ ok: true }>('/api/downloads/pause-all', { method: 'POST' }),
   resumeAll: () => requestJson<{ ok: true }>('/api/downloads/resume-all', { method: 'POST' }),
 
-  addMagnet: (magnetUri: string, opts?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number }) =>
+  addMagnet: (
+    magnetUri: string,
+    opts?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number; saveDir?: string | null },
+  ) =>
     requestJson<TorrentItem>('/api/torrents/magnet', {
       method: 'POST',
       body: JSON.stringify({ magnetUri, ...opts }),
     }),
 
-  uploadTorrent: (contentBase64: string, opts?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number }) =>
+  uploadTorrent: (
+    contentBase64: string,
+    opts?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number; saveDir?: string | null },
+  ) =>
     requestJson<TorrentItem>('/api/torrents/upload', {
       method: 'POST',
       body: JSON.stringify({ contentBase64, ...opts }),
@@ -198,6 +207,13 @@ export const api = {
   deleteHistoryEntry: (id: string) =>
     requestJson<{ ok: true }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   clearHistory: () => requestJson<{ ok: true }>('/api/history', { method: 'DELETE' }),
+  browseStorage: (dir?: string) =>
+    requestJson<StorageBrowseResult>(`/api/storage/browse${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`),
+  createFolder: (parentDir: string, name: string) =>
+    requestJson<{ ok: true; path: string }>('/api/storage/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parentDir, name }),
+    }),
   cleanupTemp: () => requestJson<{ ok: true; removedFolders: number }>('/api/storage/cleanup-temp', { method: 'POST' }),
 
   saveSettings: (patch: Partial<AppSettings>) =>

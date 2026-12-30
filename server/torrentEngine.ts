@@ -9,7 +9,7 @@ import type { FilePriority, SpeedSample, TorrentItem, TorrentPeer, TorrentTracke
 import { buildMagnetUri, parseMagnetUri, sanitizeFilename } from '../src/shared/utils';
 import { db, DATA_DIR, DEFAULT_DOWNLOADS_DIR } from './database';
 import { DhtDiscoveryClient, LpdDiscoveryClient } from './dhtClient';
-import { assertInsideDirectory, resolveSafeChildPath, validateExternalHttpUrl } from './security';
+import { assertAllowedStorageDir, resolveSafeChildPath, validateExternalHttpUrl } from './security';
 import { announceUdpTracker, type DiscoveredPeer, TorrentSwarmSession } from './torrentSwarm';
 
 const TORRENT_META_CACHE_DIR = path.join(DATA_DIR, 'torrent-meta');
@@ -468,7 +468,10 @@ export class TorrentEngine {
     return total;
   }
 
-  async addMagnet(magnetUri: string, options?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number }): Promise<TorrentItem> {
+  async addMagnet(
+    magnetUri: string,
+    options?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number; saveDir?: string | null },
+  ): Promise<TorrentItem> {
     const parsed = parseMagnetUri(magnetUri);
     if (!parsed) {
       throw new Error('Invalid magnet link. Expected magnet:?xt=urn:btih:<40-hex-or-32-base32>.');
@@ -482,7 +485,17 @@ export class TorrentEngine {
     const settings = db.getSettings();
     const id = `tor_${crypto.randomUUID().slice(0, 12)}`;
     const now = Date.now();
-    const savePath = path.join(settings.defaultTorrentDir, sanitizeFilename(parsed.name));
+    const configuredRoots = [
+      DATA_DIR,
+      DEFAULT_DOWNLOADS_DIR,
+      settings.defaultDownloadDir,
+      settings.defaultTorrentDir,
+      ...Object.values(settings.categoryFolderMap ?? {}),
+    ];
+    const baseTorrentDir = options?.saveDir?.trim()
+      ? assertAllowedStorageDir(options.saveDir.trim(), configuredRoots)
+      : path.resolve(settings.defaultTorrentDir || path.join(DEFAULT_DOWNLOADS_DIR, 'Torrents'));
+    const savePath = path.join(baseTorrentDir, sanitizeFilename(parsed.name));
     fs.mkdirSync(savePath, { recursive: true });
 
     const trackers: TorrentTracker[] = parsed.trackers.map((url, idx) => ({
@@ -550,7 +563,10 @@ export class TorrentEngine {
     return inserted;
   }
 
-  async addTorrentBuffer(buffer: Buffer, options?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number }): Promise<TorrentItem> {
+  async addTorrentBuffer(
+    buffer: Buffer,
+    options?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number; saveDir?: string | null },
+  ): Promise<TorrentItem> {
     const parsed = parseTorrentBuffer(new Uint8Array(buffer));
     const infoSlice = buffer.subarray(parsed.infoStart, parsed.infoEnd);
     const infoHash = crypto.createHash('sha1').update(infoSlice).digest('hex').toLowerCase();
@@ -571,7 +587,17 @@ export class TorrentEngine {
     const settings = db.getSettings();
     const id = `tor_${crypto.randomUUID().slice(0, 12)}`;
     const now = Date.now();
-    const savePath = path.join(settings.defaultTorrentDir, sanitizeFilename(parsed.name));
+    const configuredRoots = [
+      DATA_DIR,
+      DEFAULT_DOWNLOADS_DIR,
+      settings.defaultDownloadDir,
+      settings.defaultTorrentDir,
+      ...Object.values(settings.categoryFolderMap ?? {}),
+    ];
+    const baseTorrentDir = options?.saveDir?.trim()
+      ? assertAllowedStorageDir(options.saveDir.trim(), configuredRoots)
+      : path.resolve(settings.defaultTorrentDir || path.join(DEFAULT_DOWNLOADS_DIR, 'Torrents'));
+    const savePath = path.join(baseTorrentDir, sanitizeFilename(parsed.name));
     fs.mkdirSync(savePath, { recursive: true });
 
     const files = parsed.files.map((f, idx) => ({
@@ -822,7 +848,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.10.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.11.2');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 
@@ -1400,20 +1426,11 @@ export class TorrentEngine {
       if (deleteFiles && t.savePath) {
         try {
           const settings = db.getSettings();
-          const roots = [DEFAULT_DOWNLOADS_DIR, settings.defaultDownloadDir, settings.defaultTorrentDir].filter(Boolean);
-          let allowed = false;
-          for (const root of roots) {
-            try {
-              assertInsideDirectory(root, t.savePath);
-              allowed = true;
-              break;
-            } catch {
-              // check next root
-            }
-          }
-          if (allowed && fs.existsSync(t.savePath)) fs.rmSync(t.savePath, { recursive: true, force: true });
+          const roots = [DATA_DIR, DEFAULT_DOWNLOADS_DIR, settings.defaultDownloadDir, settings.defaultTorrentDir].filter(Boolean);
+          const safeSavePath = assertAllowedStorageDir(t.savePath, roots);
+          if (fs.existsSync(safeSavePath)) fs.rmSync(safeSavePath, { recursive: true, force: true });
         } catch {
-          // Refuse to delete paths outside downloads root
+          // Refuse to delete paths outside permitted storage roots
         }
       }
     }
