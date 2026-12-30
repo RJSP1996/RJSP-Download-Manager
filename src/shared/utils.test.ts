@@ -11,8 +11,10 @@ import {
   computeOverallProgress,
   computePieceBuckets,
   detectLinkType,
+  ensureMediaExtension,
   extractDownloadLinksFromText,
   extractFilenameFromUrl,
+  extractYouTubeVideoId,
   findMatchingSitePreset,
   formatBytes,
   formatEta,
@@ -20,6 +22,7 @@ import {
   formatSpeed,
   getPreviewKind,
   getProtocolLabel,
+  isYouTubeUrl,
   matchSitePresetDomain,
   parseCustomHeadersText,
   parseMagnetUri,
@@ -430,5 +433,30 @@ test('extractArchiveFile safely unpacks ZIP (store & deflate) and TAR.GZ archive
   }
 });
 
+test('YouTube URL detection, video ID extraction, validation, and format extension helpers', () => {
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=jNQXAC9IVRw'), 'jNQXAC9IVRw');
+  assert.equal(extractYouTubeVideoId('https://youtu.be/dQw4w9WgXcQ?t=42'), 'dQw4w9WgXcQ');
+  assert.equal(extractYouTubeVideoId('https://youtube.com/shorts/abcdefghijk?feature=share'), 'abcdefghijk');
+  assert.equal(extractYouTubeVideoId('https://music.youtube.com/watch?v=12345678901&list=RD'), '12345678901');
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/live/Zy_01234567?si=abc'), 'Zy_01234567');
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/embed/abcDEF_1234'), 'abcDEF_1234');
 
+  // Rejects lookalike/spoofed hostnames and invalid video IDs
+  assert.equal(extractYouTubeVideoId('https://youtube.com.evil.com/watch?v=jNQXAC9IVRw'), null);
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=short'), null);
+  assert.equal(isYouTubeUrl('https://youtu.be/jNQXAC9IVRw'), true);
+  assert.equal(isYouTubeUrl('https://example.com/video.mp4'), false);
 
+  assert.equal(detectLinkType('https://www.youtube.com/watch?v=jNQXAC9IVRw'), 'youtube');
+  assert.equal(detectLinkType('https://youtu.be/jNQXAC9IVRw'), 'youtube');
+  assert.equal(getProtocolLabel('youtube'), 'YouTube');
+  assert.equal(validateDownloadUrl('https://www.youtube.com/watch?v=jNQXAC9IVRw').protocol, 'youtube');
+  assert.equal(validateDownloadUrl('https://www.youtube.com/watch?v=jNQXAC9IVRw').valid, true);
+  assert.equal(extractFilenameFromUrl('https://youtu.be/jNQXAC9IVRw'), 'youtube-jNQXAC9IVRw.mp4');
+
+  assert.equal(ensureMediaExtension('Me at the zoo.mp4', 'mp3'), 'Me at the zoo.mp3');
+  assert.equal(ensureMediaExtension('My Track.mp3', 'mp4'), 'My Track.mp4');
+  assert.equal(ensureMediaExtension('Clip Title', 'mp3'), 'Clip Title.mp3');
+  assert.equal(categorizeFile('Clip Title.mp3'), 'Audio');
+  assert.equal(categorizeFile('Clip Title.mp4'), 'Videos');
+});

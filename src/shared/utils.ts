@@ -53,6 +53,62 @@ export function normalizeMagnetUri(raw: string): string {
   return cleaned;
 }
 
+const YOUTUBE_HOSTNAMES = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+  'www.youtu.be',
+  'youtube-nocookie.com',
+  'www.youtube-nocookie.com',
+]);
+
+export function extractYouTubeVideoId(rawInput: string): string | null {
+  const input = rawInput.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
+  if (!input) return null;
+  try {
+    const parsed = new URL(input);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!YOUTUBE_HOSTNAMES.has(host)) return null;
+
+    let candidate: string | null = null;
+    if (host === 'youtu.be' || host === 'www.youtu.be') {
+      candidate = parsed.pathname.split('/').filter(Boolean)[0] ?? null;
+    } else {
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (parsed.pathname === '/watch' || parsed.pathname === '/watch/') {
+        candidate = parsed.searchParams.get('v');
+      } else if (
+        segments.length >= 2 &&
+        (segments[0] === 'shorts' || segments[0] === 'live' || segments[0] === 'embed' || segments[0] === 'v')
+      ) {
+        candidate = segments[1];
+      } else if (parsed.searchParams.has('v')) {
+        candidate = parsed.searchParams.get('v');
+      }
+    }
+
+    if (candidate && /^[A-Za-z0-9_-]{11}$/.test(candidate)) {
+      return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isYouTubeUrl(rawInput: string): boolean {
+  return extractYouTubeVideoId(rawInput) !== null;
+}
+
+export function ensureMediaExtension(rawFilename: string, ext: 'mp3' | 'mp4'): string {
+  const clean = sanitizeFilename(rawFilename, `youtube-video.${ext}`);
+  const withoutMediaExt = clean.replace(/\.(mp3|mp4|webm|m4a|mkv)$/i, '');
+  return sanitizeFilename(`${withoutMediaExt || 'youtube-video'}.${ext}`, `youtube-video.${ext}`);
+}
+
 export function detectLinkType(rawInput: string): LinkType {
   const input = rawInput.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
   if (!input) return 'unknown';
@@ -68,6 +124,7 @@ export function detectLinkType(rawInput: string): LinkType {
     if (protocol === 'ftps:') return 'ftps';
     if (protocol === 'http:' || protocol === 'https:') {
       if (pathname.endsWith('.torrent')) return 'torrent';
+      if (extractYouTubeVideoId(input)) return 'youtube';
       return protocol === 'https:' ? 'https' : 'http';
     }
     return 'unknown';
@@ -82,7 +139,7 @@ export function validateDownloadUrl(rawInput: string): { valid: boolean; reason?
     return { valid: false, reason: 'Enter a download URL or magnet link.', protocol: 'unknown' };
   }
   const protocol = detectLinkType(input);
-  if (protocol === 'internal-test') {
+  if (protocol === 'internal-test' || protocol === 'youtube') {
     return { valid: true, protocol };
   }
   if (protocol === 'magnet') {
@@ -97,7 +154,7 @@ export function validateDownloadUrl(rawInput: string): { valid: boolean; reason?
   }
   return {
     valid: false,
-    reason: 'Unsupported link format. Use HTTP, HTTPS, FTP, FTPS, .torrent URL, or magnet link.',
+    reason: 'Unsupported link format. Use HTTP, HTTPS, FTP, FTPS, YouTube URL, .torrent URL, or magnet link.',
     protocol: 'unknown',
   };
 }
@@ -224,6 +281,10 @@ export function sanitizeFilename(rawName: string, fallback = 'download.bin'): st
 
 export function extractFilenameFromUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
+  const ytId = extractYouTubeVideoId(trimmed);
+  if (ytId) {
+    return `youtube-${ytId}.mp4`;
+  }
   if (trimmed.toLowerCase().startsWith(INTERNAL_TEST_SCHEME)) {
     const name = trimmed.slice(INTERNAL_TEST_SCHEME.length).split('?')[0];
     return sanitizeFilename(name || 'vektor-speedtest-16mb.bin');
@@ -347,6 +408,7 @@ export function getProtocolLabel(protocol: LinkType): string {
     case 'ftps': return 'FTPS';
     case 'magnet': return 'Magnet';
     case 'torrent': return 'Torrent';
+    case 'youtube': return 'YouTube';
     case 'internal-test': return 'Local Test';
     default: return 'Unknown';
   }

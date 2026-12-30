@@ -8,6 +8,7 @@ import type {
   ScheduleRule,
   SitePreset,
   TorrentItem,
+  YouTubeFormat,
 } from '../shared/types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -31,10 +32,10 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 export const api = {
   getSnapshot: () => requestJson<AppSnapshot>('/api/snapshot'),
 
-  probeUrl: (url: string, customHeaders?: Record<string, string> | null) =>
+  probeUrl: (url: string, customHeaders?: Record<string, string> | null, youtubeFormat?: YouTubeFormat) =>
     requestJson<ProbeResult>('/api/downloads/probe', {
       method: 'POST',
-      body: JSON.stringify({ url, customHeaders }),
+      body: JSON.stringify({ url, customHeaders, youtubeFormat }),
     }),
 
   grabLinks: (payload: { sourceUrl?: string; text?: string }) =>
@@ -68,6 +69,8 @@ export const api = {
     customHeaders?: Record<string, string> | null;
     mirrorUrls?: string[];
     conflictPolicy?: FileConflictPolicy | null;
+    youtubeFormat?: YouTubeFormat | null;
+    youtubeQuality?: string | null;
   }) =>
     requestJson<DownloadItem>('/api/downloads', {
       method: 'POST',

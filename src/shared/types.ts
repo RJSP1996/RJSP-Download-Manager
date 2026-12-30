@@ -1,4 +1,6 @@
-export type LinkType = 'http' | 'https' | 'ftp' | 'ftps' | 'magnet' | 'torrent' | 'internal-test' | 'unknown';
+export type LinkType = 'http' | 'https' | 'ftp' | 'ftps' | 'magnet' | 'torrent' | 'youtube' | 'internal-test' | 'unknown';
+
+export type YouTubeFormat = 'mp4' | 'mp3';
 
 export type DownloadCategory =
   | 'Documents'
@@ -96,6 +98,8 @@ export interface DownloadItem {
   customHeaders?: Record<string, string> | null;
   mirrorUrls?: string[];
   conflictPolicy?: FileConflictPolicy | null;
+  youtubeFormat?: YouTubeFormat | null;
+  youtubeQuality?: string | null;
   segments?: DownloadSegment[];
 }
 
@@ -334,6 +338,14 @@ export interface ProbeResult {
     infoHash: string;
     name: string;
     trackers: string[];
+  };
+  youtubeInfo?: {
+    videoId: string;
+    title: string;
+    author: string;
+    durationSeconds: number;
+    thumbnailUrl: string | null;
+    availableQualities: string[];
   };
 }
 

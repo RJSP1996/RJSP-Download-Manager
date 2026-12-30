@@ -822,7 +822,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.9.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.10.0');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 

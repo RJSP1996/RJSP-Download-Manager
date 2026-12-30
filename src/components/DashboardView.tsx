@@ -6,13 +6,15 @@ import {
   Download,
   HardDrive,
   Magnet,
+  Music,
   Package,
   Pause,
   Play,
   RotateCcw,
   Upload,
+  Video,
 } from 'lucide-react';
-import type { AppSnapshot, DownloadItem, NavSection, TorrentItem } from '../shared/types';
+import type { AppSnapshot, DownloadItem, NavSection, TorrentItem, YouTubeFormat } from '../shared/types';
 import {
   computeOverallProgress,
   detectLinkType,
@@ -29,7 +31,7 @@ import { SpeedChart } from './SpeedChart';
 
 interface DashboardViewProps {
   snapshot: AppSnapshot;
-  onQuickAdd: (url: string) => Promise<void>;
+  onQuickAdd: (url: string, opts?: { youtubeFormat?: YouTubeFormat; youtubeQuality?: string }) => Promise<void>;
   onUploadTorrentFile: (file: File) => Promise<void>;
   onOpenAddModal: () => void;
   onPauseDownload: (id: string) => Promise<void>;
@@ -61,6 +63,7 @@ export function DashboardView({
   onSelectTorrent,
 }: DashboardViewProps) {
   const [quickUrl, setQuickUrl] = useState('');
+  const [youtubeFormat, setYoutubeFormat] = useState<YouTubeFormat>('mp4');
   const [submitting, setSubmitting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,7 +85,7 @@ export function DashboardView({
     }
   };
 
-  const appVersion = snapshot.runtime.appVersion || '1.9.0';
+  const appVersion = snapshot.runtime.appVersion || '1.10.0';
   const kitSizeLabel = snapshot.runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
   const detected = detectLinkType(quickUrl);
@@ -141,17 +144,17 @@ export function DashboardView({
     e.preventDefault();
     const trimmed = quickUrl.trim();
     if (!trimmed) {
-      setError('Paste an HTTP, HTTPS, FTP, FTPS, magnet, or .torrent link.');
+      setError('Paste an HTTP, HTTPS, FTP, FTPS, YouTube, magnet, or .torrent link.');
       return;
     }
     if (detected === 'unknown') {
-      setError('Unsupported link format. Use HTTP, HTTPS, FTP, FTPS, magnet, or .torrent URLs.');
+      setError('Unsupported link format. Use HTTP, HTTPS, FTP, FTPS, YouTube URL, magnet, or .torrent URLs.');
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      await onQuickAdd(trimmed);
+      await onQuickAdd(trimmed, detected === 'youtube' ? { youtubeFormat } : undefined);
       setQuickUrl('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start download.');
@@ -347,11 +350,11 @@ export function DashboardView({
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="quick-download-input" className="text-xs font-medium text-[var(--text-secondary)]">
-              Quick Download · Paste HTTP, HTTPS, FTP, FTPS, Magnet link, or drop a .torrent file
+              Quick Download · Paste HTTP, HTTPS, FTP, FTPS, YouTube URL (MP3/MP4), Magnet link, or drop a .torrent file
             </label>
             {quickUrl.trim() && (
               <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
-                Detected: {getProtocolLabel(detected)}
+                Detected: {getProtocolLabel(detected)}{detected === 'youtube' ? ` (${youtubeFormat.toUpperCase()})` : ''}
               </span>
             )}
           </div>
@@ -365,10 +368,42 @@ export function DashboardView({
                 setQuickUrl(e.target.value);
                 if (error) setError(null);
               }}
-              placeholder="https://example.com/archive.iso or magnet:?xt=urn:btih:..."
+              placeholder="https://youtube.com/watch?v=..., https://example.com/file.zip, or magnet:?..."
               className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] text-sm text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors font-mono-tabular"
             />
             <div className="flex items-center gap-2 shrink-0">
+              {detected === 'youtube' && (
+                <div
+                  role="group"
+                  aria-label="YouTube format"
+                  className="inline-flex h-9 rounded-lg bg-[var(--bg-secondary)] p-0.5 border border-[var(--border)] text-xs shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setYoutubeFormat('mp4')}
+                    className={`vk-btn px-2.5 rounded-md font-medium flex items-center gap-1 ${
+                      youtubeFormat === 'mp4'
+                        ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span>MP4</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setYoutubeFormat('mp3')}
+                    className={`vk-btn px-2.5 rounded-md font-medium flex items-center gap-1 ${
+                      youtubeFormat === 'mp3'
+                        ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    <Music className="w-3.5 h-3.5" />
+                    <span>MP3</span>
+                  </button>
+                </div>
+              )}
               <label className="vk-btn h-9 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
                 <Upload className="w-3.5 h-3.5" />
                 <span>.torrent</span>
@@ -388,7 +423,15 @@ export function DashboardView({
                 className="vk-btn h-9 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap hover:brightness-110 disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>{submitting ? 'Starting…' : detected === 'magnet' ? 'Add Torrent' : 'Download'}</span>
+                <span>
+                  {submitting
+                    ? 'Starting…'
+                    : detected === 'magnet'
+                    ? 'Add Torrent'
+                    : detected === 'youtube'
+                    ? `Download ${youtubeFormat.toUpperCase()}`
+                    : 'Download'}
+                </span>
               </button>
             </div>
           </div>

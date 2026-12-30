@@ -3,12 +3,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
-import type { DownloadCategory, DownloadItem, DownloadSegment, FileConflictPolicy, ProbeResult } from '../src/shared/types';
+import type { DownloadCategory, DownloadItem, DownloadSegment, FileConflictPolicy, ProbeResult, YouTubeFormat } from '../src/shared/types';
 import {
   buildSitePresetHeaders,
   categorizeFile,
   computeEtaSeconds,
   detectLinkType,
+  ensureMediaExtension,
   extractFilenameFromUrl,
   findMatchingSitePreset,
   INTERNAL_TEST_SCHEME,
@@ -19,6 +20,7 @@ import { extractArchiveFile, isSupportedArchive, type ExtractResult } from './ar
 import { db, DEFAULT_DOWNLOADS_DIR } from './database';
 import { downloadFtpRange, probeFtp } from './ftpClient';
 import { assertInsideDirectory, resolveSafeChildPath, validateExternalFtpUrl, validateExternalHttpUrl } from './security';
+import { downloadYouTubeMedia, probeYouTubeVideo } from './youtubeClient';
 
 interface ActiveJob {
   id: string;
@@ -149,7 +151,11 @@ export class DirectDownloadEngine {
     return Object.keys(merged).length > 0 ? merged : null;
   }
 
-  async probe(rawUrl: string, customHeaders?: Record<string, string> | null): Promise<ProbeResult> {
+  async probe(
+    rawUrl: string,
+    customHeaders?: Record<string, string> | null,
+    youtubeFormat: YouTubeFormat = 'mp4',
+  ): Promise<ProbeResult> {
     const url = rawUrl.trim();
     const protocol = detectLinkType(url);
 
@@ -192,6 +198,48 @@ export class DirectDownloadEngine {
         duplicateId: dup?.id,
         magnetInfo: { infoHash: magnet.infoHash, name: magnet.name, trackers: magnet.trackers },
       };
+    }
+
+    if (protocol === 'youtube') {
+      try {
+        const fmt: YouTubeFormat = youtubeFormat === 'mp3' ? 'mp3' : 'mp4';
+        const effectiveHeaders = this.resolveEffectiveHeaders(url, customHeaders);
+        const ytInfo = await probeYouTubeVideo(url, fmt, effectiveHeaders?.Cookie ?? null);
+        const dup = db.findDownloadByUrl(url);
+        return {
+          url,
+          protocol,
+          valid: true,
+          filename: ytInfo.filename,
+          totalBytes: ytInfo.estimatedBytes,
+          supportsResume: false,
+          mimeType: ytInfo.mimeType,
+          category: fmt === 'mp3' ? 'Audio' : 'Videos',
+          isDuplicate: Boolean(dup),
+          duplicateId: dup?.id,
+          youtubeInfo: {
+            videoId: ytInfo.videoId,
+            title: ytInfo.title,
+            author: ytInfo.author,
+            durationSeconds: ytInfo.durationSeconds,
+            thumbnailUrl: ytInfo.thumbnailUrl,
+            availableQualities: ytInfo.availableQualities,
+          },
+        };
+      } catch (err) {
+        const fallbackName = ensureMediaExtension(extractFilenameFromUrl(url), youtubeFormat === 'mp3' ? 'mp3' : 'mp4');
+        return {
+          url,
+          protocol,
+          valid: false,
+          filename: fallbackName,
+          totalBytes: 0,
+          supportsResume: false,
+          mimeType: youtubeFormat === 'mp3' ? 'audio/mpeg' : 'video/mp4',
+          category: youtubeFormat === 'mp3' ? 'Audio' : 'Videos',
+          error: err instanceof Error ? err.message : 'Unable to probe YouTube video.',
+        };
+      }
     }
 
     if (protocol === 'ftp' || protocol === 'ftps') {
@@ -237,7 +285,7 @@ export class DirectDownloadEngine {
         supportsResume: false,
         mimeType: null,
         category: 'Other',
-        error: 'Unsupported URL scheme. Use HTTP, HTTPS, FTP, FTPS, magnet, or .torrent links.',
+        error: 'Unsupported URL scheme. Use HTTP, HTTPS, FTP, FTPS, YouTube URL, magnet, or .torrent links.',
       };
     }
 
@@ -415,16 +463,25 @@ export class DirectDownloadEngine {
     customHeaders?: Record<string, string> | null;
     mirrorUrls?: string[];
     conflictPolicy?: FileConflictPolicy | null;
+    youtubeFormat?: YouTubeFormat | null;
+    youtubeQuality?: string | null;
   }): Promise<DownloadItem> {
     const url = input.url.trim();
     const protocol = detectLinkType(url);
     const settings = db.getSettings();
 
-    if (protocol !== 'http' && protocol !== 'https' && protocol !== 'internal-test' && protocol !== 'ftp' && protocol !== 'ftps') {
-      throw new Error('Only HTTP, HTTPS, FTP, FTPS, and local speed-test URLs can be sent to the Direct Engine.');
+    if (
+      protocol !== 'http' &&
+      protocol !== 'https' &&
+      protocol !== 'internal-test' &&
+      protocol !== 'ftp' &&
+      protocol !== 'ftps' &&
+      protocol !== 'youtube'
+    ) {
+      throw new Error('Only HTTP, HTTPS, FTP, FTPS, YouTube, and local speed-test URLs can be sent to the Direct Engine.');
     }
 
-    if (protocol === 'http' || protocol === 'https') {
+    if (protocol === 'http' || protocol === 'https' || protocol === 'youtube') {
       await validateExternalHttpUrl(url);
     } else if (protocol === 'ftp' || protocol === 'ftps') {
       await validateExternalFtpUrl(url);
@@ -446,9 +503,19 @@ export class DirectDownloadEngine {
 
     const cleanHeaders = this.resolveEffectiveHeaders(url, input.customHeaders) ?? {};
 
+    const youtubeFormat: YouTubeFormat | null =
+      protocol === 'youtube' ? (input.youtubeFormat === 'mp3' ? 'mp3' : 'mp4') : null;
+    const youtubeQuality: string | null =
+      protocol === 'youtube'
+        ? input.youtubeQuality?.trim() || (youtubeFormat === 'mp3' ? '320kbps' : 'best')
+        : null;
+
     const rawName = input.filename?.trim() || extractFilenameFromUrl(url);
-    const filename = sanitizeFilename(rawName);
-    const category = categorizeFile(filename);
+    const filename =
+      protocol === 'youtube' && youtubeFormat
+        ? ensureMediaExtension(rawName, youtubeFormat)
+        : sanitizeFilename(rawName);
+    const category = protocol === 'youtube' ? (youtubeFormat === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(filename);
     const destDir = resolveCategoryDir(
       settings.defaultDownloadDir,
       category,
@@ -464,8 +531,10 @@ export class DirectDownloadEngine {
       }
     }
 
-    const maxConn = settings.lowResourceMode ? Math.min(4, input.connections ?? settings.defaultConnectionsPerDownload) : (input.connections ?? settings.defaultConnectionsPerDownload);
-    const connections = Math.max(1, Math.min(16, maxConn));
+    const maxConn = settings.lowResourceMode
+      ? Math.min(4, input.connections ?? settings.defaultConnectionsPerDownload)
+      : (input.connections ?? settings.defaultConnectionsPerDownload);
+    const connections = protocol === 'youtube' ? 1 : Math.max(1, Math.min(16, maxConn));
     const existing = db.listDownloads();
 
     const id = `dl_${crypto.randomUUID().slice(0, 12)}`;
@@ -495,7 +564,7 @@ export class DirectDownloadEngine {
       checksumActual: null,
       checksumVerified: null,
       errorMessage: null,
-      mimeType: null,
+      mimeType: protocol === 'youtube' ? (youtubeFormat === 'mp3' ? 'audio/mpeg' : 'video/mp4') : null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -504,6 +573,8 @@ export class DirectDownloadEngine {
       customHeaders: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : null,
       mirrorUrls: validatedMirrors,
       conflictPolicy: input.conflictPolicy ?? null,
+      youtubeFormat,
+      youtubeQuality,
     };
 
     if (protocol === 'internal-test') {
@@ -590,6 +661,8 @@ export class DirectDownloadEngine {
         await this.runInternalTestDownload(item, job);
       } else if (item.protocol === 'ftp' || item.protocol === 'ftps') {
         await this.runFtpDownload(item, job);
+      } else if (item.protocol === 'youtube') {
+        await this.runYouTubeDownload(item, job);
       } else {
         await this.runHttpDownload(item, job);
       }
@@ -906,6 +979,104 @@ export class DirectDownloadEngine {
     if (job.aborted || job.paused) return;
 
     await this.assembleAndVerify(item, segments, job);
+  }
+
+  private async runYouTubeDownload(item: DownloadItem, job: ActiveJob): Promise<void> {
+    const format: YouTubeFormat = item.youtubeFormat === 'mp3' ? 'mp3' : 'mp4';
+    const quality = item.youtubeQuality ?? (format === 'mp3' ? '320kbps' : 'best');
+    const cookie = this.resolveEffectiveHeaders(item.url, item.customHeaders)?.Cookie ?? null;
+
+    const segments = [
+      { segmentIndex: 0, startByte: 0, endByte: -1, downloadedBytes: 0, status: 'active' as const },
+    ];
+    db.replaceSegments(item.id, segments);
+
+    const tmpDir = this.getTmpDir(item.id);
+    const partPath = this.getSegmentPartPath(item.id, 0);
+    const controller = new AbortController();
+    job.controllers.add(controller);
+    job.activeSegments.add(0);
+
+    db.updateDownload(item.id, {
+      status: 'downloading',
+      activeConnections: 1,
+      mimeType: format === 'mp3' ? 'audio/mpeg' : 'video/mp4',
+    });
+    this.onChange();
+
+    const isPlaceholderName = /^youtube-[A-Za-z0-9_-]{11}\.(mp3|mp4)$/i.test(item.filename);
+
+    try {
+      const result = await downloadYouTubeMedia({
+        url: item.url,
+        format,
+        quality,
+        cookie,
+        tmpDir,
+        outputPartPath: partPath,
+        signal: controller.signal,
+        getRateLimitBps: () => this.getEffectivePerConnectionCapBps(job),
+        onMetadata: (meta) => {
+          if (job.aborted || job.paused) return;
+          const patch: Partial<DownloadItem> = {};
+          if (meta.estimatedBytes > 0) {
+            job.totalBytes = meta.estimatedBytes;
+            patch.totalBytes = meta.estimatedBytes;
+          }
+          if (isPlaceholderName && meta.filename) {
+            const finalName = ensureMediaExtension(meta.filename, format);
+            const settings = db.getSettings();
+            const cat = format === 'mp3' ? 'Audio' : 'Videos';
+            patch.filename = finalName;
+            patch.category = cat;
+            patch.destinationDir = resolveCategoryDir(
+              settings.defaultDownloadDir,
+              cat,
+              settings.categoryFoldersEnabled,
+              settings.categoryFolderMap,
+            );
+          }
+          if (Object.keys(patch).length > 0) {
+            db.updateDownload(item.id, patch);
+            this.onChange();
+          }
+        },
+        onProgress: ({ downloadedBytes, totalBytes, speedBps, etaSeconds }) => {
+          if (job.aborted || job.paused) return;
+          job.smoothedSpeedBps = speedBps;
+          if (totalBytes > 0) job.totalBytes = totalBytes;
+          db.updateSegment(item.id, 0, downloadedBytes, 'active');
+          db.updateDownload(item.id, {
+            downloadedBytes,
+            ...(totalBytes > 0 ? { totalBytes } : {}),
+            speedBps,
+            etaSeconds,
+            activeConnections: 1,
+            status: 'downloading',
+          });
+          this.onChange();
+        },
+      });
+
+      if (job.aborted || job.paused) return;
+
+      db.updateSegment(item.id, 0, result.totalBytes, 'completed');
+      const finalPatch: Partial<DownloadItem> = {
+        totalBytes: result.totalBytes,
+        downloadedBytes: result.totalBytes,
+        mimeType: result.mimeType,
+      };
+      if (isPlaceholderName && result.filename) {
+        finalPatch.filename = ensureMediaExtension(result.filename, format);
+      }
+      db.updateDownload(item.id, finalPatch);
+
+      const dbSegs = db.getSegments(item.id);
+      await this.assembleAndVerify(item, dbSegs, job);
+    } finally {
+      job.controllers.delete(controller);
+      job.activeSegments.delete(0);
+    }
   }
 
   private async runHttpDownload(item: DownloadItem, job: ActiveJob): Promise<void> {

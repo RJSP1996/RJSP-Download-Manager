@@ -9,6 +9,7 @@ import type {
   NavSection,
   ScheduleRule,
   TorrentItem,
+  YouTubeFormat,
 } from './shared/types';
 import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
@@ -331,14 +332,21 @@ export default function App() {
     };
   }, [notify, refreshSnapshot]);
 
-  const handleQuickAdd = async (url: string) => {
+  const handleQuickAdd = async (
+    url: string,
+    opts?: { youtubeFormat?: YouTubeFormat; youtubeQuality?: string },
+  ) => {
     const proto = detectLinkType(url);
     if (proto === 'magnet') {
       await api.addMagnet(url);
       notify('Magnet link added to Torrents.', 'success');
       setActiveNav('torrents');
     } else {
-      const added = await api.addDownload({ url });
+      const added = await api.addDownload({
+        url,
+        youtubeFormat: opts?.youtubeFormat,
+        youtubeQuality: opts?.youtubeQuality,
+      });
       notify(`Started: ${added.filename}`, 'success');
     }
   };
@@ -440,7 +448,17 @@ export default function App() {
       notify(`Added torrent: ${entry.name}`, 'success');
       setActiveNav('torrents');
     } else {
-      const added = await api.addDownload({ url: entry.urlOrHash, filename: entry.name });
+      const isYt = detectLinkType(entry.urlOrHash) === 'youtube';
+      const ytFmt: YouTubeFormat | undefined = isYt
+        ? entry.name.toLowerCase().endsWith('.mp3')
+          ? 'mp3'
+          : 'mp4'
+        : undefined;
+      const added = await api.addDownload({
+        url: entry.urlOrHash,
+        filename: entry.name,
+        youtubeFormat: ytFmt,
+      });
       notify(`Re-downloading: ${added.filename}`, 'success');
       setActiveNav('downloading');
     }
@@ -571,7 +589,7 @@ export default function App() {
         return (
           <DownloadsTableView
             title={categoryFilter ? `Downloads · ${categoryFilter}` : 'All Downloads'}
-            subtitle={categoryFilter ? `Filtered by ${categoryFilter} category` : 'All direct HTTP, HTTPS, FTP, and local test transfers'}
+            subtitle={categoryFilter ? `Filtered by ${categoryFilter} category` : 'All HTTP, HTTPS, FTP, YouTube (MP3/MP4), and local test transfers'}
             items={filteredDownloads}
             density={snapshot.settings.density}
             emptyTitle="No downloads found"

@@ -34,7 +34,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.9.0';
+  return '1.10.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -430,7 +430,8 @@ async function startServer(): Promise<void> {
     const customHeaders = req.body?.customHeaders && typeof req.body.customHeaders === 'object'
       ? (req.body.customHeaders as Record<string, string>)
       : null;
-    const result = await directEngine.probe(url, customHeaders);
+    const youtubeFormat = req.body?.youtubeFormat === 'mp3' ? 'mp3' : 'mp4';
+    const result = await directEngine.probe(url, customHeaders, youtubeFormat);
     res.json(result);
   });
 
@@ -543,6 +544,8 @@ async function startServer(): Promise<void> {
           ? req.body.mirrorUrls.filter((x: unknown): x is string => typeof x === 'string')
           : [],
         conflictPolicy,
+        youtubeFormat: req.body?.youtubeFormat === 'mp3' ? 'mp3' : req.body?.youtubeFormat === 'mp4' ? 'mp4' : null,
+        youtubeQuality: typeof req.body?.youtubeQuality === 'string' ? req.body.youtubeQuality : null,
       });
       res.status(201).json(item);
     } catch (err) {

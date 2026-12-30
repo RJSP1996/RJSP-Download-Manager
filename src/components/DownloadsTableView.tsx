@@ -231,6 +231,7 @@ export function DownloadsTableView({
           className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
         >
           <option value="all">All Protocols</option>
+          <option value="youtube">YouTube</option>
           <option value="https">HTTPS</option>
           <option value="http">HTTP</option>
           <option value="ftps">FTPS</option>
@@ -458,7 +459,9 @@ export function DownloadsTableView({
                           className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 font-mono-tabular"
                           title={`${item.category} · ${getProtocolLabel(item.protocol)} · ${item.connections} connections`}
                         >
-                          {item.category} · {getProtocolLabel(item.protocol)} ·{' '}
+                          {item.category} · {getProtocolLabel(item.protocol)}
+                          {item.protocol === 'youtube' && item.youtubeFormat ? ` (${item.youtubeFormat.toUpperCase()})` : ''}
+                          {' · '}
                           {isActive ? `${item.activeConnections}/${item.connections} conns` : `${item.connections} conns`}
                           {item.speedLimitKbps && item.speedLimitKbps > 0 ? ` · Cap ${item.speedLimitKbps} KB/s` : ''}
                           {item.mirrorUrls && item.mirrorUrls.length > 0 ? ` · ${item.mirrorUrls.length} mirror${item.mirrorUrls.length > 1 ? 's' : ''}` : ''}

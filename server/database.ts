@@ -18,6 +18,7 @@ import type {
   TorrentItem,
   TorrentStatus,
   TorrentTracker,
+  YouTubeFormat,
 } from '../src/shared/types';
 
 export const DATA_DIR = path.resolve(
@@ -282,6 +283,12 @@ class VektorDatabase {
     if (!dlCols.has('conflict_policy')) {
       this.db.exec('ALTER TABLE downloads ADD COLUMN conflict_policy TEXT;');
     }
+    if (!dlCols.has('youtube_format')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_format TEXT;');
+    }
+    if (!dlCols.has('youtube_quality')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_quality TEXT;');
+    }
 
     const torCols = new Set(
       (this.db.prepare('PRAGMA table_info(torrents)').all() as Array<{ name: string }>).map((c) => c.name),
@@ -397,6 +404,8 @@ class VektorDatabase {
       customHeaders: row.custom_headers_json ? (JSON.parse(String(row.custom_headers_json)) as Record<string, string>) : null,
       mirrorUrls: row.mirror_urls_json ? (JSON.parse(String(row.mirror_urls_json)) as string[]) : [],
       conflictPolicy: row.conflict_policy ? (String(row.conflict_policy) as FileConflictPolicy) : null,
+      youtubeFormat: row.youtube_format ? (String(row.youtube_format) as YouTubeFormat) : null,
+      youtubeQuality: row.youtube_quality ? String(row.youtube_quality) : null,
     };
   }
 
@@ -446,8 +455,9 @@ class VektorDatabase {
         connections, active_connections, supports_resume, priority, queue_position,
         retries, max_retries, checksum_expected, checksum_actual, checksum_verified,
         error_message, mime_type, created_at, updated_at, completed_at, scheduled_at,
-        speed_limit_kbps, custom_headers_json, mirror_urls_json, conflict_policy
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        speed_limit_kbps, custom_headers_json, mirror_urls_json, conflict_policy,
+        youtube_format, youtube_quality
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       item.id, item.url, item.filename, item.category, item.protocol, item.destinationDir,
       item.totalBytes, item.downloadedBytes, item.speedBps, item.etaSeconds, item.status,
@@ -459,6 +469,8 @@ class VektorDatabase {
       item.customHeaders && Object.keys(item.customHeaders).length > 0 ? JSON.stringify(item.customHeaders) : null,
       item.mirrorUrls && item.mirrorUrls.length > 0 ? JSON.stringify(item.mirrorUrls) : null,
       item.conflictPolicy ?? null,
+      item.youtubeFormat ?? null,
+      item.youtubeQuality ?? null,
     );
   }
 
@@ -490,6 +502,8 @@ class VektorDatabase {
       scheduledAt: 'scheduled_at',
       speedLimitKbps: 'speed_limit_kbps',
       conflictPolicy: 'conflict_policy',
+      youtubeFormat: 'youtube_format',
+      youtubeQuality: 'youtube_quality',
     };
 
     for (const [key, col] of Object.entries(map)) {

@@ -73,7 +73,7 @@ export function SettingsView({
 
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.9.0';
+  const appVersion = runtime.appVersion || '1.10.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 

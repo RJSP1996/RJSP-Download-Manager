@@ -64,7 +64,10 @@ export function DownloadDetailDrawer({
             {item.filename}
           </h2>
           <p className="text-[11px] text-[var(--text-muted)] font-mono-tabular mt-0.5">
-            {getProtocolLabel(item.protocol)} · {item.category} · {item.status}
+            {getProtocolLabel(item.protocol)}
+            {item.protocol === 'youtube' && item.youtubeFormat ? ` (${item.youtubeFormat.toUpperCase()}${item.youtubeQuality ? ` · ${item.youtubeQuality}` : ''})` : ''}
+            {' · '}
+            {item.category} · {item.status}
           </p>
         </div>
         <button

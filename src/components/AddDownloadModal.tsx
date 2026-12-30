@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronDown, ChevronRight, Download, Globe, KeyRound, Layers, Search, Upload, X } from 'lucide-react';
-import type { FileConflictPolicy, ProbeResult, SitePreset } from '../shared/types';
+import { ChevronDown, ChevronRight, Download, Globe, KeyRound, Layers, Music, Search, Upload, Video, X } from 'lucide-react';
+import type { FileConflictPolicy, ProbeResult, SitePreset, YouTubeFormat } from '../shared/types';
 import {
   detectLinkType,
+  ensureMediaExtension,
   extractDownloadLinksFromText,
   findMatchingSitePreset,
   formatBytes,
+  formatEta,
   getProtocolLabel,
   INTERNAL_TEST_SCHEME,
   parseCustomHeadersText,
@@ -37,6 +39,8 @@ interface AddDownloadModalProps {
     customHeaders?: Record<string, string> | null;
     mirrorUrls?: string[];
     conflictPolicy?: FileConflictPolicy | null;
+    youtubeFormat?: YouTubeFormat | null;
+    youtubeQuality?: string | null;
   }) => Promise<void>;
   onAddBatch: (payload: {
     urls: string[];
@@ -74,6 +78,8 @@ export function AddDownloadModal({
   const [headersText, setHeadersText] = useState('');
   const [mirrorsText, setMirrorsText] = useState('');
   const [conflictPolicy, setConflictPolicy] = useState<'default' | FileConflictPolicy>('default');
+  const [youtubeFormat, setYoutubeFormat] = useState<YouTubeFormat>('mp4');
+  const [youtubeQuality, setYoutubeQuality] = useState<string>('best');
 
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
@@ -113,15 +119,45 @@ export function AddDownloadModal({
 
   const detected = detectLinkType(url);
 
+  const handleSelectYouTubeFormat = (nextFmt: YouTubeFormat) => {
+    setYoutubeFormat(nextFmt);
+    setYoutubeQuality(nextFmt === 'mp3' ? '320kbps' : 'best');
+    if (filename.trim()) {
+      setFilename(ensureMediaExtension(filename.trim(), nextFmt));
+    }
+    if (probe?.youtubeInfo) {
+      setProbe((prev) =>
+        prev
+          ? {
+              ...prev,
+              filename: ensureMediaExtension(prev.youtubeInfo?.title || prev.filename, nextFmt),
+              youtubeInfo: prev.youtubeInfo
+                ? {
+                    ...prev.youtubeInfo,
+                    availableQualities: nextFmt === 'mp3' ? ['320kbps', '192kbps', '128kbps'] : prev.youtubeInfo.availableQualities,
+                  }
+                : undefined,
+            }
+          : null,
+      );
+    }
+  };
+
   const handleProbe = async () => {
     if (!url.trim()) return;
     setProbing(true);
     setError(null);
     try {
       const headers = Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null;
-      const result = await api.probeUrl(url.trim(), headers);
+      const result = await api.probeUrl(url.trim(), headers, detected === 'youtube' ? youtubeFormat : undefined);
       setProbe(result);
-      if (result.filename && !filename) setFilename(result.filename);
+      if (result.filename) {
+        setFilename(
+          detected === 'youtube'
+            ? ensureMediaExtension(result.filename, youtubeFormat)
+            : filename || result.filename,
+        );
+      }
       if (!result.valid && result.error) setError(result.error);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to probe URL.');
@@ -216,6 +252,8 @@ export function AddDownloadModal({
           customHeaders: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null,
           mirrorUrls: parsedMirrors,
           conflictPolicy: conflictPolicy === 'default' ? null : conflictPolicy,
+          youtubeFormat: detected === 'youtube' ? youtubeFormat : null,
+          youtubeQuality: detected === 'youtube' ? youtubeQuality : null,
         });
       }
       setUrl('');
@@ -226,6 +264,8 @@ export function AddDownloadModal({
       setMirrorsText('');
       setSpeedLimitKbps(0);
       setConflictPolicy('default');
+      setYoutubeFormat('mp4');
+      setYoutubeQuality('best');
       setProbe(null);
       onClose();
     } catch (err) {
@@ -293,7 +333,7 @@ export function AddDownloadModal({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label htmlFor="modal-url-input" className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    URL or Magnet Link (HTTP, HTTPS, FTP/FTPS, Magnet)
+                    URL or Magnet Link (HTTP, HTTPS, FTP/FTPS, YouTube, Magnet)
                   </label>
                   {url.trim() && (
                     <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
@@ -312,7 +352,7 @@ export function AddDownloadModal({
                       setProbe(null);
                       setError(null);
                     }}
-                    placeholder="https://example.com/file.zip, ftp://..., or magnet:?xt=urn:btih:..."
+                    placeholder="https://youtube.com/watch?v=..., https://example.com/file.zip, or magnet:?..."
                     className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
                   />
                   <button
@@ -365,7 +405,27 @@ export function AddDownloadModal({
               </div>
 
               {probe && (
-                <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3 space-y-1 text-[11px] font-mono-tabular">
+                <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-3 space-y-2 text-[11px] font-mono-tabular">
+                  {probe.youtubeInfo && (
+                    <div className="flex items-center gap-3 pb-2 border-b border-[var(--border-subtle)]">
+                      {probe.youtubeInfo.thumbnailUrl && /^https:\/\//i.test(probe.youtubeInfo.thumbnailUrl) && (
+                        <img
+                          src={probe.youtubeInfo.thumbnailUrl}
+                          alt={probe.youtubeInfo.title}
+                          className="w-20 h-12 object-cover rounded border border-[var(--border-subtle)] shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-0.5 font-sans">
+                        <div className="text-xs font-semibold text-[var(--text-main)] truncate">
+                          {probe.youtubeInfo.title}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)] truncate">
+                          {probe.youtubeInfo.author}
+                          {probe.youtubeInfo.durationSeconds > 0 ? ` · ${formatEta(probe.youtubeInfo.durationSeconds)}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-[var(--text-muted)]">Detected File</span>
                     <span className="text-[var(--text-main)] truncate max-w-[260px]">{probe.filename || '—'}</span>
@@ -386,42 +446,110 @@ export function AddDownloadModal({
 
               {detected !== 'magnet' ? (
                 <>
+                  {detected === 'youtube' && (
+                    <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--accent)]/40 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-[var(--text-main)]">
+                          YouTube Output Format
+                        </span>
+                        <span className="text-[10px] font-mono-tabular text-[var(--accent)]">
+                          Saves to {youtubeFormat === 'mp3' ? 'Audio' : 'Videos'} folder
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectYouTubeFormat('mp4')}
+                            className={`vk-btn h-8 px-2.5 rounded-md border font-medium flex items-center justify-center gap-1.5 ${
+                              youtubeFormat === 'mp4'
+                                ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]'
+                                : 'border-[var(--border)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                            }`}
+                          >
+                            <Video className="w-3.5 h-3.5" />
+                            <span>MP4 Video</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectYouTubeFormat('mp3')}
+                            className={`vk-btn h-8 px-2.5 rounded-md border font-medium flex items-center justify-center gap-1.5 ${
+                              youtubeFormat === 'mp3'
+                                ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]'
+                                : 'border-[var(--border)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                            }`}
+                          >
+                            <Music className="w-3.5 h-3.5" />
+                            <span>MP3 Audio</span>
+                          </button>
+                        </div>
+                        <select
+                          aria-label="YouTube quality"
+                          value={youtubeQuality}
+                          onChange={(e) => setYoutubeQuality(e.target.value)}
+                          className="h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                        >
+                          {youtubeFormat === 'mp3' ? (
+                            <>
+                              <option value="320kbps">320 kbps MP3 (Best Audio)</option>
+                              <option value="192kbps">192 kbps MP3 (Balanced)</option>
+                              <option value="128kbps">128 kbps MP3 (Compact)</option>
+                            </>
+                          ) : (
+                            (probe?.youtubeInfo?.availableQualities?.length
+                              ? probe.youtubeInfo.availableQualities
+                              : ['best', '1080p', '720p', '480p', '360p']
+                            ).map((q) => (
+                              <option key={q} value={q}>
+                                {q === 'best' ? 'Best Available MP4' : `${q} MP4`}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <label className="space-y-1">
+                    <label className={`space-y-1 ${detected === 'youtube' ? 'sm:col-span-2' : ''}`}>
                       <span className="text-[11px] text-[var(--text-secondary)]">Save As (optional)</span>
                       <input
                         type="text"
                         value={filename}
                         onChange={(e) => setFilename(e.target.value)}
-                        placeholder="Auto-detected from URL"
+                        placeholder={detected === 'youtube' ? `Auto-detected video title (.${youtubeFormat})` : 'Auto-detected from URL'}
                         className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
                       />
                     </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-[var(--text-secondary)]">
-                        Parallel Connections ({connections})
-                      </span>
-                      <input
-                        type="range"
-                        min={1}
-                        max={16}
-                        value={connections}
-                        onChange={(e) => setConnections(Number(e.target.value))}
-                        className="w-full accent-[var(--accent)] mt-2"
-                      />
-                    </label>
+                    {detected !== 'youtube' && (
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-[var(--text-secondary)]">
+                          Parallel Connections ({connections})
+                        </span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={16}
+                          value={connections}
+                          onChange={(e) => setConnections(Number(e.target.value))}
+                          className="w-full accent-[var(--accent)] mt-2"
+                        />
+                      </label>
+                    )}
                   </div>
 
-                  <label className="space-y-1 block">
-                    <span className="text-[11px] text-[var(--text-secondary)]">Expected SHA-256 Checksum (optional)</span>
-                    <input
-                      type="text"
-                      value={checksum}
-                      onChange={(e) => setChecksum(e.target.value)}
-                      placeholder="64-character hex digest for post-download verification"
-                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
-                    />
-                  </label>
+                  {detected !== 'youtube' && (
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] text-[var(--text-secondary)]">Expected SHA-256 Checksum (optional)</span>
+                      <input
+                        type="text"
+                        value={checksum}
+                        onChange={(e) => setChecksum(e.target.value)}
+                        placeholder="64-character hex digest for post-download verification"
+                        className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                      />
+                    </label>
+                  )}
 
                   {/* Collapsible Headers, Cookies, Mirrors & Speed Cap */}
                   <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)]/50">
