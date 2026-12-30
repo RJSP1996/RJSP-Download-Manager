@@ -192,6 +192,7 @@ async function regenerateBuildKit(rebuildFrontend = true): Promise<BuildKitInfo>
 
 // SSE client registry
 const sseClients = new Set<express.Response>();
+const sseKeepAlives = new Set<NodeJS.Timeout>();
 let broadcastTimer: NodeJS.Timeout | null = null;
 let lastBroadcastTs = 0;
 
@@ -528,12 +529,15 @@ async function startServer(): Promise<void> {
         res.write(': ping\n\n');
       } catch {
         clearInterval(keepAlive);
+        sseKeepAlives.delete(keepAlive);
         sseClients.delete(res);
       }
     }, 20000);
+    sseKeepAlives.add(keepAlive);
 
     req.on('close', () => {
       clearInterval(keepAlive);
+      sseKeepAlives.delete(keepAlive);
       sseClients.delete(res);
     });
   });
@@ -1856,12 +1860,14 @@ async function startServer(): Promise<void> {
   });
 
   // Frontend serving (Vite dev middleware vs production dist/)
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(APP_ROOT, 'dist');
@@ -1871,28 +1877,106 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RJSP Download Manager v${APP_VERSION} server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
-    if (!IS_ELECTRON && isBuildKitStale()) {
-      void regenerateBuildKit(true).catch((err) => {
-        console.warn('Auto Build Kit refresh deferred:', err instanceof Error ? err.message : err);
-      });
-    }
-  });
+  const server = http.createServer(app);
+  let shuttingDown = false;
 
-  const cleanShutdown = () => {
+  const stopServices = () => {
     clearInterval(analyticsTimer);
+    if (broadcastTimer) {
+      clearTimeout(broadcastTimer);
+      broadcastTimer = null;
+    }
+    for (const timer of sseKeepAlives) {
+      clearInterval(timer);
+    }
+    sseKeepAlives.clear();
+    for (const clientRes of sseClients) {
+      try {
+        clientRes.end();
+      } catch {
+        // ignore closed stream
+      }
+    }
+    sseClients.clear();
     rssManager.stop();
     scheduler.stop();
     converterQueue.shutdown();
     directEngine.shutdown();
     torrentEngine.shutdown();
-    db.close();
-    server.close(() => process.exit(0));
+    try {
+      db.close();
+    } catch {
+      // ignore if already closed
+    }
+  };
+
+  const cleanShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    stopServices();
+    if (viteServer) {
+      void viteServer.close().catch(() => {});
+    }
+    const forceExit = setTimeout(() => process.exit(0), 400);
+    forceExit.unref();
+    try {
+      server.close(() => {
+        clearTimeout(forceExit);
+        process.exit(0);
+      });
+      server.closeAllConnections?.();
+    } catch {
+      process.exit(0);
+    }
   };
 
   process.on('SIGINT', cleanShutdown);
   process.on('SIGTERM', cleanShutdown);
+
+  const maxListenRetries = 8;
+  await new Promise<void>((resolve, reject) => {
+    let attempts = 0;
+
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EADDRINUSE' && attempts < maxListenRetries && !shuttingDown) {
+        attempts += 1;
+        console.warn(`Port ${PORT} is busy, retrying bind (${attempts}/${maxListenRetries})...`);
+        setTimeout(() => {
+          if (!shuttingDown) {
+            server.listen(PORT, '0.0.0.0');
+          }
+        }, 350);
+        return;
+      }
+      server.off('listening', onListening);
+      reject(err);
+    };
+
+    const onListening = () => {
+      server.off('error', onError);
+      server.on('error', (err) => {
+        console.error('HTTP server error:', err);
+      });
+      console.log(`RJSP Download Manager v${APP_VERSION} server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
+      if (!IS_ELECTRON && isBuildKitStale()) {
+        void regenerateBuildKit(true).catch((err) => {
+          console.warn('Auto Build Kit refresh deferred:', err instanceof Error ? err.message : err);
+        });
+      }
+      resolve();
+    };
+
+    server.on('error', onError);
+    server.once('listening', onListening);
+    server.listen(PORT, '0.0.0.0');
+  }).catch((err) => {
+    console.error(`Failed to bind server on 0.0.0.0:${PORT}:`, err instanceof Error ? err.message : err);
+    stopServices();
+    if (viteServer) {
+      void viteServer.close().catch(() => {});
+    }
+    process.exit(1);
+  });
 }
 
 void startServer();
