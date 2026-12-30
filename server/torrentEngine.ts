@@ -43,7 +43,7 @@ export class TorrentEngine {
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK1900-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1130-'), crypto.randomBytes(12)]);
     fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
     this.startIncomingListener();
     this.restoreActiveSessions();

@@ -467,7 +467,7 @@ async function startServer(): Promise<void> {
           const client = validated.protocol === 'https:' ? https : http;
           const request = client.get(
             validated,
-            { timeout: 10000, headers: { 'User-Agent': 'RJSPDownloadManager/1.5' } },
+            { timeout: 10000, headers: { 'User-Agent': `RJSPDownloadManager/${APP_VERSION}` } },
             (resp) => {
               if ((resp.statusCode ?? 0) >= 400) {
                 resp.resume();
