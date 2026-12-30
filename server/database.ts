@@ -473,6 +473,15 @@ class VektorDatabase {
     if (!dlCols.has('youtube_quality')) {
       this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_quality TEXT;');
     }
+    if (!dlCols.has('youtube_subtitles')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_subtitles INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!dlCols.has('youtube_subtitle_lang')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_subtitle_lang TEXT;');
+    }
+    if (!dlCols.has('youtube_subtitle_format')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_subtitle_format TEXT;');
+    }
 
     const torCols = new Set(
       (this.db.prepare('PRAGMA table_info(torrents)').all() as Array<{ name: string }>).map((c) => c.name),
@@ -590,6 +599,9 @@ class VektorDatabase {
       conflictPolicy: row.conflict_policy ? (String(row.conflict_policy) as FileConflictPolicy) : null,
       youtubeFormat: row.youtube_format ? (String(row.youtube_format) as YouTubeFormat) : null,
       youtubeQuality: row.youtube_quality ? String(row.youtube_quality) : null,
+      youtubeSubtitles: Boolean(row.youtube_subtitles),
+      youtubeSubtitleLang: row.youtube_subtitle_lang ? String(row.youtube_subtitle_lang) : null,
+      youtubeSubtitleFormat: row.youtube_subtitle_format === 'vtt' ? 'vtt' : row.youtube_subtitle_format === 'srt' ? 'srt' : null,
     };
   }
 
@@ -640,8 +652,8 @@ class VektorDatabase {
         retries, max_retries, checksum_expected, checksum_actual, checksum_verified,
         error_message, mime_type, created_at, updated_at, completed_at, scheduled_at,
         speed_limit_kbps, custom_headers_json, mirror_urls_json, conflict_policy,
-        youtube_format, youtube_quality
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        youtube_format, youtube_quality, youtube_subtitles, youtube_subtitle_lang, youtube_subtitle_format
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       item.id, item.url, item.filename, item.category, item.protocol, item.destinationDir,
       item.totalBytes, item.downloadedBytes, item.speedBps, item.etaSeconds, item.status,
@@ -655,6 +667,9 @@ class VektorDatabase {
       item.conflictPolicy ?? null,
       item.youtubeFormat ?? null,
       item.youtubeQuality ?? null,
+      item.youtubeSubtitles ? 1 : 0,
+      item.youtubeSubtitleLang ?? null,
+      item.youtubeSubtitleFormat ?? null,
     );
   }
 
@@ -688,6 +703,9 @@ class VektorDatabase {
       conflictPolicy: 'conflict_policy',
       youtubeFormat: 'youtube_format',
       youtubeQuality: 'youtube_quality',
+      youtubeSubtitles: 'youtube_subtitles',
+      youtubeSubtitleLang: 'youtube_subtitle_lang',
+      youtubeSubtitleFormat: 'youtube_subtitle_format',
     };
 
     for (const [key, col] of Object.entries(map)) {

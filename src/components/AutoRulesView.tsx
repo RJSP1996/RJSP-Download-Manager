@@ -183,7 +183,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
             onClick={() => applyPreset('youtube-mp3')}
             className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
           >
-            <Sparkles className="w-3 h-3 text-[var(--accent)]" />
+            <Sparkles className="w-3 h-3 text-[var(--text-muted)]" />
             YouTube → MP3
           </button>
           <button
@@ -191,7 +191,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
             onClick={() => applyPreset('archives')}
             className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
           >
-            <Sparkles className="w-3 h-3 text-amber-400" />
+            <Sparkles className="w-3 h-3 text-[var(--text-muted)]" />
             Auto-Extract Archives
           </button>
           <button
@@ -199,7 +199,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
             onClick={() => applyPreset('isos')}
             className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
           >
-            <Sparkles className="w-3 h-3 text-emerald-400" />
+            <Sparkles className="w-3 h-3 text-[var(--text-muted)]" />
             High-Speed ISOs
           </button>
         </div>
@@ -357,7 +357,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
           <button
             type="submit"
             disabled={saving}
-            className="vk-btn h-8 px-3.5 rounded-md bg-[var(--accent)] text-slate-950 font-semibold text-xs flex items-center gap-1.5 disabled:opacity-60"
+            className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1.5 hover:brightness-110 disabled:opacity-60"
           >
             <Plus className="w-3.5 h-3.5" />
             {editingId ? 'Save Changes' : 'Add Rule'}
@@ -371,7 +371,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
         className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 space-y-2.5"
       >
         <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-main)]">
-          <FlaskConical className="w-4 h-4 text-sky-400" />
+          <FlaskConical className="w-4 h-4 text-[var(--accent)]" />
           <span>Rule Tester</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
@@ -401,7 +401,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
         {testResult.tested && (
           <div className="text-xs pt-0.5">
             {testResult.matched ? (
-              <span className="text-emerald-400 flex items-center gap-1.5">
+              <span className="text-[var(--success)] flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 Matched rule: <strong className="text-[var(--text-main)]">{testResult.matched.name}</strong> ({testResult.matched.matchType}: <code className="font-mono-tabular">{testResult.matched.pattern}</code>)
               </span>
@@ -450,9 +450,9 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
                     {rule.connections > 0 && <span>{rule.connections} conns</span>}
                     {rule.speedLimitKbps > 0 && <span>Limit {rule.speedLimitKbps} KB/s</span>}
                     <span>Priority {rule.priority}</span>
-                    {rule.autoExtract && <span className="text-amber-400">Auto-extract</span>}
+                    {rule.autoExtract && <span className="text-[var(--warning)]">Auto-extract</span>}
                     {rule.autoConvertFormat && (
-                      <span className="text-sky-400">Convert → {rule.autoConvertFormat.toUpperCase()}</span>
+                      <span className="text-[var(--accent)]">Convert → {rule.autoConvertFormat.toUpperCase()}</span>
                     )}
                     {rule.startPaused && <span>Starts paused</span>}
                   </div>
@@ -481,7 +481,7 @@ export function AutoRulesView({ rules, onSaveRule, onDeleteRule, onTestRule, onN
                     type="button"
                     onClick={() => void onDeleteRule(rule.id)}
                     aria-label="Delete rule"
-                    className="vk-btn h-7 w-7 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] flex items-center justify-center text-rose-400 hover:bg-rose-500/10"
+                    className="vk-btn h-7 w-7 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--error)] hover:bg-[var(--error)]/10"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

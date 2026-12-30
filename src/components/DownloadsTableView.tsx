@@ -4,13 +4,17 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  ChevronsDown,
+  ChevronsUp,
   Copy,
   Download,
   ExternalLink,
   Eye,
   FolderOpen,
+  Gauge,
   GripVertical,
   Pause,
+  PencilLine,
   Play,
   RotateCcw,
   Search,
@@ -30,6 +34,7 @@ import {
   getProtocolLabel,
   sortDownloads,
 } from '../shared/utils';
+import { BatchRenameModal } from './BatchRenameModal';
 
 interface DownloadsTableViewProps {
   title: string;
@@ -48,6 +53,9 @@ interface DownloadsTableViewProps {
   onBulkAction: (ids: string[], action: 'pause' | 'resume' | 'cancel' | 'restart' | 'remove') => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
   onReorderQueue?: (id: string, target: 'up' | 'down' | number) => Promise<void>;
+  onSetSpeedLimit?: (id: string, speedLimitKbps: number) => Promise<void>;
+  onBatchRename?: (payload: { items: Array<{ id: string; filename: string }>; organizeByCategory: boolean }) => Promise<void>;
+  onQuickAddUrl?: (url: string) => Promise<void>;
   onCopy?: (text: string, label: string) => void;
   onPreview?: (item: DownloadItem) => void;
   defaultQueueOrder?: boolean;
@@ -82,6 +90,9 @@ export function DownloadsTableView({
   onBulkAction,
   onRevealFolder,
   onReorderQueue,
+  onSetSpeedLimit,
+  onBatchRename,
+  onQuickAddUrl,
   onCopy,
   onPreview,
   defaultQueueOrder = false,
@@ -96,9 +107,14 @@ export function DownloadsTableView({
   const [protocolFilter, setProtocolFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
 
-  // Drag-and-drop queue priority state
+  // Drag-and-drop queue priority & external URL drop state
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [urlDragOver, setUrlDragOver] = useState(false);
+
+  // Batch rename modal & inline speed cap popover
+  const [renameItems, setRenameItems] = useState<DownloadItem[]>([]);
+  const [speedCapOpenId, setSpeedCapOpenId] = useState<string | null>(null);
 
   const hasActiveFilters =
     filterQuery.trim() !== '' ||
@@ -291,6 +307,15 @@ export function DownloadsTableView({
             >
               <RotateCcw className="w-3 h-3" /> Restart
             </button>
+            {onBatchRename && (
+              <button
+                type="button"
+                onClick={() => setRenameItems(sorted.filter((s) => selectedIds.has(s.id)))}
+                className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1"
+              >
+                <PencilLine className="w-3 h-3 text-[var(--accent)]" /> Rename / Organize
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -305,8 +330,29 @@ export function DownloadsTableView({
         </div>
       )}
 
-      {/* Table */}
-      <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+      {/* Table (also accepts dropped HTTP/FTP/YouTube/magnet URLs) */}
+      <div
+        onDragOver={(e) => {
+          if (draggedId || !onQuickAddUrl) return;
+          if (e.dataTransfer.types.includes('text/uri-list') || e.dataTransfer.types.includes('text/plain')) {
+            e.preventDefault();
+            if (!urlDragOver) setUrlDragOver(true);
+          }
+        }}
+        onDragLeave={() => setUrlDragOver(false)}
+        onDrop={(e) => {
+          setUrlDragOver(false);
+          if (draggedId || !onQuickAddUrl) return;
+          const droppedUrl = (e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain')).trim();
+          if (droppedUrl && /^(https?|ftps?):\/\/|^magnet:\?/i.test(droppedUrl)) {
+            e.preventDefault();
+            void onQuickAddUrl(droppedUrl.split(/\r?\n/)[0].trim());
+          }
+        }}
+        className={`rounded-xl bg-[var(--bg-card)] border overflow-hidden transition-colors ${
+          urlDragOver ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/25' : 'border-[var(--border-subtle)]'
+        }`}
+      >
         {sorted.length === 0 ? (
           <div className="px-6 py-14 text-center space-y-2.5">
             <p className="text-sm font-medium text-[var(--text-main)]">
@@ -595,9 +641,18 @@ export function DownloadsTableView({
                             <>
                               <button
                                 type="button"
+                                onClick={() => void onReorderQueue(item.id, 1)}
+                                aria-label={`Move ${item.filename} to top of queue`}
+                                title="Move to top"
+                                className="vk-btn w-6 h-7 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                              >
+                                <ChevronsUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => void onReorderQueue(item.id, 'up')}
                                 aria-label={`Move ${item.filename} up in queue`}
-                                title="Move queue priority up"
+                                title="Move priority up"
                                 className="vk-btn w-6 h-7 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
                               >
                                 <ArrowUp className="w-3 h-3" />
@@ -606,12 +661,72 @@ export function DownloadsTableView({
                                 type="button"
                                 onClick={() => void onReorderQueue(item.id, 'down')}
                                 aria-label={`Move ${item.filename} down in queue`}
-                                title="Move queue priority down"
+                                title="Move priority down"
                                 className="vk-btn w-6 h-7 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
                               >
                                 <ArrowDown className="w-3 h-3" />
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => void onReorderQueue(item.id, 9999)}
+                                aria-label={`Move ${item.filename} to bottom of queue`}
+                                title="Move to bottom"
+                                className="vk-btn w-6 h-7 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                              >
+                                <ChevronsDown className="w-3 h-3" />
+                              </button>
                             </>
+                          )}
+                          {onSetSpeedLimit && item.status !== 'completed' && item.status !== 'cancelled' && (
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => setSpeedCapOpenId((prev) => (prev === item.id ? null : item.id))}
+                                aria-label={`Set speed cap for ${item.filename}`}
+                                title={item.speedLimitKbps ? `Speed cap: ${item.speedLimitKbps} KB/s` : 'Set per-item speed cap'}
+                                className={`vk-btn w-7 h-7 rounded-md flex items-center justify-center hover:bg-[var(--bg-hover)] ${
+                                  item.speedLimitKbps ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                                }`}
+                              >
+                                <Gauge className="w-3.5 h-3.5" />
+                              </button>
+                              {speedCapOpenId === item.id && (
+                                <div className="absolute right-0 top-8 z-30 w-36 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] shadow-xl p-1 text-[11px] font-mono-tabular">
+                                  {[
+                                    { label: 'Unlimited', kbps: 0 },
+                                    { label: '256 KB/s', kbps: 256 },
+                                    { label: '1 MB/s', kbps: 1024 },
+                                    { label: '5 MB/s', kbps: 5120 },
+                                    { label: '10 MB/s', kbps: 10240 },
+                                  ].map((opt) => (
+                                    <button
+                                      key={opt.kbps}
+                                      type="button"
+                                      onClick={() => {
+                                        void onSetSpeedLimit(item.id, opt.kbps);
+                                        setSpeedCapOpenId(null);
+                                      }}
+                                      className={`w-full text-left px-2 py-1 rounded hover:bg-[var(--bg-hover)] ${
+                                        (item.speedLimitKbps ?? 0) === opt.kbps ? 'text-[var(--accent)] font-semibold' : 'text-[var(--text-main)]'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {onBatchRename && (
+                            <button
+                              type="button"
+                              onClick={() => setRenameItems([item])}
+                              aria-label={`Rename ${item.filename}`}
+                              title="Rename / Organize"
+                              className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                            >
+                              <PencilLine className="w-3.5 h-3.5" />
+                            </button>
                           )}
                           {onCopy && (
                             <button
@@ -652,6 +767,18 @@ export function DownloadsTableView({
           </div>
         )}
       </div>
+
+      {onBatchRename && (
+        <BatchRenameModal
+          open={renameItems.length > 0}
+          items={renameItems}
+          onClose={() => setRenameItems([])}
+          onApply={async (payload) => {
+            await onBatchRename(payload);
+            setSelectedIds(new Set());
+          }}
+        />
+      )}
     </div>
   );
 }

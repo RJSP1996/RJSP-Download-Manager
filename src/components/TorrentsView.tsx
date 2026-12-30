@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   ArrowUpDown,
   CheckCircle2,
   Copy,
@@ -8,6 +10,7 @@ import {
   FolderOpen,
   Gauge,
   Globe,
+  HeartPulse,
   Info,
   Magnet,
   Pause,
@@ -20,11 +23,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { FilePriority, SpeedSample, TorrentItem } from '../shared/types';
+import type { FilePriority, SpeedSample, TorrentHealthLabel, TorrentItem } from '../shared/types';
 import {
   buildMagnetUri,
   computeOverallProgress,
   computePieceBuckets,
+  computeTorrentHealth,
   formatBytes,
   formatEta,
   formatRatio,
@@ -91,6 +95,29 @@ const DEFAULT_CREATE_TRACKERS = [
   'udp://open.stealth.si:80/announce',
   'udp://tracker.torrent.eu.org:451/announce',
 ].join('\n');
+
+const HEALTH_META: Record<TorrentHealthLabel, { label: string; badgeClass: string }> = {
+  healthy: {
+    label: 'Healthy',
+    badgeClass: 'bg-[var(--success)]/12 text-[var(--success)] border-[var(--success)]/30',
+  },
+  fair: {
+    label: 'Fair',
+    badgeClass: 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30',
+  },
+  weak: {
+    label: 'Weak',
+    badgeClass: 'bg-[var(--warning)]/12 text-[var(--warning)] border-[var(--warning)]/30',
+  },
+  stalled: {
+    label: 'Stalled',
+    badgeClass: 'bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/40',
+  },
+  error: {
+    label: 'Error',
+    badgeClass: 'bg-[var(--error)]/12 text-[var(--error)] border-[var(--error)]/35',
+  },
+};
 
 export function TorrentsView({
   title,
@@ -338,13 +365,75 @@ export function TorrentsView({
     }
   };
 
-  const inspectorTabs: Array<{ id: InspectorTab; label: string; color: string; border: string }> = [
-    { id: 'general', label: 'General', color: 'text-sky-400', border: 'border-sky-400' },
-    { id: 'files', label: `Files (${selected?.files.length ?? 0})`, color: 'text-orange-400', border: 'border-orange-400' },
-    { id: 'peers', label: `Peers (${selected?.peerList.length ?? 0})`, color: 'text-teal-400', border: 'border-teal-400' },
-    { id: 'trackers', label: `Trackers (${selected?.trackers.length ?? 0})`, color: 'text-lime-400', border: 'border-lime-400' },
-    { id: 'pieces', label: 'Pieces', color: 'text-amber-400', border: 'border-amber-400' },
-    { id: 'speed', label: 'Speed Graph', color: 'text-rose-400', border: 'border-rose-400' },
+  const selectedHealth = useMemo(
+    () => (selected ? computeTorrentHealth(selected) : null),
+    [selected],
+  );
+
+  const peerDiagnostics = useMemo(() => {
+    if (!selected) {
+      return {
+        total: 0,
+        ipv6: 0,
+        unchoked: 0,
+        encrypted: 0,
+        topClient: '—',
+        avgDownBps: 0,
+      };
+    }
+    const list = selected.peerList;
+    const total = list.length;
+    let ipv6 = 0;
+    let unchoked = 0;
+    let encrypted = 0;
+    let downSum = 0;
+    const clientCounts = new Map<string, number>();
+    for (const p of list) {
+      if (p.address.includes(':')) ipv6++;
+      const flags = p.flags || '';
+      if (flags.includes('D') || flags.includes('U') || p.downSpeedBps > 0 || p.upSpeedBps > 0) unchoked++;
+      if (flags.includes('E') || flags.includes('e')) encrypted++;
+      downSum += p.downSpeedBps || 0;
+      const clientName = (p.client || 'Unknown').trim() || 'Unknown';
+      clientCounts.set(clientName, (clientCounts.get(clientName) ?? 0) + 1);
+    }
+    let topClient = '—';
+    let topCount = 0;
+    for (const [name, count] of clientCounts.entries()) {
+      if (count > topCount) {
+        topCount = count;
+        topClient = name;
+      }
+    }
+    return {
+      total,
+      ipv6,
+      unchoked,
+      encrypted,
+      topClient,
+      avgDownBps: total > 0 ? Math.round(downSum / total) : 0,
+    };
+  }, [selected]);
+
+  const trackerDiagnostics = useMemo(() => {
+    const counts = { working: 0, updating: 0, idle: 0, error: 0 };
+    if (!selected) return counts;
+    for (const tr of selected.trackers) {
+      if (tr.status === 'working') counts.working++;
+      else if (tr.status === 'updating') counts.updating++;
+      else if (tr.status === 'error') counts.error++;
+      else counts.idle++;
+    }
+    return counts;
+  }, [selected]);
+
+  const inspectorTabs: Array<{ id: InspectorTab; label: string }> = [
+    { id: 'general', label: 'General' },
+    { id: 'files', label: `Files (${selected?.files.length ?? 0})` },
+    { id: 'peers', label: `Peers (${selected?.peerList.length ?? 0})` },
+    { id: 'trackers', label: `Trackers (${selected?.trackers.length ?? 0})` },
+    { id: 'pieces', label: 'Pieces' },
+    { id: 'speed', label: 'Speed Graph' },
   ];
 
   return (
@@ -554,6 +643,7 @@ export function TorrentsView({
                       Name <ArrowUpDown className="w-3 h-3" />
                     </button>
                   </th>
+                  <th className="px-2 py-2.5 w-24 whitespace-nowrap">Health</th>
                   <th className="px-2 py-2.5 w-24 whitespace-nowrap">
                     <button type="button" onClick={() => toggleSort('size')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
                       Size <ArrowUpDown className="w-3 h-3" />
@@ -588,6 +678,8 @@ export function TorrentsView({
                 {filteredTorrents.map((t) => {
                   const pct = computeOverallProgress(t.downloadedBytes, t.totalBytes);
                   const isSel = selected?.id === t.id;
+                  const health = computeTorrentHealth(t);
+                  const hMeta = HEALTH_META[health.label];
                   return (
                     <tr
                       key={t.id}
@@ -604,6 +696,15 @@ export function TorrentsView({
                         >
                           {t.status} · {t.trackerStatus}
                         </div>
+                      </td>
+                      <td className="px-2 py-3 whitespace-nowrap">
+                        <span
+                          title={health.reason}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium font-mono-tabular ${hMeta.badgeClass}`}
+                        >
+                          <span>{hMeta.label}</span>
+                          <span className="opacity-75">{health.score}</span>
+                        </span>
                       </td>
                       <td className="px-2 py-3 font-mono-tabular text-[var(--text-secondary)] whitespace-nowrap">
                         {t.totalBytes > 0 ? formatBytes(t.totalBytes) : '—'}
@@ -735,8 +836,8 @@ export function TorrentsView({
                   onClick={() => setTab(item.id)}
                   className={`vk-btn px-3 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors ${
                     isSelected
-                      ? `${item.border} ${item.color} font-semibold`
-                      : `${item.color} opacity-75 hover:opacity-100 border-transparent`
+                      ? 'border-[var(--accent)] text-[var(--accent)] font-semibold'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-main)]'
                   }`}
                 >
                   {item.label}
@@ -747,6 +848,76 @@ export function TorrentsView({
 
           <div className="p-4 text-xs">
             {tab === 'general' && (
+              <div className="space-y-4">
+                {selectedHealth && (
+                  <div
+                    className={`rounded-lg border px-3 py-2.5 flex flex-wrap items-center justify-between gap-3 ${
+                      selectedHealth.label === 'error'
+                        ? 'bg-[var(--error)]/10 border-[var(--error)]/30'
+                        : selectedHealth.label === 'stalled' || selectedHealth.label === 'weak'
+                        ? 'bg-[var(--warning)]/10 border-[var(--warning)]/30'
+                        : 'bg-[var(--bg-secondary)] border-[var(--border-subtle)]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex items-center gap-2.5">
+                      {selectedHealth.label === 'error' || selectedHealth.label === 'stalled' || selectedHealth.label === 'weak' ? (
+                        <AlertTriangle className={`w-4 h-4 shrink-0 ${selectedHealth.label === 'error' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`} />
+                      ) : (
+                        <HeartPulse className="w-4 h-4 shrink-0 text-[var(--success)]" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-[var(--text-main)]">
+                            Swarm Health: {HEALTH_META[selectedHealth.label].label} ({selectedHealth.score}/100)
+                          </span>
+                          <span className="text-[10px] font-mono-tabular text-[var(--text-muted)]">
+                            {selectedHealth.workingTrackers} working · {selectedHealth.errorTrackers} error tracker{selectedHealth.errorTrackers === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[var(--text-secondary)] truncate">{selectedHealth.reason}</p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void onAnnounce(selected.id)}
+                        className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-main)] inline-flex items-center gap-1"
+                      >
+                        <RefreshCw className="w-3 h-3 text-[var(--accent)]" />
+                        <span>Re-announce All</span>
+                      </button>
+                      {onRecheck && (
+                        <button
+                          type="button"
+                          disabled={recheckingId === selected.id}
+                          onClick={() => void handleRecheck(selected.id)}
+                          className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-main)] inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <ShieldCheck className="w-3 h-3 text-[var(--accent)]" />
+                          <span>{recheckingId === selected.id ? 'Checking…' : 'Force Recheck'}</span>
+                        </button>
+                      )}
+                      {selected.status === 'paused' && (
+                        <button
+                          type="button"
+                          onClick={() => void onResume(selected.id)}
+                          className="vk-btn h-7 px-2.5 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] text-[11px] font-semibold inline-flex items-center gap-1 hover:brightness-110"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Resume</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => copyText(getMagnetFor(selected), 'Magnet link')}
+                        className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-main)] inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3 text-[var(--text-secondary)]" />
+                        <span>Copy Magnet</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <dl className="space-y-2.5">
                   <div>
@@ -944,6 +1115,7 @@ export function TorrentsView({
                   </button>
                 </div>
               </div>
+              </div>
             )}
 
             {tab === 'files' && (
@@ -990,7 +1162,48 @@ export function TorrentsView({
             )}
 
             {tab === 'peers' && (
-              selected.peerList.length === 0 ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                  <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-2">
+                    <div className="text-[10px] text-[var(--text-muted)]">Total / IPv6</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-[var(--text-main)] mt-0.5">
+                      {peerDiagnostics.total} <span className="text-[var(--text-muted)] font-normal">/ {peerDiagnostics.ipv6}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-2">
+                    <div className="text-[10px] text-[var(--text-muted)]">Seeds / Leechers</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-[var(--text-main)] mt-0.5">
+                      {selected.seeds} <span className="text-[var(--text-muted)] font-normal">/ {selected.peers}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-2">
+                    <div className="text-[10px] text-[var(--text-muted)]">Trackers OK / Err</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-[var(--text-main)] mt-0.5">
+                      <span className="text-[var(--success)]">{trackerDiagnostics.working}</span>
+                      <span className="text-[var(--text-muted)] font-normal"> / </span>
+                      <span className={trackerDiagnostics.error > 0 ? 'text-[var(--error)]' : 'text-[var(--text-secondary)]'}>{trackerDiagnostics.error}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-2">
+                    <div className="text-[10px] text-[var(--text-muted)]">Active / Encrypted</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-[var(--text-main)] mt-0.5">
+                      {peerDiagnostics.unchoked} <span className="text-[var(--text-muted)] font-normal">/ {peerDiagnostics.encrypted}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-2">
+                    <div className="text-[10px] text-[var(--text-muted)]">Avg Peer Down</div>
+                    <div className="font-mono-tabular text-xs font-semibold text-[var(--accent)] mt-0.5">
+                      {peerDiagnostics.avgDownBps > 0 ? formatSpeed(peerDiagnostics.avgDownBps) : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2.5 py-2 min-w-0">
+                    <div className="text-[10px] text-[var(--text-muted)]">Top Client</div>
+                    <div className="text-xs font-semibold text-[var(--text-main)] mt-0.5 truncate" title={peerDiagnostics.topClient}>
+                      {peerDiagnostics.topClient}
+                    </div>
+                  </div>
+                </div>
+              {selected.peerList.length === 0 ? (
                 <div className="py-4 text-[var(--text-secondary)] space-y-1">
                   <p className="font-medium text-[var(--text-main)]">No active peer connections yet</p>
                   <p className="text-[11px] text-[var(--text-muted)]">
@@ -1039,11 +1252,34 @@ export function TorrentsView({
                     </tbody>
                   </table>
                 </div>
-              )
+              )}
+              </div>
             )}
 
             {tab === 'trackers' && (
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-3 py-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-3 font-mono-tabular">
+                    <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+                      <Activity className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      <span>Trackers:</span>
+                    </span>
+                    <span className="text-[var(--success)]">{trackerDiagnostics.working} working</span>
+                    <span className="text-[var(--accent)]">{trackerDiagnostics.updating} updating</span>
+                    <span className="text-[var(--text-muted)]">{trackerDiagnostics.idle} idle</span>
+                    <span className={trackerDiagnostics.error > 0 ? 'text-[var(--error)] font-medium' : 'text-[var(--text-muted)]'}>
+                      {trackerDiagnostics.error} error
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onAnnounce(selected.id)}
+                    className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-card)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3 text-[var(--accent)]" />
+                    <span>Re-announce All</span>
+                  </button>
+                </div>
                 <form onSubmit={(e) => void handleAddTracker(e)} className="flex gap-2">
                   <input
                     type="text"

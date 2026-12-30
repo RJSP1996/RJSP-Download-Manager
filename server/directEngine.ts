@@ -18,6 +18,7 @@ import {
   matchAutoRule,
   parseMagnetUri,
   sanitizeFilename,
+  smoothSpeedBps,
 } from '../src/shared/utils';
 import { extractArchiveFile, isSupportedArchive, type ExtractResult } from './archiveExtractor';
 import { DATA_DIR, db, DEFAULT_DOWNLOADS_DIR } from './database';
@@ -595,6 +596,9 @@ export class DirectDownloadEngine {
     conflictPolicy?: FileConflictPolicy | null;
     youtubeFormat?: YouTubeFormat | null;
     youtubeQuality?: string | null;
+    youtubeSubtitles?: boolean;
+    youtubeSubtitleLang?: string | null;
+    youtubeSubtitleFormat?: 'srt' | 'vtt' | null;
   }): Promise<DownloadItem> {
     const url = input.url.trim();
     const protocol = detectLinkType(url);
@@ -639,6 +643,13 @@ export class DirectDownloadEngine {
       protocol === 'youtube'
         ? input.youtubeQuality?.trim() || (youtubeFormat === 'mp3' ? '320kbps' : 'best')
         : null;
+    const youtubeSubtitles = protocol === 'youtube' && youtubeFormat !== 'mp3' ? Boolean(input.youtubeSubtitles) : false;
+    const youtubeSubtitleLang = youtubeSubtitles
+      ? (input.youtubeSubtitleLang?.trim() || 'en')
+      : null;
+    const youtubeSubtitleFormat: 'srt' | 'vtt' | null = youtubeSubtitles
+      ? (input.youtubeSubtitleFormat === 'vtt' ? 'vtt' : 'srt')
+      : null;
 
     const rawName = input.filename?.trim() || extractFilenameFromUrl(url);
     const filename =
@@ -740,6 +751,9 @@ export class DirectDownloadEngine {
       conflictPolicy: input.conflictPolicy ?? null,
       youtubeFormat,
       youtubeQuality,
+      youtubeSubtitles,
+      youtubeSubtitleLang,
+      youtubeSubtitleFormat,
     };
 
     if (protocol === 'internal-test') {
@@ -913,7 +927,7 @@ export class DirectDownloadEngine {
       const now = Date.now();
       const dtSec = Math.max(0.1, (now - job.lastTickTs) / 1000);
       const instant = job.bytesSinceLastTick / dtSec;
-      job.smoothedSpeedBps = job.smoothedSpeedBps === 0 ? instant : job.smoothedSpeedBps * 0.65 + instant * 0.35;
+      job.smoothedSpeedBps = smoothSpeedBps(job.smoothedSpeedBps, instant, 0.25);
       job.bytesSinceLastTick = 0;
       job.lastTickTs = now;
 
@@ -1182,6 +1196,11 @@ export class DirectDownloadEngine {
         format,
         quality,
         cookie,
+        subtitles: Boolean(item.youtubeSubtitles),
+        subtitleLang: item.youtubeSubtitleLang ?? 'en',
+        subtitleFormat: item.youtubeSubtitleFormat === 'vtt' ? 'vtt' : 'srt',
+        subtitleDestDir: item.destinationDir,
+        subtitleStem: item.filename.replace(/\.[^.]+$/, ''),
         tmpDir,
         outputPartPath: partPath,
         signal: controller.signal,
@@ -1218,15 +1237,19 @@ export class DirectDownloadEngine {
           } else {
             this.liveStageLabels.delete(item.id);
           }
-          job.smoothedSpeedBps = speedBps;
+          job.smoothedSpeedBps = smoothSpeedBps(job.smoothedSpeedBps, speedBps, 0.25);
           if (totalBytes > 0) job.totalBytes = totalBytes;
           const nextStatus = status ?? 'downloading';
+          const smoothEta =
+            totalBytes > 0 && nextStatus === 'downloading'
+              ? computeEtaSeconds(Math.max(0, totalBytes - downloadedBytes), job.smoothedSpeedBps)
+              : etaSeconds;
           db.updateSegment(item.id, 0, downloadedBytes, nextStatus === 'verifying' ? 'completed' : 'active');
           db.updateDownload(item.id, {
             downloadedBytes,
             ...(totalBytes > 0 ? { totalBytes } : {}),
-            speedBps,
-            etaSeconds,
+            speedBps: Math.round(job.smoothedSpeedBps),
+            etaSeconds: smoothEta,
             activeConnections: nextStatus === 'verifying' ? 0 : 1,
             status: nextStatus,
           });

@@ -5,11 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  applyBatchRenamePattern,
   buildSitePresetHeaders,
   categorizeFile,
   computeEtaSeconds,
   computeOverallProgress,
   computePieceBuckets,
+  computeTorrentHealth,
   detectLinkType,
   ensureMediaExtension,
   extractDownloadLinksFromText,
@@ -34,9 +36,11 @@ import {
   parseCustomHeadersText,
   parseMagnetUri,
   parseMirrorUrlsText,
+  parsePlaylistRange,
   parseRssXml,
   sanitizeFilename,
   shouldBypassProxy,
+  smoothSpeedBps,
   validateDownloadUrl,
 } from './utils';
 import type { AutoRule } from './types';
@@ -862,5 +866,120 @@ test('formatDateKey outputs YYYY-MM-DD timestamp strings', () => {
   const d = new Date(2026, 11, 29, 12, 0, 0); // Dec 29, 2026
   assert.equal(formatDateKey(d.getTime()), '2026-12-29');
 });
+
+test('smoothSpeedBps applies exponential moving average without jumps', () => {
+  assert.equal(smoothSpeedBps(0, 1000, 0.25), 1000);
+  assert.equal(smoothSpeedBps(1000, 2000, 0.25), 1250);
+  assert.equal(smoothSpeedBps(1000, 0, 0.25), 750);
+  assert.equal(smoothSpeedBps(-10, -50, 0.3), 0);
+});
+
+test('computeTorrentHealth classifies healthy, fair, weak, stalled, error, and seeding states', () => {
+  const base = {
+    status: 'downloading' as const,
+    seeds: 0,
+    peers: 0,
+    availability: 0,
+    trackers: [] as Array<{
+      url: string;
+      tier: number;
+      status: 'working' | 'updating' | 'idle' | 'error';
+      seeds: number;
+      leechers: number;
+      peers: number;
+      lastAnnounce: number | null;
+      message: string;
+    }>,
+    downloadedBytes: 0,
+    totalBytes: 1000,
+    downSpeedBps: 0,
+    upSpeedBps: 0,
+    errorMessage: null as string | null,
+  };
+
+  assert.equal(computeTorrentHealth({ ...base, status: 'error', errorMessage: 'Disk full' }).label, 'error');
+  assert.equal(
+    computeTorrentHealth({
+      ...base,
+      trackers: [{ url: 'udp://a', tier: 0, status: 'error', seeds: 0, leechers: 0, peers: 0, lastAnnounce: null, message: 'timeout' }],
+    }).label,
+    'stalled',
+  );
+  assert.equal(
+    computeTorrentHealth({
+      ...base,
+      seeds: 12,
+      peers: 20,
+      availability: 3.5,
+      downSpeedBps: 500000,
+      trackers: [{ url: 'udp://ok', tier: 0, status: 'working', seeds: 12, leechers: 8, peers: 20, lastAnnounce: Date.now(), message: 'ok' }],
+    }).label,
+    'healthy',
+  );
+  assert.equal(
+    computeTorrentHealth({
+      ...base,
+      seeds: 3,
+      peers: 4,
+      availability: 1.0,
+    }).label,
+    'fair',
+  );
+  assert.equal(
+    computeTorrentHealth({
+      ...base,
+      seeds: 1,
+      peers: 1,
+      availability: 0.4,
+    }).label,
+    'weak',
+  );
+  const seeding = computeTorrentHealth({
+    ...base,
+    status: 'seeding',
+    downloadedBytes: 1000,
+    trackers: [{ url: 'udp://ok', tier: 0, status: 'working', seeds: 1, leechers: 0, peers: 0, lastAnnounce: Date.now(), message: 'ok' }],
+  });
+  assert.equal(seeding.label, 'healthy');
+  assert.ok(seeding.score >= 75);
+});
+
+test('applyBatchRenamePattern formats templates, replaces text, transforms case, and preserves extension', () => {
+  assert.equal(
+    applyBatchRenamePattern('lecture_raw.mp4', 0, {
+      template: '{index}_{name}',
+      find: '_raw',
+      replace: '',
+      prefix: 'CS101-',
+      suffix: '-final',
+      caseMode: 'lower',
+      startIndex: 1,
+    }),
+    'cs101-01_lecture-final.mp4',
+  );
+
+  assert.equal(
+    applyBatchRenamePattern('bad:file*name?.zip', 2, {
+      template: '{category}-{n}-{name}',
+      category: 'Compressed',
+      caseMode: 'keep',
+      startIndex: 1,
+    }),
+    'Compressed-3-bad_file_name_.zip',
+  );
+
+  assert.equal(
+    applyBatchRenamePattern('notes.txt', 0, { caseMode: 'upper' }),
+    'NOTES.txt',
+  );
+});
+
+test('parsePlaylistRange parses spans, reversed ranges, singles, and clamps out-of-bounds values', () => {
+  const res = parsePlaylistRange('1-3, 5, 10-8, 0, 99', 10);
+  assert.deepEqual([...res].sort((a, b) => a - b), [0, 1, 2, 4, 7, 8, 9]);
+  assert.equal(parsePlaylistRange('1-5', 0).size, 0);
+  assert.equal(parsePlaylistRange('abc', 10).size, 0);
+});
+
 
 

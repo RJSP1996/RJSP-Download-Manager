@@ -70,6 +70,11 @@ export interface YouTubeDownloadOptions {
   format: YouTubeFormat;
   quality?: string | null;
   cookie?: string | null;
+  subtitles?: boolean;
+  subtitleLang?: string | null;
+  subtitleFormat?: 'srt' | 'vtt' | null;
+  subtitleDestDir?: string | null;
+  subtitleStem?: string | null;
   tmpDir: string;
   outputPartPath: string;
   signal: AbortSignal;
@@ -1108,6 +1113,12 @@ async function runYtDlpFallback(options: YouTubeDownloadOptions, videoId: string
     args.push('-f', formatExpr, '--merge-output-format', 'mp4');
   }
 
+  if (options.subtitles) {
+    const cleanLang = (options.subtitleLang || 'en').replace(/[^a-zA-Z0-9,_-]/g, '') || 'en';
+    const cleanFmt = options.subtitleFormat === 'vtt' ? 'vtt' : 'srt';
+    args.push('--write-subs', '--write-auto-subs', '--sub-langs', cleanLang, '--convert-subs', cleanFmt);
+  }
+
   args.push(canonicalUrl);
 
   await new Promise<void>((resolve, reject) => {
@@ -1184,6 +1195,22 @@ async function runYtDlpFallback(options: YouTubeDownloadOptions, videoId: string
         return;
       }
       fs.renameSync(path.join(options.tmpDir, produced), options.outputPartPath);
+      if (options.subtitles && options.subtitleDestDir) {
+        const cleanFmt = options.subtitleFormat === 'vtt' ? 'vtt' : 'srt';
+        const subFiles = fs
+          .readdirSync(options.tmpDir)
+          .filter((f) => f.startsWith('ytdlp_media.') && (f.endsWith(`.${cleanFmt}`) || f.endsWith('.srt') || f.endsWith('.vtt')));
+        const stem = (options.subtitleStem || 'video').replace(/[<>:"/\\|?*]+/g, '_');
+        for (const sf of subFiles) {
+          const suffix = sf.slice('ytdlp_media'.length); // e.g. ".en.srt"
+          try {
+            fs.mkdirSync(options.subtitleDestDir, { recursive: true });
+            fs.copyFileSync(path.join(options.tmpDir, sf), path.join(options.subtitleDestDir, `${stem}${suffix}`));
+          } catch {
+            // ignore subtitle copy error
+          }
+        }
+      }
       resolve();
     });
   });

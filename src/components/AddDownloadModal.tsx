@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronDown, ChevronRight, Download, FolderOpen, Globe, KeyRound, Layers, ListVideo, Music, Search, Upload, Video, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, FolderOpen, Globe, KeyRound, Layers, ListVideo, Music, Search, Subtitles, Upload, Video, X } from 'lucide-react';
 import type { DownloadCategory, FileConflictPolicy, ProbeResult, SitePreset, YouTubeFormat, YouTubePlaylistInfo } from '../shared/types';
 import {
   categorizeFile,
@@ -14,6 +14,7 @@ import {
   isYouTubeCollectionUrl,
   parseCustomHeadersText,
   parseMirrorUrlsText,
+  parsePlaylistRange,
 } from '../shared/utils';
 import { api } from '../lib/api';
 import { FolderPickerOverlay } from './FolderPickerOverlay';
@@ -49,6 +50,9 @@ interface AddDownloadModalProps {
     conflictPolicy?: FileConflictPolicy | null;
     youtubeFormat?: YouTubeFormat | null;
     youtubeQuality?: string | null;
+    youtubeSubtitles?: boolean;
+    youtubeSubtitleLang?: string | null;
+    youtubeSubtitleFormat?: 'srt' | 'vtt' | null;
   }) => Promise<void>;
   onAddBatch: (payload: {
     urls: string[];
@@ -93,6 +97,9 @@ export function AddDownloadModal({
   const [conflictPolicy, setConflictPolicy] = useState<'default' | FileConflictPolicy>('default');
   const [youtubeFormat, setYoutubeFormat] = useState<YouTubeFormat>('mp4');
   const [youtubeQuality, setYoutubeQuality] = useState<string>('best');
+  const [ytSubtitles, setYtSubtitles] = useState(false);
+  const [ytSubtitleLang, setYtSubtitleLang] = useState('en');
+  const [ytSubtitleFormat, setYtSubtitleFormat] = useState<'srt' | 'vtt'>('srt');
   const [destinationDir, setDestinationDir] = useState('');
   const [folderTouched, setFolderTouched] = useState(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
@@ -109,6 +116,8 @@ export function AddDownloadModal({
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<string>>(new Set());
   const [playlistFormat, setPlaylistFormat] = useState<YouTubeFormat>('mp4');
   const [playlistQuality, setPlaylistQuality] = useState<string>('best');
+  const [playlistFilter, setPlaylistFilter] = useState('');
+  const [playlistRange, setPlaylistRange] = useState('');
 
   // Batch & Link Grabber state
   const [grabPageUrl, setGrabPageUrl] = useState('');
@@ -190,6 +199,25 @@ export function AddDownloadModal({
     if (batchFilter === 'All') return grabbedLinks;
     return grabbedLinks.filter((l) => l.category === batchFilter);
   }, [grabbedLinks, batchFilter]);
+
+  const filteredPlaylistItems = useMemo(() => {
+    if (!playlistInfo) return [];
+    const q = playlistFilter.trim().toLowerCase();
+    const indexed = playlistInfo.items.map((item, index) => ({ item, index }));
+    if (!q) return indexed;
+    return indexed.filter(
+      ({ item }) =>
+        item.title.toLowerCase().includes(q) || (item.author || '').toLowerCase().includes(q),
+    );
+  }, [playlistInfo, playlistFilter]);
+
+  const selectedPlaylistDuration = useMemo(() => {
+    if (!playlistInfo) return 0;
+    return playlistInfo.items.reduce(
+      (sum, it) => (selectedPlaylistIds.has(it.videoId) ? sum + Math.max(0, it.durationSeconds || 0) : sum),
+      0,
+    );
+  }, [playlistInfo, selectedPlaylistIds]);
 
   if (!open) return null;
 
@@ -309,11 +337,17 @@ export function AddDownloadModal({
             conflictPolicy: conflictPolicy === 'default' ? null : conflictPolicy,
             youtubeFormat: playlistFormat,
             youtubeQuality: playlistQuality,
+            youtubeSubtitles: playlistFormat === 'mp4' ? ytSubtitles : false,
+            youtubeSubtitleLang: playlistFormat === 'mp4' && ytSubtitles ? ytSubtitleLang : null,
+            youtubeSubtitleFormat: playlistFormat === 'mp4' && ytSubtitles ? ytSubtitleFormat : null,
           });
         }
         setPlaylistUrl('');
         setPlaylistInfo(null);
         setSelectedPlaylistIds(new Set());
+        setPlaylistFilter('');
+        setPlaylistRange('');
+        setYtSubtitles(false);
         onClose();
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to queue playlist videos.');
@@ -384,6 +418,9 @@ export function AddDownloadModal({
           conflictPolicy: conflictPolicy === 'default' ? null : conflictPolicy,
           youtubeFormat: detected === 'youtube' ? youtubeFormat : null,
           youtubeQuality: detected === 'youtube' ? youtubeQuality : null,
+          youtubeSubtitles: detected === 'youtube' && youtubeFormat === 'mp4' ? ytSubtitles : false,
+          youtubeSubtitleLang: detected === 'youtube' && youtubeFormat === 'mp4' && ytSubtitles ? ytSubtitleLang : null,
+          youtubeSubtitleFormat: detected === 'youtube' && youtubeFormat === 'mp4' && ytSubtitles ? ytSubtitleFormat : null,
         });
       }
       setUrl('');
@@ -396,6 +433,7 @@ export function AddDownloadModal({
       setConflictPolicy('default');
       setYoutubeFormat('mp4');
       setYoutubeQuality('best');
+      setYtSubtitles(false);
       setProbe(null);
       onClose();
     } catch (err) {
@@ -674,6 +712,51 @@ export function AddDownloadModal({
                           )}
                         </select>
                       </div>
+                      {youtubeFormat === 'mp4' && (
+                        <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center gap-2 text-[11px]">
+                          <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] cursor-pointer mr-auto">
+                            <input
+                              type="checkbox"
+                              checked={ytSubtitles}
+                              onChange={(e) => setYtSubtitles(e.target.checked)}
+                              className="accent-[var(--accent)]"
+                            />
+                            <Subtitles className="w-3.5 h-3.5 text-[var(--accent)]" />
+                            <span>Download subtitles / captions</span>
+                          </label>
+                          {ytSubtitles && (
+                            <>
+                              <select
+                                aria-label="Subtitle language"
+                                value={ytSubtitleLang}
+                                onChange={(e) => setYtSubtitleLang(e.target.value)}
+                                className="h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                              >
+                                <option value="en">English (en)</option>
+                                <option value="auto">Auto (en.*)</option>
+                                <option value="es">Spanish (es)</option>
+                                <option value="fr">French (fr)</option>
+                                <option value="de">German (de)</option>
+                                <option value="ja">Japanese (ja)</option>
+                                <option value="ko">Korean (ko)</option>
+                                <option value="pt">Portuguese (pt)</option>
+                                <option value="zh">Chinese (zh)</option>
+                                <option value="hi">Hindi (hi)</option>
+                                <option value="tl">Filipino (tl)</option>
+                              </select>
+                              <select
+                                aria-label="Subtitle format"
+                                value={ytSubtitleFormat}
+                                onChange={(e) => setYtSubtitleFormat(e.target.value as 'srt' | 'vtt')}
+                                className="h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] uppercase"
+                              >
+                                <option value="srt">SRT</option>
+                                <option value="vtt">VTT</option>
+                              </select>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -941,6 +1024,51 @@ export function AddDownloadModal({
                     </>
                   )}
                 </select>
+                {playlistFormat === 'mp4' && (
+                  <div className="sm:col-span-2 pt-2 border-t border-[var(--border-subtle)] flex flex-wrap items-center gap-2 text-[11px]">
+                    <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] cursor-pointer mr-auto">
+                      <input
+                        type="checkbox"
+                        checked={ytSubtitles}
+                        onChange={(e) => setYtSubtitles(e.target.checked)}
+                        className="accent-[var(--accent)]"
+                      />
+                      <Subtitles className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      <span>Include subtitles / captions</span>
+                    </label>
+                    {ytSubtitles && (
+                      <>
+                        <select
+                          aria-label="Playlist subtitle language"
+                          value={ytSubtitleLang}
+                          onChange={(e) => setYtSubtitleLang(e.target.value)}
+                          className="h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                        >
+                          <option value="en">English (en)</option>
+                          <option value="auto">Auto (en.*)</option>
+                          <option value="es">Spanish (es)</option>
+                          <option value="fr">French (fr)</option>
+                          <option value="de">German (de)</option>
+                          <option value="ja">Japanese (ja)</option>
+                          <option value="ko">Korean (ko)</option>
+                          <option value="pt">Portuguese (pt)</option>
+                          <option value="zh">Chinese (zh)</option>
+                          <option value="hi">Hindi (hi)</option>
+                          <option value="tl">Filipino (tl)</option>
+                        </select>
+                        <select
+                          aria-label="Playlist subtitle format"
+                          value={ytSubtitleFormat}
+                          onChange={(e) => setYtSubtitleFormat(e.target.value as 'srt' | 'vtt')}
+                          className="h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] uppercase"
+                        >
+                          <option value="srt">SRT</option>
+                          <option value="vtt">VTT</option>
+                        </select>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               {playlistInfo && (
@@ -948,17 +1076,89 @@ export function AddDownloadModal({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <div className="min-w-0">
                       <span className="font-semibold text-[var(--text-main)]">{playlistInfo.title}</span>
-                      <span className="text-[var(--text-muted)] ml-2">
-                        {playlistInfo.author} · {playlistInfo.itemCount} video(s)
+                      <span className="text-[var(--text-muted)] ml-2 font-mono-tabular">
+                        {playlistInfo.author} · {selectedPlaylistIds.size}/{playlistInfo.itemCount} selected
+                        {selectedPlaylistDuration > 0 ? ` · ${formatEta(selectedPlaylistDuration)}` : ''}
                       </span>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <div className="relative flex-1 min-w-[140px]">
+                      <Search className="w-3 h-3 text-[var(--text-muted)] absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={playlistFilter}
+                        onChange={(e) => setPlaylistFilter(e.target.value)}
+                        placeholder="Filter by title or author…"
+                        aria-label="Filter playlist items"
+                        className="w-full h-7 pl-6 pr-2 rounded bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)] placeholder:text-[var(--text-muted)]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <input
+                        type="text"
+                        value={playlistRange}
+                        onChange={(e) => setPlaylistRange(e.target.value)}
+                        placeholder="Range: 1-5, 8"
+                        aria-label="Playlist item range"
+                        className="w-28 h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] placeholder:text-[var(--text-muted)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const indices = parsePlaylistRange(playlistRange, playlistInfo.items.length);
+                          const ids = new Set<string>();
+                          for (const idx of indices) {
+                            const vid = playlistInfo.items[idx];
+                            if (vid) ids.add(vid.videoId);
+                          }
+                          setSelectedPlaylistIds(ids);
+                        }}
+                        className="vk-btn h-7 px-2 rounded bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)]"
+                      >
+                        Apply
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[var(--text-muted)] font-mono-tabular">
+                      Showing {filteredPlaylistItems.length} of {playlistInfo.items.length}
+                    </span>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPlaylistIds((prev) => {
+                            const next = new Set(prev);
+                            for (const { item } of filteredPlaylistItems) next.add(item.videoId);
+                            return next;
+                          })
+                        }
+                        className="text-[var(--accent)] hover:underline"
+                      >
+                        Select visible
+                      </button>
                       <button
                         type="button"
                         onClick={() => setSelectedPlaylistIds(new Set(playlistInfo.items.map((it) => it.videoId)))}
                         className="text-[var(--accent)] hover:underline"
                       >
                         Select all
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPlaylistIds((prev) => {
+                            const next = new Set<string>();
+                            for (const it of playlistInfo.items) {
+                              if (!prev.has(it.videoId)) next.add(it.videoId);
+                            }
+                            return next;
+                          })
+                        }
+                        className="text-[var(--text-secondary)] hover:underline"
+                      >
+                        Invert
                       </button>
                       <button
                         type="button"
@@ -970,43 +1170,52 @@ export function AddDownloadModal({
                     </div>
                   </div>
                   <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] divide-y divide-[var(--border-subtle)]">
-                    {playlistInfo.items.map((vid) => {
-                      const checked = selectedPlaylistIds.has(vid.videoId);
-                      return (
-                        <label
-                          key={vid.videoId}
-                          className="flex items-center gap-2.5 px-2.5 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)]/40"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              setSelectedPlaylistIds((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(vid.videoId)) next.delete(vid.videoId);
-                                else next.add(vid.videoId);
-                                return next;
-                              });
-                            }}
-                            className="accent-[var(--accent)] shrink-0"
-                          />
-                          {vid.thumbnailUrl && /^https:\/\//i.test(vid.thumbnailUrl) && (
-                            <img
-                              src={vid.thumbnailUrl}
-                              alt=""
-                              className="w-12 h-7 object-cover rounded shrink-0 border border-[var(--border-subtle)]"
+                    {filteredPlaylistItems.length === 0 ? (
+                      <div className="px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">
+                        No videos match "{playlistFilter}".
+                      </div>
+                    ) : (
+                      filteredPlaylistItems.map(({ item: vid, index }) => {
+                        const checked = selectedPlaylistIds.has(vid.videoId);
+                        return (
+                          <label
+                            key={vid.videoId}
+                            className="flex items-center gap-2.5 px-2.5 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)]/40"
+                          >
+                            <span className="w-5 text-right font-mono-tabular text-[10px] text-[var(--text-muted)] shrink-0">
+                              {index + 1}
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                setSelectedPlaylistIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(vid.videoId)) next.delete(vid.videoId);
+                                  else next.add(vid.videoId);
+                                  return next;
+                                });
+                              }}
+                              className="accent-[var(--accent)] shrink-0"
                             />
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="font-medium text-[var(--text-main)] truncate">{vid.title}</div>
-                            <div className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate">
-                              {vid.author}
-                              {vid.durationSeconds > 0 ? ` · ${formatEta(vid.durationSeconds)}` : ''}
+                            {vid.thumbnailUrl && /^https:\/\//i.test(vid.thumbnailUrl) && (
+                              <img
+                                src={vid.thumbnailUrl}
+                                alt=""
+                                className="w-12 h-7 object-cover rounded shrink-0 border border-[var(--border-subtle)]"
+                              />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="font-medium text-[var(--text-main)] truncate">{vid.title}</div>
+                              <div className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate">
+                                {vid.author}
+                                {vid.durationSeconds > 0 ? ` · ${formatEta(vid.durationSeconds)}` : ''}
+                              </div>
                             </div>
-                          </div>
-                        </label>
-                      );
-                    })}
+                          </label>
+                        );
+                      })
+                    )}
                   </div>
                 </div>
               )}

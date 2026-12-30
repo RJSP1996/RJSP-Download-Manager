@@ -20,6 +20,7 @@ import type {
   FilePriority,
   MediaConvertFormat,
   ProxySettings,
+  RssFeed,
   ScheduleRule,
   SitePreset,
   StorageInfo,
@@ -27,10 +28,12 @@ import type {
 } from './src/shared/types';
 import {
   buildSitePresetHeaders,
+  categorizeFile,
   ensureMediaExtension,
   extractDownloadLinksFromText,
   findMatchingSitePreset,
   matchAutoRule,
+  sanitizeFilename,
 } from './src/shared/utils';
 import { isSupportedArchive } from './server/archiveExtractor';
 import { MediaConverterQueue } from './server/converterQueue';
@@ -689,6 +692,9 @@ async function startServer(): Promise<void> {
         conflictPolicy,
         youtubeFormat: req.body?.youtubeFormat === 'mp3' ? 'mp3' : req.body?.youtubeFormat === 'mp4' ? 'mp4' : null,
         youtubeQuality: typeof req.body?.youtubeQuality === 'string' ? req.body.youtubeQuality : null,
+        youtubeSubtitles: Boolean(req.body?.youtubeSubtitles),
+        youtubeSubtitleLang: typeof req.body?.youtubeSubtitleLang === 'string' ? req.body.youtubeSubtitleLang : null,
+        youtubeSubtitleFormat: req.body?.youtubeSubtitleFormat === 'vtt' ? 'vtt' : req.body?.youtubeSubtitleFormat === 'srt' ? 'srt' : null,
       });
       res.status(201).json(item);
     } catch (err) {
@@ -938,6 +944,94 @@ async function startServer(): Promise<void> {
       else if (action === 'remove') directEngine.removeDownload(id, deleteFile);
     }
     res.json({ ok: true, count: ids.length });
+  });
+
+  app.post('/api/downloads/batch-rename', (req, res) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const organizeByCategory = Boolean(req.body?.organizeByCategory);
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Provide at least one item to rename.' });
+      return;
+    }
+
+    const settings = db.getSettings();
+    const configuredRoots = [
+      DATA_DIR,
+      DEFAULT_DOWNLOADS_DIR,
+      settings.defaultDownloadDir,
+      settings.defaultTorrentDir,
+      ...Object.values(settings.categoryFolderMap ?? {}),
+    ].filter((r): r is string => Boolean(r && r.trim()));
+
+    let updated = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+
+    for (const raw of rawItems.slice(0, 200)) {
+      const id = typeof raw?.id === 'string' ? raw.id : '';
+      const requestedName = typeof raw?.filename === 'string' ? raw.filename.trim() : '';
+      if (!id || !requestedName) {
+        skipped++;
+        continue;
+      }
+      const item = db.getDownload(id);
+      if (!item) {
+        skipped++;
+        continue;
+      }
+      const nextName = sanitizeFilename(requestedName, item.filename);
+      const nextCategory = categorizeFile(nextName);
+      let nextDir = item.destinationDir;
+      if (organizeByCategory && nextCategory !== 'Other') {
+        const mapped = settings.categoryFolderMap?.[nextCategory]?.trim();
+        nextDir = mapped || path.join(settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR, nextCategory);
+      }
+
+      if (nextName === item.filename && path.resolve(nextDir) === path.resolve(item.destinationDir)) {
+        skipped++;
+        continue;
+      }
+
+      try {
+        const safeSrcDir = assertAllowedStorageDir(item.destinationDir, configuredRoots);
+        const safeDstDir = assertAllowedStorageDir(nextDir, configuredRoots);
+        const srcPath = resolveSafeChildPath(safeSrcDir, item.filename);
+        let finalName = nextName;
+        let dstPath = resolveSafeChildPath(safeDstDir, finalName);
+
+        if (item.status === 'completed' && fs.existsSync(srcPath)) {
+          fs.mkdirSync(safeDstDir, { recursive: true });
+          if (fs.existsSync(dstPath) && path.resolve(srcPath) !== path.resolve(dstPath)) {
+            const ext = path.extname(nextName);
+            const stem = nextName.slice(0, nextName.length - ext.length);
+            for (let i = 1; i < 500; i++) {
+              const cand = `${stem} (${i})${ext}`;
+              const candPath = resolveSafeChildPath(safeDstDir, cand);
+              if (!fs.existsSync(candPath)) {
+                finalName = cand;
+                dstPath = candPath;
+                break;
+              }
+            }
+          }
+          if (path.resolve(srcPath) !== path.resolve(dstPath)) {
+            fs.renameSync(srcPath, dstPath);
+          }
+        }
+
+        db.updateDownload(id, {
+          filename: finalName,
+          category: nextCategory,
+          destinationDir: safeDstDir,
+        });
+        updated++;
+      } catch (err) {
+        errors.push(`${item.filename}: ${err instanceof Error ? err.message : 'rename failed'}`);
+      }
+    }
+
+    scheduleBroadcast();
+    res.json({ ok: true, updated, skipped, errors });
   });
 
   app.get('/api/downloads/:id/file', (req, res) => {
@@ -1787,12 +1881,221 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, settings: saved });
   });
 
+  app.get('/api/backup/export', (_req, res) => {
+    const data = {
+      schemaVersion: 1,
+      appName: 'RJSP Download Manager',
+      version: APP_VERSION,
+      exportedAt: new Date().toISOString(),
+      settings: db.getSettings(),
+      autoRules: db.listAutoRules(),
+      rssFeeds: db.listRssFeeds(),
+      schedules: db.listSchedules(),
+      sitePresets: db.listSitePresets(),
+    };
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Disposition', `attachment; filename="rjsp-backup-${dateStamp}.json"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(data);
+  });
+
+  app.post('/api/backup/import', (req, res) => {
+    const body = req.body as {
+      backup?: {
+        settings?: Partial<AppSettings>;
+        autoRules?: Array<Partial<AutoRule>>;
+        rssFeeds?: Array<Partial<RssFeed>>;
+        schedules?: Array<Partial<ScheduleRule>>;
+        sitePresets?: Array<Partial<SitePreset>>;
+      };
+      mode?: 'merge' | 'replace';
+      include?: {
+        settings?: boolean;
+        autoRules?: boolean;
+        rssFeeds?: boolean;
+        schedules?: boolean;
+        sitePresets?: boolean;
+      };
+    };
+
+    const payload = body?.backup;
+    if (!payload || typeof payload !== 'object') {
+      res.status(400).json({ error: 'Invalid backup payload.' });
+      return;
+    }
+
+    const mode = body.mode === 'replace' ? 'replace' : 'merge';
+    const inc = {
+      settings: body.include?.settings !== false,
+      autoRules: body.include?.autoRules !== false,
+      rssFeeds: body.include?.rssFeeds !== false,
+      schedules: body.include?.schedules !== false,
+      sitePresets: body.include?.sitePresets !== false,
+    };
+
+    const imported = {
+      settings: false,
+      autoRules: 0,
+      rssFeeds: 0,
+      schedules: 0,
+      sitePresets: 0,
+    };
+    let skipped = 0;
+    const now = Date.now();
+
+    if (inc.settings && payload.settings && typeof payload.settings === 'object' && !Array.isArray(payload.settings)) {
+      const saved = db.saveSettings(payload.settings);
+      directEngine.setEffectiveDownloadLimitKbps(saved.globalDownloadLimitKbps);
+      torrentEngine.enforceQueue();
+      if (saved.torrentWatchFolderEnabled) {
+        void torrentEngine.scanWatchFolder();
+      }
+      imported.settings = true;
+    }
+
+    if (inc.autoRules && Array.isArray(payload.autoRules)) {
+      if (mode === 'replace') {
+        for (const existing of db.listAutoRules()) db.deleteAutoRule(existing.id);
+      }
+      for (const raw of payload.autoRules) {
+        if (!raw || typeof raw.name !== 'string' || !raw.name.trim() || typeof raw.pattern !== 'string' || !raw.pattern.trim()) {
+          skipped++;
+          continue;
+        }
+        const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `rule_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        db.upsertAutoRule({
+          id,
+          name: raw.name.trim(),
+          enabled: raw.enabled !== false,
+          matchType: (['domain', 'extension', 'regex', 'keyword', 'contains'] as const).includes(raw.matchType as AutoRule['matchType'])
+            ? (raw.matchType as AutoRule['matchType'])
+            : 'domain',
+          pattern: raw.pattern.trim(),
+          targetCategory: raw.targetCategory ?? null,
+          destinationDir: raw.destinationDir ?? null,
+          connections: Math.max(0, Math.min(32, Math.round(Number(raw.connections) || 0))),
+          speedLimitKbps: Math.max(0, Math.round(Number(raw.speedLimitKbps) || 0)),
+          priority: Math.max(0, Math.min(10, Math.round(Number(raw.priority) || 5))),
+          autoExtract: Boolean(raw.autoExtract),
+          autoConvertFormat: raw.autoConvertFormat ?? null,
+          startPaused: Boolean(raw.startPaused),
+          matchCount: Math.max(0, Math.round(Number(raw.matchCount) || 0)),
+          sortOrder: Math.max(0, Math.round(Number(raw.sortOrder ?? imported.autoRules) || 0)),
+          createdAt: Number(raw.createdAt) || now,
+          updatedAt: now,
+        });
+        imported.autoRules++;
+      }
+    }
+
+    if (inc.rssFeeds && Array.isArray(payload.rssFeeds)) {
+      if (mode === 'replace') {
+        for (const existing of db.listRssFeeds()) db.deleteRssFeed(existing.id);
+      }
+      for (const raw of payload.rssFeeds) {
+        const feedUrl = typeof raw?.url === 'string' ? raw.url.trim() : '';
+        let validUrl = false;
+        try {
+          const u = new URL(feedUrl);
+          validUrl = u.protocol === 'http:' || u.protocol === 'https:';
+        } catch {
+          validUrl = false;
+        }
+        if (!validUrl) {
+          skipped++;
+          continue;
+        }
+        const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `rss_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        db.upsertRssFeed({
+          id,
+          name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : feedUrl,
+          url: feedUrl,
+          enabled: raw.enabled !== false,
+          pollIntervalMinutes: Math.max(5, Math.min(1440, Math.round(Number(raw.pollIntervalMinutes) || 30))),
+          includeFilter: typeof raw.includeFilter === 'string' ? raw.includeFilter : '',
+          excludeFilter: typeof raw.excludeFilter === 'string' ? raw.excludeFilter : '',
+          destinationDir: raw.destinationDir ?? null,
+          autoDownload: raw.autoDownload !== false,
+          startPaused: Boolean(raw.startPaused),
+          lastCheckedAt: null,
+          lastStatus: 'Imported',
+          lastError: null,
+          matchedCount: 0,
+          createdAt: Number(raw.createdAt) || now,
+          updatedAt: now,
+        });
+        imported.rssFeeds++;
+      }
+    }
+
+    if (inc.schedules && Array.isArray(payload.schedules)) {
+      if (mode === 'replace') {
+        for (const existing of db.listSchedules()) db.deleteSchedule(existing.id);
+      }
+      for (const raw of payload.schedules) {
+        if (!raw || typeof raw.name !== 'string' || !raw.name.trim() || !raw.startTime || !raw.endTime) {
+          skipped++;
+          continue;
+        }
+        const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `sched_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        db.upsertSchedule({
+          id,
+          name: raw.name.trim(),
+          enabled: raw.enabled !== false,
+          type: raw.type === 'queue-window' ? 'queue-window' : 'bandwidth',
+          startTime: String(raw.startTime),
+          endTime: String(raw.endTime),
+          days: Array.isArray(raw.days) ? raw.days.map(Number).filter((d) => d >= 0 && d <= 6) : [0, 1, 2, 3, 4, 5, 6],
+          maxDownloadKbps: Math.max(0, Math.round(Number(raw.maxDownloadKbps) || 0)),
+          maxUploadKbps: Math.max(0, Math.round(Number(raw.maxUploadKbps) || 0)),
+          action: raw.action === 'pause-all' || raw.action === 'resume-all' ? raw.action : 'limit',
+        });
+        imported.schedules++;
+      }
+    }
+
+    if (inc.sitePresets && Array.isArray(payload.sitePresets)) {
+      if (mode === 'replace') {
+        for (const existing of db.listSitePresets()) db.deleteSitePreset(existing.id);
+      }
+      for (const raw of payload.sitePresets) {
+        if (!raw || typeof raw.domainPattern !== 'string' || !raw.domainPattern.trim()) {
+          skipped++;
+          continue;
+        }
+        const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `preset_${now}_${Math.random().toString(36).slice(2, 7)}`;
+        db.upsertSitePreset({
+          id,
+          label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : raw.domainPattern.trim(),
+          domainPattern: raw.domainPattern.trim(),
+          username: typeof raw.username === 'string' ? raw.username : '',
+          password: typeof raw.password === 'string' ? raw.password : '',
+          cookie: typeof raw.cookie === 'string' ? raw.cookie : '',
+          headers: raw.headers && typeof raw.headers === 'object' && !Array.isArray(raw.headers) ? raw.headers : {},
+          maxConnections: Math.max(0, Math.min(32, Math.round(Number(raw.maxConnections) || 0))),
+          speedLimitKbps: Math.max(0, Math.round(Number(raw.speedLimitKbps) || 0)),
+          enabled: raw.enabled !== false,
+          createdAt: Number(raw.createdAt) || now,
+          updatedAt: now,
+        });
+        imported.sitePresets++;
+      }
+    }
+
+    scheduleBroadcast();
+    res.json({ ok: true, imported, skipped });
+  });
+
   // --- Windows Build Kit & Installer API ---
   app.get('/api/buildkit/info', async (_req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       if (isBuildKitStale() && !IS_ELECTRON) {
-        await regenerateBuildKit(true);
+        try {
+          await regenerateBuildKit(true);
+        } catch (err) {
+          console.warn('Build Kit refresh failed on /info, serving existing archive:', err instanceof Error ? err.message : err);
+        }
       }
       const { meta } = getBuildKitPaths();
       res.json(meta);
@@ -1804,7 +2107,11 @@ async function startServer(): Promise<void> {
   app.get('/api/buildkit/download', async (_req, res) => {
     try {
       if (isBuildKitStale() && !IS_ELECTRON) {
-        await regenerateBuildKit(true);
+        try {
+          await regenerateBuildKit(true);
+        } catch (err) {
+          console.warn('Build Kit refresh failed on /download, serving existing archive:', err instanceof Error ? err.message : err);
+        }
       }
       const { meta, zipPath } = getBuildKitPaths();
       if (!isValidZipFile(zipPath)) {
@@ -1827,7 +2134,11 @@ async function startServer(): Promise<void> {
   app.get('/api/buildkit/base64', async (_req, res) => {
     try {
       if (isBuildKitStale() && !IS_ELECTRON) {
-        await regenerateBuildKit(true);
+        try {
+          await regenerateBuildKit(true);
+        } catch (err) {
+          console.warn('Build Kit refresh failed on /base64, serving existing archive:', err instanceof Error ? err.message : err);
+        }
       }
       const { meta, zipPath } = getBuildKitPaths();
       if (!isValidZipFile(zipPath)) {

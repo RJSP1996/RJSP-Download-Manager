@@ -113,7 +113,13 @@ def cleanup_old_buildkits():
 def package():
     icon_ico = os.path.join(WORKSPACE_ROOT, "build", "icons", "icon.ico")
     if not os.path.isfile(icon_ico):
-        raise FileNotFoundError(f"Missing required Windows icon asset: {icon_ico}")
+        fallback_ico = os.path.join(OUTPUT_DIR, "favicon.ico")
+        if os.path.isfile(fallback_ico):
+            import shutil
+            os.makedirs(os.path.dirname(icon_ico), exist_ok=True)
+            shutil.copy2(fallback_ico, icon_ico)
+        else:
+            raise FileNotFoundError(f"Missing required Windows icon asset: {icon_ico}")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     cleanup_old_buildkits()

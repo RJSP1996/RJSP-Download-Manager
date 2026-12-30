@@ -3,6 +3,8 @@ import type {
   AppSettings,
   AppSnapshot,
   AutoRule,
+  BackupImportResult,
+  BackupPayload,
   ConversionJob,
   DownloadItem,
   FileConflictPolicy,
@@ -89,6 +91,9 @@ export const api = {
     conflictPolicy?: FileConflictPolicy | null;
     youtubeFormat?: YouTubeFormat | null;
     youtubeQuality?: string | null;
+    youtubeSubtitles?: boolean;
+    youtubeSubtitleLang?: string | null;
+    youtubeSubtitleFormat?: 'srt' | 'vtt' | null;
   }) =>
     requestJson<DownloadItem>('/api/downloads', {
       method: 'POST',
@@ -136,6 +141,15 @@ export const api = {
     requestJson<{ ok: true; count: number }>('/api/downloads/bulk', {
       method: 'POST',
       body: JSON.stringify({ ids, action, deleteFile }),
+    }),
+
+  batchRenameDownloads: (payload: {
+    items: Array<{ id: string; filename: string }>;
+    organizeByCategory?: boolean;
+  }) =>
+    requestJson<{ ok: true; updated: number; skipped: number; errors: string[] }>('/api/downloads/batch-rename', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   pauseAll: () => requestJson<{ ok: true }>('/api/downloads/pause-all', { method: 'POST' }),
@@ -311,6 +325,23 @@ export const api = {
   exportSettingsUrl: '/api/settings/export',
   importSettings: (payload: unknown) =>
     requestJson<{ ok: true; settings: AppSettings }>('/api/settings/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  exportBackup: () => requestJson<BackupPayload>('/api/backup/export'),
+  importBackup: (payload: {
+    backup: BackupPayload;
+    mode: 'merge' | 'replace';
+    include: {
+      settings: boolean;
+      autoRules: boolean;
+      rssFeeds: boolean;
+      schedules: boolean;
+      sitePresets: boolean;
+    };
+  }) =>
+    requestJson<BackupImportResult>('/api/backup/import', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

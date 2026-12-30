@@ -143,7 +143,7 @@ export function RssFeedsView({
         className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 space-y-3"
       >
         <h2 className="text-sm font-semibold text-[var(--text-main)] flex items-center gap-2">
-          <Rss className="w-4 h-4 text-orange-400" />
+          <Rss className="w-4 h-4 text-[var(--accent)]" />
           <span>Subscribe to Feed</span>
         </h2>
 
@@ -228,7 +228,7 @@ export function RssFeedsView({
           <button
             type="submit"
             disabled={saving}
-            className="vk-btn h-8 px-3.5 rounded-md bg-[var(--accent)] text-slate-950 font-semibold text-xs flex items-center gap-1.5 disabled:opacity-60"
+            className="vk-btn h-8 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1.5 hover:brightness-110 disabled:opacity-60"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Feed
@@ -269,14 +269,14 @@ export function RssFeedsView({
                           Every {feed.pollIntervalMinutes}m
                         </span>
                         {feed.matchedCount > 0 && (
-                          <span className="text-[10px] font-mono-tabular text-emerald-400">
+                          <span className="text-[10px] font-mono-tabular text-[var(--success)]">
                             {feed.matchedCount} matched
                           </span>
                         )}
                       </div>
                       <div className="text-[11px] text-[var(--text-secondary)] truncate">{feed.url}</div>
                       <div className="text-[11px] mt-0.5 flex flex-wrap gap-x-3 text-[var(--text-muted)]">
-                        <span className={feed.lastError ? 'text-rose-400' : ''}>
+                        <span className={feed.lastError ? 'text-[var(--error)]' : ''}>
                           {feed.lastError ? feed.lastError : feed.lastStatus}
                         </span>
                         {feed.lastCheckedAt && (
@@ -310,7 +310,7 @@ export function RssFeedsView({
                       type="button"
                       onClick={() => void onDeleteFeed(feed.id)}
                       aria-label="Delete feed"
-                      className="vk-btn h-7 w-7 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] flex items-center justify-center text-rose-400 hover:bg-rose-500/10"
+                      className="vk-btn h-7 w-7 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--error)] hover:bg-[var(--error)]/10"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -332,9 +332,9 @@ export function RssFeedsView({
                                 <span
                                   className={
                                     item.status === 'queued'
-                                      ? 'text-emerald-400 font-medium'
+                                      ? 'text-[var(--success)] font-medium'
                                       : item.status === 'failed'
-                                        ? 'text-rose-400 font-medium'
+                                        ? 'text-[var(--error)] font-medium'
                                         : ''
                                   }
                                 >

@@ -108,6 +108,9 @@ export interface DownloadItem {
   conflictPolicy?: FileConflictPolicy | null;
   youtubeFormat?: YouTubeFormat | null;
   youtubeQuality?: string | null;
+  youtubeSubtitles?: boolean;
+  youtubeSubtitleLang?: string | null;
+  youtubeSubtitleFormat?: 'srt' | 'vtt' | null;
   stageLabel?: string | null;
   segments?: DownloadSegment[];
 }
@@ -144,6 +147,16 @@ export interface TorrentPeer {
   upSpeedBps: number;
   flags: string;
   source?: string;
+}
+
+export type TorrentHealthLabel = 'healthy' | 'fair' | 'weak' | 'stalled' | 'error';
+
+export interface TorrentHealthSummary {
+  score: number;
+  label: TorrentHealthLabel;
+  reason: string;
+  workingTrackers: number;
+  errorTrackers: number;
 }
 
 export interface TorrentItem {
@@ -403,6 +416,30 @@ export interface AppSettings {
   density: LayoutDensity;
   // Network / Proxy
   proxy?: ProxySettings;
+}
+
+export interface BackupPayload {
+  schemaVersion?: number;
+  appName?: string;
+  version?: string;
+  exportedAt?: string;
+  settings?: Partial<AppSettings>;
+  autoRules?: AutoRule[];
+  rssFeeds?: RssFeed[];
+  schedules?: ScheduleRule[];
+  sitePresets?: SitePreset[];
+}
+
+export interface BackupImportResult {
+  ok: true;
+  imported: {
+    settings: boolean;
+    autoRules: number;
+    rssFeeds: number;
+    schedules: number;
+    sitePresets: number;
+  };
+  skipped: number;
 }
 
 export interface StorageInfo {

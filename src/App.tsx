@@ -57,6 +57,9 @@ const FilePreviewModal = lazy(() =>
 const SaveLocationModal = lazy(() =>
   import('./components/SaveLocationModal').then((m) => ({ default: m.SaveLocationModal })),
 );
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
 import type { PendingSaveTarget } from './components/SaveLocationModal';
 
 function fileToBase64(file: File): Promise<string> {
@@ -92,6 +95,7 @@ export default function App() {
   const [queueCompleteCountdown, setQueueCompleteCountdown] = useState<number | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [miniOverlayOpen, setMiniOverlayOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<{
     open: boolean;
@@ -289,7 +293,10 @@ export default function App() {
         e.preventDefault();
         setModalInitialUrl(undefined);
         setAddModalOpen(true);
-      } else if ((mod && key === 'k') || (e.key === '/' && !mod && !e.altKey && !isEditableTarget(e.target))) {
+      } else if (mod && key === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      } else if (e.key === '/' && !mod && !e.altKey && !isEditableTarget(e.target)) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -298,7 +305,9 @@ export default function App() {
         setCategoryFilter(null);
         setActiveNav('settings');
       } else if (e.key === 'Escape') {
-        if (pendingSaveTarget) {
+        if (commandPaletteOpen) {
+          setCommandPaletteOpen(false);
+        } else if (pendingSaveTarget) {
           setPendingSaveTarget(null);
         } else if (previewDownloadId) {
           setPreviewDownloadId(null);
@@ -313,7 +322,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pendingSaveTarget, previewDownloadId, addModalOpen, selectedDownloadId]);
+  }, [commandPaletteOpen, pendingSaveTarget, previewDownloadId, addModalOpen, selectedDownloadId]);
 
   // Windows taskbar progress bar synchronization
   useEffect(() => {
@@ -439,6 +448,23 @@ export default function App() {
     }
   };
 
+  const handleSetItemSpeedLimit = (id: string, kbps: number) =>
+    api.setDownloadSpeedLimit(id, kbps).then(() =>
+      notify(kbps > 0 ? `Per-item speed cap set to ${kbps} KB/s.` : 'Per-item speed cap removed.', 'success'),
+    );
+
+  const handleBatchRename = async (payload: {
+    items: Array<{ id: string; filename: string }>;
+    organizeByCategory: boolean;
+  }) => {
+    const res = await api.batchRenameDownloads(payload);
+    notify(
+      `Updated ${res.updated} file${res.updated === 1 ? '' : 's'}${res.errors.length ? ` (${res.errors.length} failed)` : ''}.`,
+      res.errors.length ? 'error' : 'success',
+    );
+    await refreshSnapshot();
+  };
+
   const handleUploadTorrent = async (file: File, saveDir?: string | null) => {
     const b64 = await fileToBase64(file);
     if (saveDir === undefined && snapshot?.settings.askSaveLocation) {
@@ -476,6 +502,26 @@ export default function App() {
       setMiniOverlayOpen(next);
     }
   };
+
+  const handleExportBackup = useCallback(async () => {
+    try {
+      const data = await api.exportBackup();
+      const json = JSON.stringify(data, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `rjsp-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      notify('Exported full backup (.json) with settings, rules, RSS, schedules, and presets.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to export backup.', 'error');
+    }
+  }, [notify]);
 
   const handleRemoveDownloadRequest = (item: DownloadItem) => {
     if (!snapshot?.settings.confirmBeforeDelete) {
@@ -682,6 +728,10 @@ export default function App() {
             onPauseDownload={(id) => api.pauseDownload(id).then(() => {})}
             onResumeDownload={(id) => api.resumeDownload(id).then(() => {})}
             onRestartDownload={(id) => api.restartDownload(id).then(() => {})}
+            onRemoveDownload={handleRemoveDownloadRequest}
+            onReorderDownload={(id, target) => api.reorderDownload(id, target).then(() => {})}
+            onPreviewDownload={(item) => setPreviewDownloadId(item.id)}
+            onCopy={handleCopyText}
             onPauseTorrent={(id) => api.pauseTorrent(id).then(() => {})}
             onResumeTorrent={(id) => api.resumeTorrent(id).then(() => {})}
             onPauseAll={() => api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
@@ -722,6 +772,9 @@ export default function App() {
               api.bulkDownloads(ids, action).then(() => notify(`Applied "${action}" to ${ids.length} item(s).`, 'info'))
             }
             onReorderQueue={(id, dir) => api.reorderDownload(id, dir).then(() => {})}
+            onSetSpeedLimit={handleSetItemSpeedLimit}
+            onBatchRename={handleBatchRename}
+            onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
@@ -745,6 +798,9 @@ export default function App() {
             onRestart={(id) => api.restartDownload(id).then(() => {})}
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onSetSpeedLimit={handleSetItemSpeedLimit}
+            onBatchRename={handleBatchRename}
+            onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
@@ -768,6 +824,9 @@ export default function App() {
             onRestart={(id) => api.restartDownload(id).then(() => {})}
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onSetSpeedLimit={handleSetItemSpeedLimit}
+            onBatchRename={handleBatchRename}
+            onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
@@ -791,6 +850,9 @@ export default function App() {
             onRestart={(id) => api.restartDownload(id).then(() => {})}
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onSetSpeedLimit={handleSetItemSpeedLimit}
+            onBatchRename={handleBatchRename}
+            onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
@@ -814,6 +876,9 @@ export default function App() {
             onRestart={(id) => api.restartDownload(id).then(() => {})}
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
+            onSetSpeedLimit={handleSetItemSpeedLimit}
+            onBatchRename={handleBatchRename}
+            onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
@@ -842,6 +907,9 @@ export default function App() {
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
             onReorderQueue={(id, dir) => api.reorderDownload(id, dir).then(() => {})}
+            onSetSpeedLimit={handleSetItemSpeedLimit}
+            onBatchRename={handleBatchRename}
+            onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
@@ -1087,6 +1155,12 @@ export default function App() {
             settings={snapshot.settings}
             runtime={snapshot.runtime}
             sitePresets={snapshot.sitePresets}
+            backupCounts={{
+              autoRules: (snapshot.autoRules ?? []).length,
+              rssFeeds: (snapshot.rssFeeds ?? []).length,
+              schedules: snapshot.schedules.length,
+              sitePresets: snapshot.sitePresets.length,
+            }}
             onUpdate={handleUpdateSettings}
             onCleanupTemp={async () => {
               const res = await api.cleanupTemp();
@@ -1098,6 +1172,7 @@ export default function App() {
             onDeleteSitePreset={async (id) => {
               await api.deleteSitePreset(id);
             }}
+            onRestored={refreshSnapshot}
             onNotify={notify}
           />
         );
@@ -1130,6 +1205,7 @@ export default function App() {
         onToggleMiniOverlay={() => void handleToggleMiniOverlay()}
         onToggleSpeedLimit={() => void handleToggleSpeedLimit()}
         onOpenAddModal={() => setAddModalOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
         onNotifyPreviewWindowAction={(msg) => notify(msg, 'info')}
       />
@@ -1422,6 +1498,61 @@ export default function App() {
               notify(`Parsed torrent: ${added.name}`, 'success');
               setActiveNav('torrents');
             }}
+          />
+        )}
+        {commandPaletteOpen && (
+          <CommandPalette
+            open={commandPaletteOpen}
+            downloads={snapshot.downloads}
+            torrents={snapshot.torrents}
+            speedLimitKbps={snapshot.settings.globalDownloadLimitKbps}
+            lowResourceMode={snapshot.settings.lowResourceMode}
+            miniOverlayOpen={miniOverlayOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            onNavigate={(sec) => {
+              setCategoryFilter(null);
+              setActiveNav(sec);
+            }}
+            onOpenAddModal={() => {
+              setModalInitialUrl(undefined);
+              setAddModalOpen(true);
+            }}
+            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onSelectTorrent={(torrent) => {
+              setSelectedTorrentId(torrent.id);
+              setActiveNav('torrents');
+            }}
+            onPauseAll={() => void api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
+            onResumeAll={() => void api.resumeAll().then(() => notify('Resumed queued & paused transfers.', 'info'))}
+            onToggleSpeedLimit={() => void handleToggleSpeedLimit()}
+            onToggleMiniOverlay={() => void handleToggleMiniOverlay()}
+            onToggleLowResource={() =>
+              void handleUpdateSettings({ lowResourceMode: !snapshot.settings.lowResourceMode }).then(() =>
+                notify(
+                  snapshot.settings.lowResourceMode ? 'Low Resource Mode disabled.' : 'Low Resource Mode enabled.',
+                  'info',
+                ),
+              )
+            }
+            onCheckAllRss={() =>
+              void api
+                .checkAllRssFeeds()
+                .then((res) => {
+                  notify(
+                    `Checked ${res.checked} feed${res.checked === 1 ? '' : 's'} — ${res.matched} new match${res.matched === 1 ? '' : 'es'}.`,
+                    'info',
+                  );
+                  return refreshSnapshot();
+                })
+                .catch((err) => notify(err instanceof Error ? err.message : 'RSS check failed.', 'error'))
+            }
+            onExportBackup={() => void handleExportBackup()}
+            onCleanupTemp={() =>
+              void api
+                .cleanupTemp()
+                .then((res) => notify(`Removed ${res.removedFolders} orphaned temporary folder(s).`, 'success'))
+                .catch((err) => notify(err instanceof Error ? err.message : 'Temp cleanup failed.', 'error'))
+            }
           />
         )}
       </Suspense>

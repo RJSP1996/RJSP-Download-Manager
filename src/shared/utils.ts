@@ -1,4 +1,4 @@
-import type { AutoRule, DownloadCategory, DownloadItem, LinkType, MediaConvertFormat, SitePreset } from './types';
+import type { AutoRule, DownloadCategory, DownloadItem, LinkType, MediaConvertFormat, SitePreset, TorrentHealthSummary, TorrentItem } from './types';
 
 export const INTERNAL_TEST_SCHEME = 'vektor-test://';
 
@@ -902,5 +902,195 @@ export function formatDateKey(timestamp = Date.now()): string {
   return `${y}-${m}-${day}`;
 }
 
+export function smoothSpeedBps(prevSmoothed: number, sampleBps: number, alpha = 0.28): number {
+  const cleanSample = Number.isFinite(sampleBps) && sampleBps > 0 ? sampleBps : 0;
+  if (!Number.isFinite(prevSmoothed) || prevSmoothed <= 0) return cleanSample;
+  if (cleanSample === 0) return Math.round(prevSmoothed * (1 - alpha));
+  return Math.round(prevSmoothed * (1 - alpha) + cleanSample * alpha);
+}
 
+export function computeTorrentHealth(torrent: Pick<TorrentItem, 'status' | 'seeds' | 'peers' | 'availability' | 'trackers' | 'downloadedBytes' | 'totalBytes' | 'downSpeedBps' | 'upSpeedBps' | 'errorMessage'>): TorrentHealthSummary {
+  const workingTrackers = torrent.trackers.filter((tr) => tr.status === 'working').length;
+  const errorTrackers = torrent.trackers.filter((tr) => tr.status === 'error').length;
+  const isComplete = torrent.totalBytes > 0 && torrent.downloadedBytes >= torrent.totalBytes;
 
+  if (torrent.status === 'error') {
+    return {
+      score: 0,
+      label: 'error',
+      reason: torrent.errorMessage || 'Torrent reported an error. Try re-announcing or force rechecking.',
+      workingTrackers,
+      errorTrackers,
+    };
+  }
+
+  let score = 0;
+  if (torrent.seeds >= 10) score += 45;
+  else if (torrent.seeds >= 3) score += 32;
+  else if (torrent.seeds >= 1) score += 20;
+
+  if (torrent.peers >= 15) score += 20;
+  else if (torrent.peers >= 5) score += 14;
+  else if (torrent.peers >= 1) score += 8;
+
+  if (torrent.availability >= 2 || isComplete) score += 20;
+  else if (torrent.availability >= 1) score += 12;
+  else if (torrent.availability > 0) score += 5;
+
+  if (workingTrackers > 0) score += 15;
+  else if (errorTrackers === 0 && torrent.trackers.length > 0) score += 5;
+
+  if (torrent.downSpeedBps > 0 || torrent.upSpeedBps > 0) score = Math.min(100, score + 10);
+  score = Math.max(0, Math.min(100, score));
+
+  if (isComplete && (torrent.status === 'seeding' || torrent.status === 'completed')) {
+    return {
+      score: Math.max(score, 75),
+      label: workingTrackers > 0 || torrent.peers > 0 ? 'healthy' : 'fair',
+      reason: workingTrackers > 0
+        ? `Complete locally · ${workingTrackers} working tracker${workingTrackers === 1 ? '' : 's'}`
+        : 'Complete locally · ready to seed',
+      workingTrackers,
+      errorTrackers,
+    };
+  }
+
+  if (score >= 70) {
+    return {
+      score,
+      label: 'healthy',
+      reason: `${torrent.seeds} seed${torrent.seeds === 1 ? '' : 's'}, ${torrent.peers} peer${torrent.peers === 1 ? '' : 's'}, availability ${torrent.availability.toFixed(2)}`,
+      workingTrackers,
+      errorTrackers,
+    };
+  }
+  if (score >= 40) {
+    return {
+      score,
+      label: 'fair',
+      reason: `Moderate swarm (${torrent.seeds} seeds, ${torrent.peers} peers${errorTrackers > 0 ? `, ${errorTrackers} tracker errors` : ''})`,
+      workingTrackers,
+      errorTrackers,
+    };
+  }
+  if (torrent.status === 'paused' || torrent.status === 'queued') {
+    return {
+      score,
+      label: 'weak',
+      reason: `Paused/queued · ${torrent.seeds} seeds, ${workingTrackers} working trackers`,
+      workingTrackers,
+      errorTrackers,
+    };
+  }
+  if (torrent.seeds === 0 && torrent.peers === 0 && torrent.downSpeedBps === 0) {
+    return {
+      score,
+      label: 'stalled',
+      reason: workingTrackers === 0 && errorTrackers > 0
+        ? `All ${errorTrackers} tracker${errorTrackers === 1 ? '' : 's'} returned errors. Add trackers or re-announce.`
+        : 'No reachable seeds or peers found yet. Try re-announcing trackers & DHT.',
+      workingTrackers,
+      errorTrackers,
+    };
+  }
+  return {
+    score,
+    label: 'weak',
+    reason: `Low swarm health (${torrent.seeds} seeds, ${torrent.peers} peers, availability ${torrent.availability.toFixed(2)})`,
+    workingTrackers,
+    errorTrackers,
+  };
+}
+
+export interface BatchRenameOptions {
+  prefix?: string;
+  suffix?: string;
+  find?: string;
+  replace?: string;
+  caseMode?: 'keep' | 'lower' | 'upper' | 'title';
+  template?: string;
+  category?: string;
+  startIndex?: number;
+}
+
+export function applyBatchRenamePattern(
+  filename: string,
+  zeroBasedIndex: number,
+  opts: BatchRenameOptions,
+): string {
+  const cleanOriginal = sanitizeFilename(filename, 'download.bin');
+  const dotIdx = cleanOriginal.lastIndexOf('.');
+  const hasExt = dotIdx > 0 && dotIdx < cleanOriginal.length - 1;
+  let stem = hasExt ? cleanOriginal.slice(0, dotIdx) : cleanOriginal;
+  const ext = hasExt ? cleanOriginal.slice(dotIdx) : '';
+
+  const num = (opts.startIndex ?? 1) + zeroBasedIndex;
+  const padded = String(num).padStart(2, '0');
+  const cat = opts.category || categorizeFile(cleanOriginal);
+
+  if (opts.template && opts.template.trim()) {
+    stem = opts.template
+      .replace(/\{name\}/gi, stem)
+      .replace(/\{index\}/gi, padded)
+      .replace(/\{n\}/gi, String(num))
+      .replace(/\{category\}/gi, cat)
+      .replace(/\{ext\}/gi, ext.replace(/^\./, ''));
+  }
+
+  if (opts.find) {
+    stem = stem.split(opts.find).join(opts.replace ?? '');
+  }
+
+  if (opts.prefix) {
+    stem = `${opts.prefix}${stem}`;
+  }
+  if (opts.suffix) {
+    stem = `${stem}${opts.suffix}`;
+  }
+
+  switch (opts.caseMode) {
+    case 'lower':
+      stem = stem.toLowerCase();
+      break;
+    case 'upper':
+      stem = stem.toUpperCase();
+      break;
+    case 'title':
+      stem = stem.replace(/\b([a-z])/g, (m) => m.toUpperCase());
+      break;
+    default:
+      break;
+  }
+
+  return sanitizeFilename(`${stem.trim() || 'download'}${ext}`, cleanOriginal);
+}
+
+export function parsePlaylistRange(rangeText: string, maxItems: number): Set<number> {
+  const selected = new Set<number>();
+  if (!Number.isFinite(maxItems) || maxItems <= 0) return selected;
+  const parts = rangeText.split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean);
+  for (const part of parts) {
+    const span = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (span) {
+      let start = Math.max(1, Number(span[1]));
+      let end = Math.min(maxItems, Number(span[2]));
+      if (start > end) {
+        const tmp = start;
+        start = end;
+        end = tmp;
+      }
+      for (let i = start; i <= end; i++) {
+        selected.add(i - 1);
+      }
+      continue;
+    }
+    const single = part.match(/^(\d+)$/);
+    if (single) {
+      const idx = Number(single[1]);
+      if (idx >= 1 && idx <= maxItems) {
+        selected.add(idx - 1);
+      }
+    }
+  }
+  return selected;
+}

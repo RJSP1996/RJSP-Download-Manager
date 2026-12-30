@@ -3,7 +3,9 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  Copy,
   Download,
+  Eye,
   FolderOpen,
   HardDrive,
   Magnet,
@@ -12,17 +14,22 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Search,
+  Trash2,
   Upload,
   Video,
+  X,
 } from 'lucide-react';
 import type { AppSnapshot, DownloadItem, NavSection, TorrentItem, YouTubeFormat } from '../shared/types';
 import {
+  buildMagnetUri,
   computeOverallProgress,
   detectLinkType,
   formatBytes,
   formatEta,
   formatRatio,
   formatSpeed,
+  getPreviewKind,
   getProtocolLabel,
   INTERNAL_TEST_SCHEME,
 } from '../shared/utils';
@@ -39,6 +46,10 @@ interface DashboardViewProps {
   onPauseDownload: (id: string) => Promise<void>;
   onResumeDownload: (id: string) => Promise<void>;
   onRestartDownload: (id: string) => Promise<void>;
+  onRemoveDownload?: (item: DownloadItem) => void;
+  onReorderDownload?: (id: string, target: 'up' | 'down' | number) => Promise<void>;
+  onPreviewDownload?: (item: DownloadItem) => void;
+  onCopy?: (text: string, label: string) => void;
   onPauseTorrent: (id: string) => Promise<void>;
   onResumeTorrent: (id: string) => Promise<void>;
   onPauseAll: () => Promise<void>;
@@ -57,6 +68,10 @@ export function DashboardView({
   onPauseDownload,
   onResumeDownload,
   onRestartDownload,
+  onRemoveDownload,
+  onReorderDownload,
+  onPreviewDownload,
+  onCopy,
   onPauseTorrent,
   onResumeTorrent,
   onPauseAll,
@@ -72,7 +87,9 @@ export function DashboardView({
   const [error, setError] = useState<string | null>(null);
   const [downloadingKit, setDownloadingKit] = useState(false);
   const [kitProgress, setKitProgress] = useState(0);
-  const [transferFilter, setTransferFilter] = useState<'all' | 'direct' | 'torrents'>('all');
+  const [transferFilter, setTransferFilter] = useState<'all' | 'active' | 'queued' | 'completed' | 'direct' | 'torrents'>('all');
+  const [transferQuery, setTransferQuery] = useState('');
+  const [showAllTransfers, setShowAllTransfers] = useState(false);
 
   const handleDownloadBuildKit = async () => {
     if (downloadingKit) return;
@@ -113,31 +130,46 @@ export function DashboardView({
     | { kind: 'direct'; sortActive: number; updatedAt: number; item: DownloadItem }
     | { kind: 'torrent'; sortActive: number; updatedAt: number; item: TorrentItem };
 
-  const unifiedTransfers: UnifiedTransfer[] = useMemo(() => {
+  const allMatchingTransfers: UnifiedTransfer[] = useMemo(() => {
+    const q = transferQuery.trim().toLowerCase();
     const items: UnifiedTransfer[] = [];
     if (transferFilter !== 'torrents') {
       for (const d of snapshot.downloads) {
+        const isActive = d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying';
+        if (transferFilter === 'active' && !isActive) continue;
+        if (transferFilter === 'queued' && d.status !== 'queued' && d.status !== 'paused' && d.status !== 'scheduled') continue;
+        if (transferFilter === 'completed' && d.status !== 'completed') continue;
+        if (q && !d.filename.toLowerCase().includes(q) && !d.url.toLowerCase().includes(q) && !d.category.toLowerCase().includes(q)) continue;
         items.push({
           kind: 'direct',
-          sortActive: d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying' ? 2 : d.status === 'queued' ? 1 : 0,
+          sortActive: isActive ? 2 : d.status === 'queued' ? 1 : 0,
           updatedAt: d.updatedAt || d.createdAt,
           item: d,
         });
       }
     }
-    if (transferFilter !== 'direct') {
+    if (transferFilter !== 'direct' && transferFilter !== 'queued') {
       for (const t of snapshot.torrents) {
+        const isActive = t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking';
+        if (transferFilter === 'active' && !isActive) continue;
+        if (transferFilter === 'completed' && t.status !== 'completed' && t.status !== 'seeding') continue;
+        if (q && !t.name.toLowerCase().includes(q) && !t.infoHash.toLowerCase().includes(q)) continue;
         items.push({
           kind: 'torrent',
-          sortActive: t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking' ? 2 : t.status === 'seeding' ? 1 : 0,
+          sortActive: isActive ? 2 : t.status === 'seeding' ? 1 : 0,
           updatedAt: t.updatedAt || t.createdAt,
           item: t,
         });
       }
     }
     items.sort((a, b) => (b.sortActive - a.sortActive) || (b.updatedAt - a.updatedAt));
-    return items.slice(0, 8);
-  }, [snapshot.downloads, snapshot.torrents, transferFilter]);
+    return items;
+  }, [snapshot.downloads, snapshot.torrents, transferFilter, transferQuery]);
+
+  const unifiedTransfers = useMemo(
+    () => (showAllTransfers ? allMatchingTransfers : allMatchingTransfers.slice(0, 12)),
+    [allMatchingTransfers, showAllTransfers],
+  );
 
   const totalTransferCount = snapshot.downloads.length + snapshot.torrents.length;
   const storageUsedPct =
@@ -281,47 +313,37 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* Windows Build Kit & Installer Download Banner - Available ONLY in Web Version */}
+      {/* Compact Windows Build Kit Download Bar - Available ONLY in Web Version */}
       {!isNativeDesktop() && (
-        <div className="rounded-xl bg-gradient-to-r from-[var(--bg-card)] via-[var(--bg-card)] to-sky-950/20 border border-sky-500/30 p-3.5 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-sm">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center shrink-0 mt-0.5">
-              <Package className={`w-5 h-5 text-sky-400 ${downloadingKit ? 'animate-bounce' : ''}`} />
+        <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent)]/25 flex items-center justify-center shrink-0">
+              <Package className={`w-4 h-4 text-[var(--accent)] ${downloadingKit ? 'animate-bounce' : ''}`} />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-sm font-semibold text-[var(--text-main)]">
-                  RJSP Download Manager v{appVersion}
+                <span className="text-xs font-semibold text-[var(--text-main)]">
+                  RJSP Download Manager v{appVersion} · Windows Build Kit
                 </span>
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-400 border border-sky-500/40">
-                  Windows Build Kit Ready (.zip)
-                </span>
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  by RJSP (Rodney Jan S. Parian)
+                <span className="text-[11px] text-[var(--text-muted)] hidden sm:inline">
+                  Standalone source + prebuilt UI + <code className="font-mono text-[var(--text-secondary)]">build.bat</code>
                 </span>
               </div>
-              <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-2xl leading-relaxed">
-                Standalone Windows package complete with all source code, pre-compiled UI, build scripts, native assets, and <code className="px-1 py-0.5 rounded bg-black/40 text-amber-300 font-mono text-[11px]">build.bat</code>. Extract and run to generate <code className="px-1 py-0.5 rounded bg-black/40 text-emerald-400 font-mono text-[11px]">RJSP Download Manager-{appVersion}-x64.exe</code>.
-              </p>
             </div>
           </div>
-
-          <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
-            <button
-              type="button"
-              onClick={() => void handleDownloadBuildKit()}
-              disabled={downloadingKit}
-              className="vk-btn h-8 px-3.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs flex items-center gap-2 hover:bg-sky-400 transition-colors shadow-sm disabled:opacity-60"
-            >
-              <Download className={`w-4 h-4 ${downloadingKit ? 'animate-bounce' : ''}`} />
-              <span>
-                {downloadingKit
-                  ? `Downloading ${kitProgress > 0 ? `(${kitProgress}%)` : '...'}`
-                  : 'Download Build Kit (.zip)'}
-              </span>
-              <span className="opacity-80 font-mono-tabular text-[10px]">{kitSizeLabel}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => void handleDownloadBuildKit()}
+            disabled={downloadingKit}
+            className="vk-btn h-7 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1.5 hover:brightness-110 disabled:opacity-60 shrink-0"
+          >
+            <Download className={`w-3.5 h-3.5 ${downloadingKit ? 'animate-bounce' : ''}`} />
+            <span>
+              {downloadingKit
+                ? `Downloading ${kitProgress > 0 ? `${kitProgress}%` : '…'}`
+                : `Download .zip (${kitSizeLabel})`}
+            </span>
+          </button>
         </div>
       )}
 
@@ -583,13 +605,16 @@ export function DashboardView({
 
       {/* Unified Active & Recent Transfers (Direct + BitTorrent) */}
       <section className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border-subtle)]">
-          <div className="flex items-center gap-3">
-            <h2 className="text-sm font-semibold text-[var(--text-main)]">Active &amp; Recent Transfers</h2>
-            <div className="inline-flex rounded-lg bg-[var(--bg-secondary)] p-0.5 border border-[var(--border-subtle)] text-[11px]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-[var(--border-subtle)]">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-sm font-semibold text-[var(--text-main)]">Transfers</h2>
+            <div className="inline-flex flex-wrap rounded-lg bg-[var(--bg-secondary)] p-0.5 border border-[var(--border-subtle)] text-[11px]">
               {(
                 [
                   { id: 'all', label: `All (${totalTransferCount})` },
+                  { id: 'active', label: `Active (${stats.activeDownloads + stats.activeTorrents})` },
+                  { id: 'queued', label: `Queue (${stats.queuedDownloads + stats.pausedDownloads})` },
+                  { id: 'completed', label: `Done (${stats.completedDownloads})` },
                   { id: 'direct', label: `Direct (${snapshot.downloads.length})` },
                   { id: 'torrents', label: `Torrents (${snapshot.torrents.length})` },
                 ] as const
@@ -598,7 +623,7 @@ export function DashboardView({
                   key={opt.id}
                   type="button"
                   onClick={() => setTransferFilter(opt.id)}
-                  className={`vk-btn px-2 py-0.5 rounded-md font-medium ${
+                  className={`vk-btn px-2 py-0.5 rounded-md font-medium whitespace-nowrap ${
                     transferFilter === opt.id
                       ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
@@ -609,20 +634,34 @@ export function DashboardView({
               ))}
             </div>
           </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => onNavigate('torrents')}
-              className="vk-btn text-xs text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:underline font-medium"
-            >
-              Torrents ({snapshot.torrents.length})
-            </button>
+          <div className="flex items-center gap-2 flex-1 sm:flex-initial justify-end">
+            <div className="relative flex-1 sm:w-48 min-w-[140px]">
+              <Search className="w-3 h-3 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={transferQuery}
+                onChange={(e) => setTransferQuery(e.target.value)}
+                placeholder="Filter transfers…"
+                aria-label="Filter dashboard transfers"
+                className="w-full h-7 pl-7 pr-6 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[11px] text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+              />
+              {transferQuery && (
+                <button
+                  type="button"
+                  onClick={() => setTransferQuery('')}
+                  aria-label="Clear filter"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-main)]"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => onNavigate('all')}
-              className="vk-btn text-xs text-[var(--accent)] hover:underline font-medium"
+              className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)] font-medium whitespace-nowrap"
             >
-              All Downloads ({snapshot.downloads.length})
+              Full Table
             </button>
           </div>
         </div>
@@ -727,12 +766,13 @@ export function DashboardView({
                         )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                       {isActive ? (
                         <button
                           type="button"
                           onClick={() => void onPauseDownload(item.id)}
                           aria-label={`Pause ${item.filename}`}
+                          title="Pause"
                           className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
                         >
                           <Pause className="w-3.5 h-3.5" />
@@ -742,18 +782,77 @@ export function DashboardView({
                           type="button"
                           onClick={() => void onResumeDownload(item.id)}
                           aria-label={`Resume ${item.filename}`}
+                          title="Resume"
                           className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
                         >
                           <Play className="w-3.5 h-3.5" />
                         </button>
                       ) : (
+                        <>
+                          {onPreviewDownload && getPreviewKind(item.filename, item.mimeType) !== 'none' && (
+                            <button
+                              type="button"
+                              onClick={() => onPreviewDownload(item)}
+                              aria-label={`Preview ${item.filename}`}
+                              title="Preview"
+                              className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void onRestartDownload(item.id)}
+                            aria-label={`Restart ${item.filename}`}
+                            title="Restart"
+                            className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                      {onReorderDownload && item.status !== 'completed' && item.status !== 'cancelled' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void onReorderDownload(item.id, 'up')}
+                            aria-label={`Move ${item.filename} up`}
+                            title="Move up in queue"
+                            className="vk-btn w-6 h-7 rounded-md hidden sm:flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onReorderDownload(item.id, 'down')}
+                            aria-label={`Move ${item.filename} down`}
+                            title="Move down in queue"
+                            className="vk-btn w-6 h-7 rounded-md hidden sm:flex items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                        </>
+                      )}
+                      {onCopy && (
                         <button
                           type="button"
-                          onClick={() => void onRestartDownload(item.id)}
-                          aria-label={`Restart ${item.filename}`}
-                          className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                          onClick={() => onCopy(item.url, 'source URL')}
+                          aria-label={`Copy URL for ${item.filename}`}
+                          title="Copy URL"
+                          className="vk-btn w-7 h-7 rounded-md hidden sm:flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {onRemoveDownload && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveDownload(item)}
+                          aria-label={`Remove ${item.filename}`}
+                          title="Remove"
+                          className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--error)]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </div>
@@ -811,12 +910,13 @@ export function DashboardView({
                       <span>{t.seeds}S / {t.peers}P · Ratio {formatRatio(t.uploadedBytes, t.downloadedBytes)}</span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                     {isPaused ? (
                       <button
                         type="button"
                         onClick={() => void onResumeTorrent(t.id)}
                         aria-label={`Resume ${t.name}`}
+                        title="Resume"
                         className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
                       >
                         <Play className="w-3.5 h-3.5" />
@@ -826,15 +926,45 @@ export function DashboardView({
                         type="button"
                         onClick={() => void onPauseTorrent(t.id)}
                         aria-label={`Pause ${t.name}`}
+                        title="Pause"
                         className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
                       >
                         <Pause className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {onCopy && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onCopy(
+                            t.magnetUri?.trim() || buildMagnetUri(t.infoHash, t.name, t.trackers.map((tr) => tr.url)),
+                            'magnet link',
+                          )
+                        }
+                        aria-label={`Copy magnet link for ${t.name}`}
+                        title="Copy magnet link"
+                        className="vk-btn w-7 h-7 rounded-md hidden sm:flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
                 </div>
               );
             })}
+            {allMatchingTransfers.length > 12 && (
+              <div className="px-4 py-2.5 flex items-center justify-center bg-[var(--bg-secondary)]/40">
+                <button
+                  type="button"
+                  onClick={() => setShowAllTransfers((v) => !v)}
+                  className="vk-btn text-xs font-medium text-[var(--accent)] hover:underline"
+                >
+                  {showAllTransfers
+                    ? 'Show fewer transfers'
+                    : `Show all ${allMatchingTransfers.length} matching transfers`}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>

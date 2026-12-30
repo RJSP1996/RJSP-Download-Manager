@@ -2,6 +2,7 @@ import { useEffect, useState, type RefObject } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Command,
   Gauge,
   Menu,
   Minus,
@@ -33,6 +34,7 @@ interface TitleBarProps {
   speedLimitKbps: number;
   onToggleSpeedLimit: () => void;
   onOpenAddModal: () => void;
+  onOpenCommandPalette?: () => void;
   onToggleMobileNav: () => void;
   miniOverlayOpen: boolean;
   onToggleMiniOverlay: () => void;
@@ -49,6 +51,7 @@ export function TitleBar({
   speedLimitKbps,
   onToggleSpeedLimit,
   onOpenAddModal,
+  onOpenCommandPalette,
   onToggleMobileNav,
   miniOverlayOpen,
   onToggleMiniOverlay,
@@ -125,9 +128,9 @@ export function TitleBar({
         </div>
       </div>
 
-      {/* Center: Global Search */}
-      <div className="flex-1 max-w-md hidden sm:flex items-center app-no-drag">
-        <div className="relative w-full">
+      {/* Center: Global Search + Command Palette Trigger */}
+      <div className="flex-1 max-w-md hidden sm:flex items-center gap-1.5 app-no-drag">
+        <div className="relative flex-1 min-w-0">
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             ref={searchInputRef}
@@ -135,11 +138,23 @@ export function TitleBar({
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filter downloads, torrents, or history… (Ctrl+K)"
+            placeholder="Filter downloads, torrents, or history… (/)"
             aria-label="Search downloads and torrents"
             className="w-full h-7 pl-8 pr-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors"
           />
         </div>
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            title="Open Command Palette (Ctrl+K)"
+            aria-label="Open Command Palette"
+            className="vk-btn h-7 px-2 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--border)] hover:bg-[var(--bg-hover)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-main)] flex items-center gap-1 shrink-0"
+          >
+            <Command className="w-3 h-3 text-[var(--accent)]" />
+            <span className="hidden lg:inline font-mono-tabular text-[10px]">Ctrl+K</span>
+          </button>
+        )}
       </div>
 
       {/* Right: Transfer Readout + Primary Action + Window Controls */}
@@ -195,11 +210,11 @@ export function TitleBar({
             title={`Download complete standalone Windows Build Kit & Installer package (.zip) v${appVersion} by RJSP`}
             className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] hover:border-[var(--accent)] text-[var(--text-main)] text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-60"
           >
-            <Package className={`w-3.5 h-3.5 text-sky-400 ${downloadingKit ? 'animate-spin' : ''}`} />
+            <Package className={`w-3.5 h-3.5 text-[var(--accent)] ${downloadingKit ? 'animate-spin' : ''}`} />
             <span className="hidden md:inline font-medium">
               {downloadingKit ? `Downloading ${downloadProgress > 0 ? `${downloadProgress}%` : ''}` : 'Windows Build Kit'}
             </span>
-            <span className="px-1 py-0.5 rounded bg-sky-500/20 text-sky-400 font-mono-tabular text-[10px] font-bold">
+            <span className="px-1 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-mono-tabular text-[10px] font-bold">
               v{appVersion}
             </span>
           </button>
