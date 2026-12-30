@@ -1,4 +1,4 @@
-import type { BrowserHostStatus, QueueCompleteAction } from '../shared/types';
+import type { BrowserHostStatus, NavSection, QueueCompleteAction } from '../shared/types';
 
 export const isNativeDesktop = (): boolean => Boolean(window.vektorDesktop?.isNative);
 
@@ -130,6 +130,13 @@ export function desktopOnTrayOpenAddModal(cb: () => void): () => void {
 export function desktopOnMiniModeChanged(cb: (enabled: boolean) => void): () => void {
   if (window.vektorDesktop?.onMiniModeChanged) {
     return window.vektorDesktop.onMiniModeChanged(cb);
+  }
+  return () => {};
+}
+
+export function desktopOnTrayNavigate(cb: (section: NavSection) => void): () => void {
+  if (window.vektorDesktop?.onTrayNavigate) {
+    return window.vektorDesktop.onTrayNavigate(cb);
   }
   return () => {};
 }

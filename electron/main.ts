@@ -216,16 +216,30 @@ function buildTrayMenu(stats?: {
   downBps: number;
   upBps: number;
   limitKbps: number;
+  activeConversions?: number;
+  proxyEnabled?: boolean;
 }): void {
   if (!tray) return;
   const activeCount = stats?.activeCount ?? 0;
   const downBps = stats?.downBps ?? 0;
   const upBps = stats?.upBps ?? 0;
   const limitKbps = stats?.limitKbps ?? 0;
-  const statusLabel =
-    activeCount > 0 || downBps > 0 || upBps > 0
-      ? `↓ ${formatTrayRate(downBps)} · ↑ ${formatTrayRate(upBps)} · ${activeCount} active`
-      : 'Idle · Ready for transfers';
+  const activeConversions = stats?.activeConversions ?? 0;
+  const proxyEnabled = Boolean(stats?.proxyEnabled);
+
+  const transferParts: string[] = [];
+  if (activeCount > 0 || downBps > 0 || upBps > 0) {
+    transferParts.push(`↓ ${formatTrayRate(downBps)}`, `↑ ${formatTrayRate(upBps)}`, `${activeCount} active`);
+  } else {
+    transferParts.push('Idle');
+  }
+  if (activeConversions > 0) {
+    transferParts.push(`${activeConversions} converting`);
+  }
+  if (proxyEnabled) {
+    transferParts.push('[Proxy ON]');
+  }
+  const statusLabel = transferParts.join(' · ');
 
   tray.setToolTip(`RJSP Download Manager\n${statusLabel}`);
 
@@ -237,9 +251,15 @@ function buildTrayMenu(stats?: {
     { label: '10 MB/s (10240 KB/s)', kbps: 10240 },
   ];
 
-  const menuKey = `${statusLabel}|${limitKbps}|${isMiniMode}|${mainWindow?.isVisible() ? 1 : 0}`;
+  const menuKey = `${statusLabel}|${limitKbps}|${isMiniMode}|${proxyEnabled}|${mainWindow?.isVisible() ? 1 : 0}`;
   if (menuKey === lastTrayMenuKey) return;
   lastTrayMenuKey = menuKey;
+
+  const navigateTo = (section: string) => {
+    if (isMiniMode) setMiniModeState(false, true);
+    showMainWindow();
+    mainWindow?.webContents.send('tray:navigate', section);
+  };
 
   const menu = Menu.buildFromTemplate([
     { label: statusLabel, enabled: false },
@@ -269,6 +289,31 @@ function buildTrayMenu(stats?: {
       click: () => {
         setMiniModeState(!isMiniMode, true);
       },
+    },
+    { type: 'separator' },
+    {
+      label: 'Go to Section',
+      submenu: [
+        { label: 'Dashboard', click: () => navigateTo('dashboard') },
+        { label: 'All Downloads', click: () => navigateTo('all') },
+        { label: 'BitTorrent', click: () => navigateTo('torrents') },
+        { label: 'Auto-Rules', click: () => navigateTo('rules') },
+        { label: 'RSS Feeds', click: () => navigateTo('rss') },
+        { label: 'Media Converter Queue', click: () => navigateTo('converter') },
+        { label: 'Analytics', click: () => navigateTo('analytics') },
+        { label: 'Settings', click: () => navigateTo('settings') },
+      ],
+    },
+    {
+      label: 'Check RSS Feeds Now',
+      click: () => void postApiAction('/api/rss/check-all'),
+    },
+    {
+      label: proxyEnabled ? 'Proxy: Enabled' : 'Proxy: Disabled',
+      click: () =>
+        void postApiAction('/api/settings', 'PUT', {
+          proxy: { enabled: !proxyEnabled },
+        }).then(() => refreshTrayMenu(true)),
     },
     { type: 'separator' },
     {
@@ -315,8 +360,12 @@ async function refreshTrayMenu(force = false): Promise<void> {
         seedingTorrents?: number;
         totalDownloadBps?: number;
         totalUploadBps?: number;
+        activeConversions?: number;
       };
-      settings?: { globalDownloadLimitKbps?: number };
+      settings?: {
+        globalDownloadLimitKbps?: number;
+        proxy?: { enabled?: boolean; host?: string };
+      };
     };
     const activeCount =
       (snap.stats?.activeDownloads ?? 0) +
@@ -327,6 +376,8 @@ async function refreshTrayMenu(force = false): Promise<void> {
       downBps: snap.stats?.totalDownloadBps ?? 0,
       upBps: snap.stats?.totalUploadBps ?? 0,
       limitKbps: snap.settings?.globalDownloadLimitKbps ?? 0,
+      activeConversions: snap.stats?.activeConversions ?? 0,
+      proxyEnabled: Boolean(snap.settings?.proxy?.enabled && snap.settings?.proxy?.host),
     });
   } catch {
     if (force) buildTrayMenu();

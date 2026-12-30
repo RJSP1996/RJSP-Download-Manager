@@ -1,8 +1,10 @@
 import {
   AlertCircle,
   ArrowDownCircle,
+  BarChart3,
   CalendarClock,
   CheckCircle2,
+  Clapperboard,
   FolderOpen,
   History,
   LayoutDashboard,
@@ -10,8 +12,10 @@ import {
   ListOrdered,
   Magnet,
   PauseCircle,
+  Rss,
   Settings,
   Share2,
+  Sparkles,
   Zap,
 } from 'lucide-react';
 import type { NavSection } from '../shared/types';
@@ -29,6 +33,9 @@ interface SidebarProps {
     seeding: number;
     queue: number;
     scheduled: number;
+    rules: number;
+    rss: number;
+    converter: number;
   };
   lowResourceMode: boolean;
   onToggleLowResource: () => void;
@@ -70,7 +77,11 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
     items: [
       { id: 'queue', label: 'Download Queue', icon: ListOrdered, countKey: 'queue', textColor: 'text-cyan-400', activeBg: 'bg-cyan-500/10', activeBorder: 'border-cyan-500/40' },
       { id: 'scheduled', label: 'Scheduled Downloads', icon: CalendarClock, countKey: 'scheduled', textColor: 'text-fuchsia-400', activeBg: 'bg-fuchsia-500/10', activeBorder: 'border-fuchsia-500/40' },
+      { id: 'rules', label: 'Auto-Rules', icon: Sparkles, countKey: 'rules', textColor: 'text-sky-300', activeBg: 'bg-sky-500/10', activeBorder: 'border-sky-500/40' },
+      { id: 'rss', label: 'RSS Feeds', icon: Rss, countKey: 'rss', textColor: 'text-orange-300', activeBg: 'bg-orange-500/10', activeBorder: 'border-orange-500/40' },
+      { id: 'converter', label: 'Media Queue', icon: Clapperboard, countKey: 'converter', textColor: 'text-pink-400', activeBg: 'bg-pink-500/10', activeBorder: 'border-pink-500/40' },
       { id: 'categories', label: 'Categories', icon: FolderOpen, textColor: 'text-orange-400', activeBg: 'bg-orange-500/10', activeBorder: 'border-orange-500/40' },
+      { id: 'analytics', label: 'Analytics', icon: BarChart3, textColor: 'text-emerald-300', activeBg: 'bg-emerald-500/10', activeBorder: 'border-emerald-500/40' },
       { id: 'history', label: 'History', icon: History, textColor: 'text-lime-400', activeBg: 'bg-lime-500/10', activeBorder: 'border-lime-500/40' },
     ],
   },

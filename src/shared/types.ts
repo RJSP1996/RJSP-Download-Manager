@@ -2,7 +2,7 @@ export type LinkType = 'http' | 'https' | 'ftp' | 'ftps' | 'magnet' | 'torrent' 
 
 export type YouTubeFormat = 'mp4' | 'mp3';
 
-export type MediaConvertFormat = 'mp4' | 'mp3' | 'wav' | 'webm';
+export type MediaConvertFormat = 'mp4' | 'mp3' | 'wav' | 'webm' | 'm4a' | 'flac';
 
 export type QueueCompleteAction = 'none' | 'shutdown' | 'sleep' | 'script';
 
@@ -48,6 +48,10 @@ export type NavSection =
   | 'seeding'
   | 'queue'
   | 'scheduled'
+  | 'rules'
+  | 'rss'
+  | 'converter'
+  | 'analytics'
   | 'categories'
   | 'history'
   | 'settings';
@@ -230,6 +234,125 @@ export interface ScheduleRule {
   action: 'limit' | 'pause-all' | 'resume-all';
 }
 
+export type ProxyType = 'http' | 'https' | 'socks5';
+
+export interface ProxySettings {
+  enabled: boolean;
+  type: ProxyType;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  applyToDirect: boolean;
+  applyToTorrents: boolean;
+  applyToRss: boolean;
+  bypassHosts: string;
+}
+
+export type AutoRuleMatchType = 'domain' | 'extension' | 'regex' | 'keyword' | 'contains';
+
+export interface AutoRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  matchType: AutoRuleMatchType;
+  pattern: string;
+  targetCategory: DownloadCategory | null;
+  destinationDir: string | null;
+  connections: number; // 0 = inherit default
+  speedLimitKbps: number; // 0 = inherit default
+  priority: number; // 1-10, 0 = inherit
+  autoExtract: boolean;
+  autoConvertFormat: MediaConvertFormat | null;
+  startPaused: boolean;
+  matchCount: number;
+  sortOrder?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RssFeed {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  pollIntervalMinutes: number;
+  includeFilter: string;
+  excludeFilter: string;
+  destinationDir: string | null;
+  autoDownload: boolean;
+  startPaused: boolean;
+  lastCheckedAt: number | null;
+  lastStatus: string;
+  lastError: string | null;
+  matchedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RssFeedItem {
+  id: string;
+  feedId: string;
+  guid: string;
+  title: string;
+  url: string;
+  publishedAt: number | null;
+  sizeBytes: number;
+  status: 'seen' | 'queued' | 'skipped' | 'failed';
+  matchedAt: number;
+}
+
+export type VideoPreset = 'original' | '1080p' | '720p' | '480p';
+
+export type ConversionJobStatus = 'queued' | 'converting' | 'completed' | 'failed' | 'cancelled';
+
+export interface ConversionJob {
+  id: string;
+  sourceDownloadId: string | null;
+  sourcePath: string;
+  sourceName: string;
+  outputFilename: string;
+  outputPath: string;
+  format: MediaConvertFormat;
+  bitrateKbps: number;
+  videoPreset: VideoPreset;
+  status: ConversionJobStatus;
+  progressPct: number;
+  speedMultiplier: number;
+  etaSeconds: number | null;
+  stageLabel: string | null;
+  outputBytes: number;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface TransferDailyStat {
+  date: string; // YYYY-MM-DD
+  dateKey?: string;
+  downloadBytes: number;
+  uploadBytes: number;
+  completedCount: number;
+  peakDownBps: number;
+  peakUpBps: number;
+}
+
+export interface AnalyticsSummary {
+  daily: TransferDailyStat[];
+  totalDownloadBytes: number;
+  totalDownloadedBytes?: number;
+  totalUploadBytes: number;
+  totalUploadedBytes?: number;
+  totalCompletedCount: number;
+  totalCompleted?: number;
+  peakDownBps: number;
+  peakUpBps: number;
+  byCategory: Array<{ category: string; count: number; bytes: number }>;
+  byProtocol: Array<{ protocol: string; count: number; bytes: number }>;
+  byEngine: Array<{ engine: string; count: number; bytes: number }>;
+}
+
 export interface AppSettings {
   // General
   startWithWindows: boolean;
@@ -278,6 +401,8 @@ export interface AppSettings {
   theme: ThemeMode;
   accent: AccentPreset;
   density: LayoutDensity;
+  // Network / Proxy
+  proxy?: ProxySettings;
 }
 
 export interface StorageInfo {
@@ -314,6 +439,10 @@ export interface AppSnapshot {
   history: HistoryEntry[];
   schedules: ScheduleRule[];
   sitePresets: SitePreset[];
+  autoRules?: AutoRule[];
+  rssFeeds?: RssFeed[];
+  conversionJobs?: ConversionJob[];
+  analyticsSummary?: AnalyticsSummary;
   settings: AppSettings;
   speedHistory: SpeedSample[];
   storage: StorageInfo;
@@ -329,6 +458,10 @@ export interface AppSnapshot {
     seedingTorrents: number;
     totalDownloadBps: number;
     totalUploadBps: number;
+    activeConversions?: number;
+    queuedConversions?: number;
+    enabledRules?: number;
+    enabledRssFeeds?: number;
   };
 }
 
@@ -381,6 +514,7 @@ export interface VektorDesktopAPI {
   selectTorrentSource: (mode: 'file' | 'folder') => Promise<string | null>;
   onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => () => void;
   onTrayOpenAddModal?: (cb: () => void) => () => void;
+  onTrayNavigate?: (cb: (section: NavSection) => void) => () => void;
   onMiniModeChanged?: (cb: (enabled: boolean) => void) => () => void;
   runQueueCompleteAction?: (action: QueueCompleteAction, scriptPath?: string) => Promise<{ ok: boolean; message: string }>;
 }

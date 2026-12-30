@@ -9,10 +9,35 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import type { AppSettings, AppSnapshot, BuildKitInfo, DownloadItem, FileConflictPolicy, FilePriority, MediaConvertFormat, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
-import { buildSitePresetHeaders, ensureMediaExtension, extractDownloadLinksFromText, findMatchingSitePreset } from './src/shared/utils';
+import type {
+  AppSettings,
+  AppSnapshot,
+  AutoRule,
+  BuildKitInfo,
+  DownloadCategory,
+  DownloadItem,
+  FileConflictPolicy,
+  FilePriority,
+  MediaConvertFormat,
+  ProxySettings,
+  ScheduleRule,
+  SitePreset,
+  StorageInfo,
+  VideoPreset,
+} from './src/shared/types';
+import {
+  buildSitePresetHeaders,
+  ensureMediaExtension,
+  extractDownloadLinksFromText,
+  findMatchingSitePreset,
+  matchAutoRule,
+} from './src/shared/utils';
+import { isSupportedArchive } from './server/archiveExtractor';
+import { MediaConverterQueue } from './server/converterQueue';
 import { DATA_DIR, db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
+import { fetchUrlBuffer, isProxyActiveFor, testProxyConnection } from './server/proxyAgent';
+import { RssFeedManager } from './server/rssManager';
 import { assertAllowedStorageDir, resolveSafeChildPath, validateExternalHttpUrl } from './server/security';
 import { TorrentEngine } from './server/torrentEngine';
 import { DownloadScheduler } from './server/scheduler';
@@ -36,7 +61,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.13.0';
+  return '1.14.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -271,6 +296,11 @@ function buildSnapshot(): AppSnapshot {
   const mem = process.memoryUsage();
   const torrentAvail = torrentEngine.getEngineAvailability();
 
+  const autoRules = db.listAutoRules();
+  const rssFeeds = db.listRssFeeds();
+  const conversionJobs = db.listConversionJobs(60);
+  const analyticsSummary = db.getAnalyticsSummary(30);
+
   const stats = {
     activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
     completedDownloads: downloads.filter((d) => d.status === 'completed').length,
@@ -282,6 +312,10 @@ function buildSnapshot(): AppSnapshot {
     seedingTorrents: torrents.filter((t) => t.status === 'seeding').length,
     totalDownloadBps: directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps(),
     totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
+    activeConversions: conversionJobs.filter((j) => j.status === 'converting').length,
+    queuedConversions: conversionJobs.filter((j) => j.status === 'queued').length,
+    enabledRules: autoRules.filter((r) => r.enabled).length,
+    enabledRssFeeds: rssFeeds.filter((f) => f.enabled).length,
   };
 
   const { browserIntegrationInstalled, detectedBrowsers, hostCmdPath } = getBrowserHostIntegrationStatus();
@@ -292,6 +326,10 @@ function buildSnapshot(): AppSnapshot {
     history,
     schedules,
     sitePresets,
+    autoRules,
+    rssFeeds,
+    conversionJobs,
+    analyticsSummary,
     settings,
     speedHistory,
     storage,
@@ -366,7 +404,54 @@ function flushBroadcast(): void {
 const directEngine = new DirectDownloadEngine(scheduleBroadcast);
 const torrentEngine = new TorrentEngine(scheduleBroadcast);
 const scheduler = new DownloadScheduler(directEngine, torrentEngine, scheduleBroadcast);
+const converterQueue = new MediaConverterQueue(directEngine, scheduleBroadcast);
+const rssManager = new RssFeedManager(directEngine, torrentEngine, scheduleBroadcast);
+const pendingAutoConvert = new Map<string, MediaConvertFormat>();
+
+directEngine.setOnCompleted((item) => {
+  const explicitFormat = pendingAutoConvert.get(item.id);
+  if (explicitFormat) {
+    pendingAutoConvert.delete(item.id);
+    try {
+      converterQueue.enqueueFromDownload(item.id, explicitFormat);
+    } catch {
+      // ignore if file missing or unsupported
+    }
+  }
+  const matched = matchAutoRule(item.url, item.filename, db.listAutoRules());
+  if (!matched) return;
+  if (matched.autoExtract && isSupportedArchive(item.filename)) {
+    void directEngine.extractArchive(item.id).catch(() => {
+      // ignore auto-extract failure
+    });
+  }
+  if (matched.autoConvertFormat && matched.autoConvertFormat !== explicitFormat) {
+    try {
+      converterQueue.enqueueFromDownload(item.id, matched.autoConvertFormat);
+    } catch {
+      // ignore auto-convert failure
+    }
+  }
+});
+
+let lastTorrentUploadedTotal = db.listTorrents().reduce((sum, t) => sum + t.uploadedBytes, 0);
+const analyticsTimer = setInterval(() => {
+  const downBps = directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps();
+  const upBps = torrentEngine.getTotalUpSpeedBps();
+  const currentUploadedTotal = db.listTorrents().reduce((sum, t) => sum + t.uploadedBytes, 0);
+  const uploadDelta = Math.max(0, currentUploadedTotal - lastTorrentUploadedTotal);
+  lastTorrentUploadedTotal = currentUploadedTotal;
+  if (downBps > 0 || upBps > 0 || uploadDelta > 0) {
+    db.recordDailyTransfer({
+      uploadBytes: uploadDelta,
+      peakDownBps: downBps,
+      peakUpBps: upBps,
+    });
+  }
+}, 5000);
+
 scheduler.start();
+rssManager.start();
 
 // Resume incomplete downloads on startup if enabled
 const startupSettings = db.getSettings();
@@ -393,7 +478,35 @@ async function startServer(): Promise<void> {
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, mode: IS_ELECTRON ? 'electron-native' : 'web-preview' });
+    res.json({ ok: true, version: APP_VERSION, mode: IS_ELECTRON ? 'electron-native' : 'web-preview' });
+  });
+
+  // Compact live status endpoint for the browser extension popup
+  app.get('/api/extension/status', (_req, res) => {
+    const settings = db.getSettings();
+    const downloads = db.listDownloads();
+    const torrents = db.listTorrents();
+    const jobs = db.listConversionJobs(60);
+    const rules = db.listAutoRules();
+    const feeds = db.listRssFeeds();
+    res.json({
+      ok: true,
+      version: APP_VERSION,
+      mode: IS_ELECTRON ? 'electron-native' : 'web-preview',
+      totalDownloadBps: directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps(),
+      totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
+      activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
+      activeTorrents: torrents.filter((t) => t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking').length,
+      activeConversions: jobs.filter((j) => j.status === 'converting' || j.status === 'queued').length,
+      enabledRules: rules.filter((r) => r.enabled).length,
+      enabledRssFeeds: feeds.filter((f) => f.enabled).length,
+      proxy: {
+        enabled: Boolean(settings.proxy?.enabled && settings.proxy?.host),
+        type: settings.proxy?.type ?? 'socks5',
+        host: settings.proxy?.host ?? '',
+        port: settings.proxy?.port ?? 1080,
+      },
+    });
   });
 
   // Full state snapshot
@@ -623,6 +736,20 @@ async function startServer(): Promise<void> {
         reqHeaders[k] = v;
       }
     }
+    const settings = db.getSettings();
+    if (isProxyActiveFor(settings.proxy, 'torrents', checked.hostname)) {
+      const resp = await fetchUrlBuffer(checked.toString(), {
+        scope: 'torrents',
+        proxy: settings.proxy,
+        headers: reqHeaders,
+        timeoutMs: 12000,
+        maxBytes: 5 * 1024 * 1024,
+      });
+      if (resp.statusCode < 200 || resp.statusCode >= 400) {
+        throw new Error(`Server responded with HTTP ${resp.statusCode}.`);
+      }
+      return resp.buffer;
+    }
     return new Promise((resolve, reject) => {
       const client = checked.protocol === 'https:' ? https : http;
       const req = client.get(checked, { headers: reqHeaders, timeout: 12000 }, async (resp) => {
@@ -728,12 +855,22 @@ async function startServer(): Promise<void> {
         }
       }
 
+      const rawConvert = req.body?.convertFormat;
+      const convertFormat: MediaConvertFormat | null =
+        rawConvert === 'mp3' || rawConvert === 'm4a' || rawConvert === 'wav' || rawConvert === 'flac' || rawConvert === 'mp4' || rawConvert === 'webm'
+          ? rawConvert
+          : null;
+
       const item = await directEngine.addDownload({
         url: normalizedUrl,
         filename,
         startImmediately: true,
         customHeaders,
+        youtubeFormat: convertFormat === 'mp3' && /youtu\.?be/i.test(normalizedUrl) ? 'mp3' : undefined,
       });
+      if (convertFormat && !/youtu\.?be/i.test(normalizedUrl)) {
+        pendingAutoConvert.set(item.id, convertFormat);
+      }
       recentIntercepts.set(normalizedUrl, { ts: now, engine: 'direct', id: item.id });
       res.status(201).json({ ok: true, engine: 'direct', item });
     } catch (err) {
@@ -903,13 +1040,15 @@ async function startServer(): Promise<void> {
     })
       .then(({ outputBytes }) => {
         const now = Date.now();
-        const isAudio = format === 'mp3' || format === 'wav';
+        const isAudio = format === 'mp3' || format === 'wav' || format === 'm4a' || format === 'flac';
         const convertedId = `dl_${crypto.randomUUID().slice(0, 12)}`;
         const mimeMap: Record<MediaConvertFormat, string> = {
           mp4: 'video/mp4',
           mp3: 'audio/mpeg',
           wav: 'audio/wav',
           webm: 'video/webm',
+          m4a: 'audio/mp4',
+          flac: 'audio/flac',
         };
         const convertedItem: DownloadItem = {
           id: convertedId,
@@ -1241,6 +1380,208 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  // --- Smart Auto-Rules API ---
+  const VALID_CATEGORIES = new Set<DownloadCategory>(['Programs', 'Videos', 'Audio', 'Documents', 'Compressed', 'Torrents', 'Other']);
+  const VALID_CONVERT_FORMATS = new Set<MediaConvertFormat>(['mp3', 'm4a', 'wav', 'flac', 'mp4', 'webm']);
+  const VALID_VIDEO_PRESETS = new Set<VideoPreset>(['original', '1080p', '720p', '480p']);
+
+  app.get('/api/rules', (_req, res) => {
+    res.json(db.listAutoRules());
+  });
+
+  app.post('/api/rules', (req, res) => {
+    const body = req.body as Partial<AutoRule>;
+    const pattern = typeof body?.pattern === 'string' ? body.pattern.trim() : '';
+    const name = typeof body?.name === 'string' ? body.name.trim() : '';
+    if (!pattern || !name) {
+      res.status(400).json({ error: 'Rule name and pattern are required.' });
+      return;
+    }
+    const now = Date.now();
+    const existing = body.id ? db.listAutoRules().find((r) => r.id === body.id) : undefined;
+    const matchType =
+      body.matchType === 'domain' || body.matchType === 'extension' || body.matchType === 'regex' || body.matchType === 'contains' || body.matchType === 'keyword'
+        ? body.matchType
+        : 'domain';
+    const targetCategory = body.targetCategory && VALID_CATEGORIES.has(body.targetCategory) ? body.targetCategory : null;
+    const autoConvertFormat =
+      body.autoConvertFormat && VALID_CONVERT_FORMATS.has(body.autoConvertFormat) ? body.autoConvertFormat : null;
+    const rule: AutoRule = {
+      id: existing?.id ?? (typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `rule_${crypto.randomUUID().slice(0, 10)}`),
+      name: name.slice(0, 80),
+      enabled: body.enabled !== false,
+      matchType,
+      pattern: pattern.slice(0, 240),
+      targetCategory,
+      destinationDir: typeof body.destinationDir === 'string' && body.destinationDir.trim() ? body.destinationDir.trim() : null,
+      connections: Math.max(0, Math.min(32, Math.round(Number(body.connections ?? 0) || 0))),
+      speedLimitKbps: Math.max(0, Math.round(Number(body.speedLimitKbps ?? 0) || 0)),
+      priority: Math.max(1, Math.min(10, Math.round(Number(body.priority ?? 5) || 5))),
+      startPaused: Boolean(body.startPaused),
+      autoExtract: Boolean(body.autoExtract),
+      autoConvertFormat,
+      sortOrder: Math.max(0, Math.round(Number(body.sortOrder ?? existing?.sortOrder ?? db.listAutoRules().length) || 0)),
+      matchCount: existing?.matchCount ?? 0,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    db.upsertAutoRule(rule);
+    scheduleBroadcast();
+    res.json(rule);
+  });
+
+  app.delete('/api/rules/:id', (req, res) => {
+    db.deleteAutoRule(req.params.id);
+    scheduleBroadcast();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/rules/test', (req, res) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+    if (!url && !filename) {
+      res.status(400).json({ error: 'Provide a URL or filename to test.' });
+      return;
+    }
+    const matched = matchAutoRule(url, filename, db.listAutoRules());
+    res.json({ matched });
+  });
+
+  // --- Proxy & SOCKS5 API ---
+  app.post('/api/proxy/test', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Partial<ProxySettings>;
+      const fallback = db.getSettings().proxy;
+      const proxy: ProxySettings = {
+        enabled: true,
+        type: body.type === 'http' || body.type === 'https' || body.type === 'socks5' ? body.type : fallback?.type ?? 'socks5',
+        host: typeof body.host === 'string' ? body.host.trim() : fallback?.host ?? '',
+        port: Number(body.port ?? fallback?.port ?? 1080),
+        username: typeof body.username === 'string' ? body.username : fallback?.username ?? '',
+        password: typeof body.password === 'string' ? body.password : fallback?.password ?? '',
+        bypassHosts: typeof body.bypassHosts === 'string' ? body.bypassHosts : fallback?.bypassHosts ?? 'localhost,127.0.0.1',
+        applyToDirect: body.applyToDirect ?? fallback?.applyToDirect ?? true,
+        applyToTorrents: body.applyToTorrents ?? fallback?.applyToTorrents ?? true,
+        applyToRss: body.applyToRss ?? fallback?.applyToRss ?? true,
+      };
+      const result = await testProxyConnection(proxy);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, latencyMs: 0, error: err instanceof Error ? err.message : 'Proxy test failed.' });
+    }
+  });
+
+  // --- RSS Feeds Auto-Downloader API ---
+  app.get('/api/rss', (_req, res) => {
+    res.json(db.listRssFeeds());
+  });
+
+  app.post('/api/rss', async (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!url) {
+        res.status(400).json({ error: 'RSS feed URL is required.' });
+        return;
+      }
+      const feed = await rssManager.addOrUpdateFeed({
+        id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        url,
+        enabled: req.body?.enabled !== false,
+        pollIntervalMinutes: typeof req.body?.pollIntervalMinutes === 'number' ? req.body.pollIntervalMinutes : undefined,
+        includeFilter: typeof req.body?.includeFilter === 'string' ? req.body.includeFilter : '',
+        excludeFilter: typeof req.body?.excludeFilter === 'string' ? req.body.excludeFilter : '',
+        destinationDir: typeof req.body?.destinationDir === 'string' ? req.body.destinationDir : null,
+        autoDownload: req.body?.autoDownload !== false,
+        startPaused: Boolean(req.body?.startPaused),
+      });
+      res.json(feed);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save RSS feed.' });
+    }
+  });
+
+  app.delete('/api/rss/:id', (req, res) => {
+    db.deleteRssFeed(req.params.id);
+    scheduleBroadcast();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/rss/check-all', async (_req, res) => {
+    const result = await rssManager.checkAll();
+    res.json(result);
+  });
+
+  app.post('/api/rss/:id/check', async (req, res) => {
+    const result = await rssManager.checkFeed(req.params.id);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/rss/:id/items', (req, res) => {
+    res.json(db.listRssItems(req.params.id, 100));
+  });
+
+  // --- Media Converter Queue API ---
+  app.get('/api/converter/jobs', (_req, res) => {
+    res.json(db.listConversionJobs(100));
+  });
+
+  app.post('/api/converter/jobs', (req, res) => {
+    try {
+      const sourceDownloadId = typeof req.body?.sourceDownloadId === 'string' ? req.body.sourceDownloadId.trim() : '';
+      const rawFormat = req.body?.format;
+      if (!sourceDownloadId || !VALID_CONVERT_FORMATS.has(rawFormat)) {
+        res.status(400).json({ error: 'Valid source download and target format are required.' });
+        return;
+      }
+      const videoPreset: VideoPreset =
+        req.body?.videoPreset && VALID_VIDEO_PRESETS.has(req.body.videoPreset) ? req.body.videoPreset : 'original';
+      const bitrateKbps = typeof req.body?.bitrateKbps === 'number' ? req.body.bitrateKbps : 192;
+      const job = converterQueue.enqueueFromDownload(sourceDownloadId, rawFormat, { bitrateKbps, videoPreset });
+      res.status(201).json(job);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to queue conversion.' });
+    }
+  });
+
+  app.post('/api/converter/jobs/:id/cancel', (req, res) => {
+    res.json({ ok: converterQueue.cancelJob(req.params.id) });
+  });
+
+  app.post('/api/converter/jobs/:id/retry', (req, res) => {
+    res.json({ ok: converterQueue.retryJob(req.params.id) });
+  });
+
+  app.delete('/api/converter/jobs/:id', (req, res) => {
+    converterQueue.deleteJob(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/converter/clear-completed', (_req, res) => {
+    converterQueue.clearCompleted();
+    res.json({ ok: true });
+  });
+
+  // --- Analytics & Transfer History API ---
+  app.get('/api/analytics', (req, res) => {
+    const days = Math.max(1, Math.min(90, Math.round(Number(req.query.days ?? 30) || 30)));
+    res.json(db.getAnalyticsSummary(days));
+  });
+
+  app.get('/api/analytics/export', (req, res) => {
+    const days = Math.max(1, Math.min(90, Math.round(Number(req.query.days ?? 30) || 30)));
+    const summary = db.getAnalyticsSummary(days);
+    const lines = [
+      'date,download_bytes,upload_bytes,completed_count,peak_down_bps,peak_up_bps',
+      ...summary.daily.map(
+        (d) => `${d.dateKey},${d.downloadBytes},${d.uploadBytes},${d.completedCount},${Math.round(d.peakDownBps)},${Math.round(d.peakUpBps)}`,
+      ),
+    ];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="rjsp-analytics-${days}d.csv"`);
+    res.send(lines.join('\n'));
+  });
+
   // --- History & Maintenance API ---
   app.delete('/api/history/:id', (req, res) => {
     db.deleteHistoryEntry(req.params.id);
@@ -1540,7 +1881,10 @@ async function startServer(): Promise<void> {
   });
 
   const cleanShutdown = () => {
+    clearInterval(analyticsTimer);
+    rssManager.stop();
     scheduler.stop();
+    converterQueue.shutdown();
     directEngine.shutdown();
     torrentEngine.shutdown();
     db.close();

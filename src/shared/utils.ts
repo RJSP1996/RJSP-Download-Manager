@@ -1,4 +1,4 @@
-import type { DownloadCategory, DownloadItem, LinkType, SitePreset } from './types';
+import type { AutoRule, DownloadCategory, DownloadItem, LinkType, MediaConvertFormat, SitePreset } from './types';
 
 export const INTERNAL_TEST_SCHEME = 'vektor-test://';
 
@@ -158,7 +158,7 @@ export function isYouTubeCollectionUrl(rawInput: string): boolean {
   }
 }
 
-export function ensureMediaExtension(rawFilename: string, ext: 'mp3' | 'mp4' | 'wav' | 'webm'): string {
+export function ensureMediaExtension(rawFilename: string, ext: MediaConvertFormat | string): string {
   const clean = sanitizeFilename(rawFilename, `youtube-video.${ext}`);
   const withoutMediaExt = clean.replace(/\.(mp3|mp4|webm|wav|m4a|mkv|flac|ogg)$/i, '');
   return sanitizeFilename(`${withoutMediaExt || 'youtube-video'}.${ext}`, `youtube-video.${ext}`);
@@ -717,5 +717,190 @@ export function computePieceBuckets(
 
   return { buckets, verifiedCount };
 }
+
+/**
+ * Matches a download URL + filename against enabled Smart Auto-Rules in priority order.
+ */
+export function matchAutoRule(url: string, filename: string, rules: AutoRule[]): AutoRule | null {
+  let hostname = '';
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    hostname = '';
+  }
+  const cleanName = filename.trim().toLowerCase();
+  const dot = cleanName.lastIndexOf('.');
+  const ext = dot > 0 ? cleanName.slice(dot + 1) : '';
+  const combined = `${url} ${filename}`;
+
+  for (const rule of rules) {
+    if (!rule.enabled || !rule.pattern.trim()) continue;
+    const rawPattern = rule.pattern.trim();
+    const parts = rawPattern.split(',').map((p) => p.trim()).filter(Boolean);
+
+    if (rule.matchType === 'domain') {
+      if (hostname && parts.some((p) => matchSitePresetDomain(p, hostname))) {
+        return rule;
+      }
+    } else if (rule.matchType === 'extension') {
+      if (ext && parts.some((p) => p.replace(/^\*\./, '').replace(/^\./, '').toLowerCase() === ext)) {
+        return rule;
+      }
+    } else if (rule.matchType === 'keyword') {
+      const hay = combined.toLowerCase();
+      if (parts.some((p) => hay.includes(p.toLowerCase()))) {
+        return rule;
+      }
+    } else if (rule.matchType === 'regex') {
+      try {
+        const re = new RegExp(rawPattern, 'i');
+        if (re.test(url) || re.test(filename)) {
+          return rule;
+        }
+      } catch {
+        // Ignore invalid user regex
+      }
+    }
+  }
+  return null;
+}
+
+export function shouldBypassProxy(hostname: string, bypassHosts?: string): boolean {
+  const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!cleanHost) return true;
+  if (cleanHost === 'localhost' || cleanHost === '127.0.0.1' || cleanHost === '::1') return true;
+  if (!bypassHosts?.trim()) return false;
+  const entries = bypassHosts.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  for (const entry of entries) {
+    if (entry === '*') return true;
+    if (entry.startsWith('*.')) {
+      const base = entry.slice(2);
+      if (cleanHost === base || cleanHost.endsWith(`.${base}`)) return true;
+    } else if (entry.startsWith('.')) {
+      if (cleanHost === entry.slice(1) || cleanHost.endsWith(entry)) return true;
+    } else if (cleanHost === entry) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, n) => String.fromCharCode(parseInt(n, 16)))
+    .trim();
+}
+
+export interface ParsedRssEntry {
+  guid: string;
+  title: string;
+  url: string;
+  publishedAt: number | null;
+  sizeBytes: number;
+}
+
+export function parseRssXml(xml: string): { feedTitle: string; items: ParsedRssEntry[] } {
+  const titleMatch = xml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const feedTitle = titleMatch ? decodeXmlEntities(titleMatch[1]) : 'RSS Feed';
+
+  const items: ParsedRssEntry[] = [];
+  const blockRegex = /<(item|entry)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = blockRegex.exec(xml)) !== null) {
+    const body = match[2];
+    const tMatch = body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = tMatch ? decodeXmlEntities(tMatch[1]) : 'Untitled item';
+
+    // Prefer <enclosure url="..." length="..."/> for podcasts / .torrent feeds
+    const encMatch = body.match(/<enclosure\b([^>]*)\/?\s*>/i);
+    let url = '';
+    let sizeBytes = 0;
+    if (encMatch) {
+      const attrs = encMatch[1];
+      const u = attrs.match(/\burl\s*=\s*["']([^"']+)["']/i);
+      const l = attrs.match(/\blength\s*=\s*["'](\d+)["']/i);
+      if (u?.[1]) url = decodeXmlEntities(u[1]);
+      if (l?.[1]) sizeBytes = Math.max(0, Number(l[1]) || 0);
+    }
+
+    // Fallback to <link href="..."/> (Atom) or <link>...</link> (RSS)
+    if (!url) {
+      const atomEnc = body.match(/<link\b[^>]*rel\s*=\s*["']enclosure["'][^>]*href\s*=\s*["']([^"']+)["'][^>]*>/i);
+      const atomHref = body.match(/<link\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/i);
+      const rssLink = body.match(/<link[^>]*>([\s\S]*?)<\/link>/i);
+      url = decodeXmlEntities(atomEnc?.[1] ?? atomHref?.[1] ?? rssLink?.[1] ?? '');
+    }
+
+    // Support magnet links embedded in description or content
+    if (!url || (!/^magnet:\?/i.test(url) && !/^(https?|ftps?):\/\//i.test(url))) {
+      const mag = body.match(/magnet:\?[^\s"'<>]+/i);
+      if (mag) url = decodeXmlEntities(mag[0]);
+    }
+
+    if (!url || (!/^magnet:\?/i.test(url) && !/^(https?|ftps?):\/\//i.test(url))) continue;
+
+    const guidMatch = body.match(/<(?:guid|id)[^>]*>([\s\S]*?)<\/(?:guid|id)>/i);
+    const guid = (guidMatch ? decodeXmlEntities(guidMatch[1]) : '') || url;
+
+    const dateMatch = body.match(/<(?:pubDate|published|updated)[^>]*>([\s\S]*?)<\/(?:pubDate|published|updated)>/i);
+    const parsedDate = dateMatch ? Date.parse(decodeXmlEntities(dateMatch[1])) : NaN;
+    const publishedAt = Number.isFinite(parsedDate) ? parsedDate : null;
+
+    items.push({ guid, title, url, publishedAt, sizeBytes });
+  }
+
+  return { feedTitle, items };
+}
+
+export function matchesRssFilters(
+  title: string,
+  url: string,
+  includeFilter?: string,
+  excludeFilter?: string,
+): boolean {
+  const hay = `${title} ${url}`;
+  const matchesTerm = (term: string): boolean => {
+    const trimmed = term.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith('/') && trimmed.lastIndexOf('/') > 0) {
+      const last = trimmed.lastIndexOf('/');
+      const body = trimmed.slice(1, last);
+      const flags = trimmed.slice(last + 1) || 'i';
+      try {
+        return new RegExp(body, flags).test(hay);
+      } catch {
+        return false;
+      }
+    }
+    return hay.toLowerCase().includes(trimmed.toLowerCase());
+  };
+
+  const includes = (includeFilter ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (includes.length > 0 && !includes.some(matchesTerm)) {
+    return false;
+  }
+  const excludes = (excludeFilter ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (excludes.length > 0 && excludes.some(matchesTerm)) {
+    return false;
+  }
+  return true;
+}
+
+export function formatDateKey(timestamp = Date.now()): string {
+  const d = new Date(timestamp);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 
 

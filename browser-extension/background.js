@@ -344,9 +344,23 @@ function registerContextMenus() {
         title: 'Download with RJSP Download Manager',
         contexts: ['link', 'video', 'audio'],
       },
-      () => {
-        void chrome.runtime.lastError;
+      () => void chrome.runtime.lastError,
+    );
+    chrome.contextMenus.create(
+      {
+        id: 'vektor-convert-mp3',
+        title: 'Download & Convert to MP3 (RJSP)',
+        contexts: ['link', 'video', 'audio'],
       },
+      () => void chrome.runtime.lastError,
+    );
+    chrome.contextMenus.create(
+      {
+        id: 'vektor-subscribe-rss',
+        title: 'Subscribe RSS Feed in RJSP',
+        contexts: ['link', 'page'],
+      },
+      () => void chrome.runtime.lastError,
     );
   });
 }
@@ -381,6 +395,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message.action === 'SUBSCRIBE_RSS' && typeof message.url === 'string') {
+    fetchWithTimeout(
+      `${DESKTOP_API_BASE}/api/rss`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: message.url, name: message.name || undefined }),
+      },
+      5000,
+    )
+      .then((res) => res.json())
+      .then((data) => sendResponse({ ok: Boolean(data && !data.error), data }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : 'Failed' }));
+    return true;
+  }
+
   if (message.action === 'INTERCEPT_DOWNLOAD' || message.action === 'DOWNLOAD_MAGNET' || message.url) {
     const rawUrl = Rules.normalizeInterceptUrl(message.url || '');
     if (!rawUrl) {
@@ -397,6 +427,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       referrer: message.referrer || sender?.tab?.url || undefined,
       filename: message.filename || undefined,
       mimeType: message.mimeType || undefined,
+      convertFormat: message.convertFormat || undefined,
     })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : 'Failed' }));
@@ -408,15 +439,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 if (chrome.contextMenus?.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId !== 'vektor-send-link') return;
-    const url = info.linkUrl || info.srcUrl;
-    if (!url) return;
+    const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
+    if (!targetUrl) return;
+
+    if (info.menuItemId === 'vektor-subscribe-rss') {
+      fetchWithTimeout(
+        `${DESKTOP_API_BASE}/api/rss`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: targetUrl, name: tab?.title || undefined }),
+        },
+        5000,
+      )
+        .then((res) => res.json())
+        .then((data) => {
+          if (data && !data.error) {
+            notifyActiveTab(tab?.id, 'RSS Subscribed', `Subscribed to ${data.name || targetUrl}`, true);
+          } else {
+            notifyActiveTab(tab?.id, 'RSS Subscription Failed', data?.error || 'Feed could not be parsed.', false);
+          }
+        })
+        .catch(() => {
+          notifyActiveTab(tab?.id, 'RJSP App Closed', 'Open RJSP Download Manager on Windows first.', false);
+        });
+      return;
+    }
+
+    const convertFormat = info.menuItemId === 'vektor-convert-mp3' ? 'mp3' : undefined;
     void sendToDesktopApp({
-      url,
+      url: targetUrl,
       referrer: info.pageUrl || tab?.url || undefined,
+      convertFormat,
     }).then((res) => {
       if (res.ok) {
-        notifyActiveTab(tab?.id, 'RJSP Download Manager', 'Queued in RJSP Download Manager.', true);
+        notifyActiveTab(
+          tab?.id,
+          'RJSP Download Manager',
+          convertFormat ? 'Queued & set to auto-convert to MP3.' : 'Queued in RJSP Download Manager.',
+          true,
+        );
       } else {
         notifyActiveTab(tab?.id, 'RJSP App Closed', res.error || 'Open RJSP Download Manager first.', false);
       }

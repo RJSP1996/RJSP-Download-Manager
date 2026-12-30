@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import vm from 'node:vm';
 import ffmpegStatic from 'ffmpeg-static';
 import { Constants, Innertube, Platform, type Types } from 'youtubei.js';
-import type { MediaConvertFormat, YouTubeFormat, YouTubePlaylistInfo, YouTubePlaylistItem } from '../src/shared/types';
+import type { MediaConvertFormat, VideoPreset, YouTubeFormat, YouTubePlaylistInfo, YouTubePlaylistItem } from '../src/shared/types';
 import {
   ensureMediaExtension,
   extractYouTubePlaylistId,
@@ -1310,7 +1310,7 @@ async function attemptClientDownload(params: {
   if (options.format === 'mp3') {
     if (!ffmpegPath) {
       throw new Error(
-        'FFmpeg was not found to convert audio to MP3. Please reinstall using the latest RJSP Download Manager v1.13.0 installer.',
+        'FFmpeg was not found to convert audio to MP3. Please reinstall using the latest RJSP Download Manager v1.14.0 installer.',
       );
     }
     let audioCandidates = [
@@ -1493,7 +1493,7 @@ async function attemptClientDownload(params: {
   if (plans.length === 0) {
     if (!ffmpegPath && videoCandidates.length > 0) {
       throw new Error(
-        'FFmpeg was not found to merge adaptive video and audio streams. Please reinstall using the latest RJSP Download Manager v1.13.0 installer.',
+        'FFmpeg was not found to merge adaptive video and audio streams. Please reinstall using the latest RJSP Download Manager v1.14.0 installer.',
       );
     }
     throw new Error(`No playable MP4 video stream found via ${client}.`);
@@ -2074,6 +2074,7 @@ export async function convertMediaFile(opts: {
   outputPath: string;
   format: MediaConvertFormat;
   mp3BitrateKbps?: number;
+  videoPreset?: VideoPreset;
   signal: AbortSignal;
   onProgress?: (info: {
     percent: number | null;
@@ -2085,12 +2086,23 @@ export async function convertMediaFile(opts: {
   const ffmpegPath = await findExistingFfmpegBinary();
   if (!ffmpegPath) {
     throw new Error(
-      'FFmpeg is required for format conversion. Please reinstall using the latest RJSP Download Manager v1.13.0 installer.',
+      'FFmpeg is required for format conversion. Please reinstall using the latest RJSP Download Manager v1.14.0 installer.',
     );
   }
   const bitrate = Math.min(320, Math.max(96, Math.round(opts.mp3BitrateKbps ?? 192)));
   const fmtUpper = opts.format.toUpperCase();
   const baseArgs = ['-y', '-hide_banner', '-loglevel', 'info', '-i', opts.inputPath];
+
+  const scaleArgs: string[] = [];
+  if ((opts.format === 'mp4' || opts.format === 'webm') && opts.videoPreset && opts.videoPreset !== 'original') {
+    const heightMap: Record<Exclude<VideoPreset, 'original'>, number> = {
+      '1080p': 1080,
+      '720p': 720,
+      '480p': 480,
+    };
+    const h = heightMap[opts.videoPreset];
+    if (h) scaleArgs.push('-vf', `scale=-2:'min(${h},ih)'`);
+  }
 
   let codecArgs: string[];
   if (opts.format === 'mp3') {
@@ -2098,10 +2110,10 @@ export async function convertMediaFile(opts: {
   } else if (opts.format === 'wav') {
     codecArgs = ['-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-f', 'wav'];
   } else if (opts.format === 'webm') {
-    codecArgs = ['-c:v', 'libvpx', '-crf', '28', '-b:v', '1M', '-deadline', 'realtime', '-cpu-used', '4', '-c:a', 'libvorbis', '-q:a', '4', '-f', 'webm'];
+    codecArgs = [...scaleArgs, '-c:v', 'libvpx', '-crf', '28', '-b:v', '1M', '-deadline', 'realtime', '-cpu-used', '4', '-c:a', 'libvorbis', '-q:a', '4', '-f', 'webm'];
   } else {
     // mp4
-    codecArgs = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-f', 'mp4'];
+    codecArgs = [...scaleArgs, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-f', 'mp4'];
   }
 
   try {

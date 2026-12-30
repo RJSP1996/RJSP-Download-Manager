@@ -2,7 +2,7 @@
 /**
  * RJSP Download Manager - Cross-platform Windows Build Kit verification driver.
  * Author: RJSP (Rodney Jan S. Parian)
- * Version: 1.13.0
+ * Version: 1.14.0
  * 
  * Steps:
  *  1. Verify required master icons exist (build/icons/icon.ico + 16..512 PNGs).
@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
-const appVersion = pkg.version || '1.13.0';
+const appVersion = pkg.version || '1.14.0';
 
 const requiredIcons = [
   'build/icons/icon.ico',

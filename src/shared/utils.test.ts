@@ -18,6 +18,7 @@ import {
   extractYouTubeVideoId,
   findMatchingSitePreset,
   formatBytes,
+  formatDateKey,
   formatEta,
   formatRatio,
   formatSpeed,
@@ -27,13 +28,18 @@ import {
   isYouTubeCollectionUrl,
   isYouTubePlaylistUrl,
   isYouTubeUrl,
+  matchAutoRule,
+  matchesRssFilters,
   matchSitePresetDomain,
   parseCustomHeadersText,
   parseMagnetUri,
   parseMirrorUrlsText,
+  parseRssXml,
   sanitizeFilename,
+  shouldBypassProxy,
   validateDownloadUrl,
 } from './utils';
+import type { AutoRule } from './types';
 import { bencode, parseCompactNodes, parseCompactPeers, parseCompactPeers6, parseInfoDict, parseTorrentBuffer } from './bencode';
 import { extractArchiveFile, isSupportedArchive } from '../../server/archiveExtractor';
 import { assertAllowedStorageDir, getAllowedStorageRoots } from '../../server/security';
@@ -635,6 +641,7 @@ test('browser-extension intercept-rules.js accurately intercepts downloads and s
   assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://example.com/report.pdf' }), false);
   assert.equal(Rules.isDirectDownloadLinkClick({ href: 'blob:https://example.com/1234', hasDownloadAttr: true }), false);
   assert.equal(Rules.isDirectDownloadLinkClick({ href: 'http://127.0.0.1:37419/api/buildkit/download', hasDownloadAttr: true }), false);
+  assert.equal(Rules.shouldSkipIntercept('https://example.com/rjsp-download-manager-v1.14.0-windows-buildkit.zip'), true);
   assert.equal(Rules.shouldSkipIntercept('https://example.com/rjsp-download-manager-v1.13.0-windows-buildkit.zip'), true);
   assert.equal(Rules.shouldSkipIntercept('https://www.teamos.xyz/attachments/macos-iso-torrent.42175/', '', 'application/x-bittorrent'), false);
 
@@ -654,4 +661,206 @@ test('browser-extension intercept-rules.js accurately intercepts downloads and s
   assert.equal(headers.Cookie.includes('\n'), false);
   assert.equal(headers.Referer.includes('\r'), false);
 });
+
+test('matchAutoRule matches rules across domains, extensions, keywords, and regexes', () => {
+  const rules: AutoRule[] = [
+    {
+      id: 'rule-yt',
+      name: 'YouTube to Audio',
+      enabled: true,
+      matchType: 'domain',
+      pattern: 'youtube.com, youtu.be',
+      targetCategory: 'Audio',
+      destinationDir: null,
+      connections: 0,
+      speedLimitKbps: 0,
+      priority: 8,
+      autoExtract: false,
+      autoConvertFormat: 'mp3',
+      startPaused: false,
+      matchCount: 0,
+      sortOrder: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    {
+      id: 'rule-iso',
+      name: 'ISOs',
+      enabled: true,
+      matchType: 'extension',
+      pattern: 'iso, img',
+      targetCategory: 'Compressed',
+      destinationDir: null,
+      connections: 16,
+      speedLimitKbps: 5000,
+      priority: 5,
+      autoExtract: false,
+      autoConvertFormat: null,
+      startPaused: false,
+      matchCount: 0,
+      sortOrder: 1,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    {
+      id: 'rule-nightly',
+      name: 'Nightly builds',
+      enabled: true,
+      matchType: 'keyword',
+      pattern: 'nightly, dev-build',
+      targetCategory: 'Programs',
+      destinationDir: null,
+      connections: 0,
+      speedLimitKbps: 0,
+      priority: 3,
+      autoExtract: false,
+      autoConvertFormat: null,
+      startPaused: false,
+      matchCount: 0,
+      sortOrder: 2,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    {
+      id: 'rule-regex',
+      name: 'Release tags',
+      enabled: true,
+      matchType: 'regex',
+      pattern: 'v\\d+\\.\\d+\\.\\d+',
+      targetCategory: 'Programs',
+      destinationDir: null,
+      connections: 0,
+      speedLimitKbps: 0,
+      priority: 5,
+      autoExtract: true,
+      autoConvertFormat: null,
+      startPaused: false,
+      matchCount: 0,
+      sortOrder: 3,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    {
+      id: 'rule-disabled',
+      name: 'Disabled rule',
+      enabled: false,
+      matchType: 'domain',
+      pattern: 'github.com',
+      targetCategory: 'Programs',
+      destinationDir: null,
+      connections: 0,
+      speedLimitKbps: 0,
+      priority: 9,
+      autoExtract: false,
+      autoConvertFormat: null,
+      startPaused: false,
+      matchCount: 0,
+      sortOrder: 4,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  ];
+
+  // Domain match
+  const ytMatch = matchAutoRule('https://www.youtube.com/watch?v=dQw4w9WgXcQ', '', rules);
+  assert.equal(ytMatch?.id, 'rule-yt');
+  assert.equal(ytMatch?.autoConvertFormat, 'mp3');
+
+  // Extension match
+  const isoMatch = matchAutoRule('https://releases.ubuntu.com/noble-desktop.iso', 'noble-desktop.iso', rules);
+  assert.equal(isoMatch?.id, 'rule-iso');
+  assert.equal(isoMatch?.speedLimitKbps, 5000);
+
+  // Keyword match
+  const kwMatch = matchAutoRule('https://cdn.example.org/downloads/app-nightly-x64.zip', '', rules);
+  assert.equal(kwMatch?.id, 'rule-nightly');
+
+  // Regex match
+  const rxMatch = matchAutoRule('https://example.com/app-v1.14.0.tar.gz', 'app-v1.14.0.tar.gz', rules);
+  assert.equal(rxMatch?.id, 'rule-regex');
+  assert.equal(rxMatch?.autoExtract, true);
+
+  // Disabled rule shouldn't match
+  const disabledMatch = matchAutoRule('https://github.com/torvalds/linux/archive/master.zip', '', rules);
+  assert.equal(disabledMatch, null);
+});
+
+test('shouldBypassProxy evaluates localhost and bypass host lists correctly', () => {
+  // Localhost is always bypassed
+  assert.equal(shouldBypassProxy('localhost'), true);
+  assert.equal(shouldBypassProxy('127.0.0.1'), true);
+  assert.equal(shouldBypassProxy('::1'), true);
+
+  // No bypass list -> route through proxy
+  assert.equal(shouldBypassProxy('cdn.example.com', ''), false);
+
+  // Wildcard bypass all
+  assert.equal(shouldBypassProxy('cdn.example.com', '*'), true);
+
+  // Subdomain wildcards
+  const bypass = '*.corp.internal, .intranet.local, direct.gateway.net';
+  assert.equal(shouldBypassProxy('api.corp.internal', bypass), true);
+  assert.equal(shouldBypassProxy('corp.internal', bypass), true);
+  assert.equal(shouldBypassProxy('service.intranet.local', bypass), true);
+  assert.equal(shouldBypassProxy('direct.gateway.net', bypass), true);
+  assert.equal(shouldBypassProxy('external.corp.com', bypass), false);
+});
+
+test('parseRssXml parses RSS 2.0 enclosures, Atom links, and embedded magnets', () => {
+  const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0">
+    <channel>
+      <title>Linux Distros &amp; Torrents</title>
+      <item>
+        <title>Ubuntu &lt;24.04&gt; Desktop ISO</title>
+        <enclosure url="https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso" length="6115856384" type="application/x-iso9660-image"/>
+        <pubDate>Thu, 25 Apr 2024 12:00:00 GMT</pubDate>
+        <guid>ubuntu-24.04-desktop</guid>
+      </item>
+      <item>
+        <title>Arch Linux Magnet Release</title>
+        <description>Direct magnet link: magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=archlinux</description>
+        <pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate>
+        <guid>arch-2024-01-01</guid>
+      </item>
+    </channel>
+  </rss>`;
+
+  const result = parseRssXml(sampleXml);
+  assert.equal(result.feedTitle, 'Linux Distros & Torrents');
+  assert.equal(result.items.length, 2);
+
+  // Item 1: Enclosure with length
+  assert.equal(result.items[0].title, 'Ubuntu <24.04> Desktop ISO');
+  assert.equal(result.items[0].url, 'https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso');
+  assert.equal(result.items[0].sizeBytes, 6115856384);
+  assert.equal(typeof result.items[0].publishedAt, 'number');
+
+  // Item 2: Magnet in description
+  assert.equal(result.items[1].title, 'Arch Linux Magnet Release');
+  assert.ok(result.items[1].url.startsWith('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567'));
+});
+
+test('matchesRssFilters filters by keywords and regex patterns', () => {
+  const itemTitle = 'Linux.Kernel.v6.10.x86_64.tar.xz';
+  const itemUrl = 'https://kernel.org/pub/linux/kernel/v6.x/linux-6.10.tar.xz';
+
+  // Substring include
+  assert.equal(matchesRssFilters(itemTitle, itemUrl, 'kernel, x86_64', ''), true);
+  assert.equal(matchesRssFilters(itemTitle, itemUrl, 'arm64, aarch64', ''), false);
+
+  // Substring exclude
+  assert.equal(matchesRssFilters(itemTitle, itemUrl, '', 'rc, alpha, beta'), true);
+  assert.equal(matchesRssFilters('Linux.Kernel.v6.10-rc1.tar.xz', itemUrl, '', 'rc, alpha'), false);
+
+  // Regex include
+  assert.equal(matchesRssFilters(itemTitle, itemUrl, '/v6\\.\\d+/', ''), true);
+  assert.equal(matchesRssFilters(itemTitle, itemUrl, '/v7\\.\\d+/', ''), false);
+});
+
+test('formatDateKey outputs YYYY-MM-DD timestamp strings', () => {
+  const d = new Date(2026, 11, 29, 12, 0, 0); // Dec 29, 2026
+  assert.equal(formatDateKey(d.getTime()), '2026-12-29');
+});
+
 

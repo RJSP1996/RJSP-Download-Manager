@@ -34,6 +34,7 @@ import {
 import { api } from '../lib/api';
 import { desktopSelectTorrentSource, isNativeDesktop } from '../lib/desktop';
 import { SpeedChart } from './SpeedChart';
+import { FolderPickerOverlay } from './FolderPickerOverlay';
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -54,8 +55,11 @@ interface TorrentsViewProps {
   globalSpeedHistory: SpeedSample[];
   engineNote: string;
   dhtNodes?: number;
-  onAddMagnet: (magnetUri: string) => Promise<void>;
-  onUploadTorrent: (file: File) => Promise<void>;
+  defaultTorrentDir?: string;
+  askSaveLocation?: boolean;
+  onToggleAskSaveLocation?: (enabled: boolean) => void;
+  onAddMagnet: (magnetUri: string, saveDir?: string | null) => Promise<void>;
+  onUploadTorrent: (file: File, saveDir?: string | null) => Promise<void>;
   onCreateTorrent: (payload: {
     name?: string;
     sourcePath?: string;
@@ -94,6 +98,9 @@ export function TorrentsView({
   globalSpeedHistory,
   engineNote,
   dhtNodes = 0,
+  defaultTorrentDir,
+  askSaveLocation,
+  onToggleAskSaveLocation,
   onAddMagnet,
   onUploadTorrent,
   onCreateTorrent,
@@ -113,6 +120,9 @@ export function TorrentsView({
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? torrents[0]?.id ?? null);
   const [tab, setTab] = useState<InspectorTab>('general');
   const [magnetInput, setMagnetInput] = useState('');
+  const [saveDir, setSaveDir] = useState<string>(defaultTorrentDir || '');
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [sequentialInput, setSequentialInput] = useState(false);
   const [trackerInput, setTrackerInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [ratioDraft, setRatioDraft] = useState<string>('');
@@ -145,6 +155,12 @@ export function TorrentsView({
       setSelectedId(initialSelectedId);
     }
   }, [initialSelectedId]);
+
+  useEffect(() => {
+    if (defaultTorrentDir && !saveDir) {
+      setSaveDir(defaultTorrentDir);
+    }
+  }, [defaultTorrentDir]);
 
   const filteredTorrents = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -225,7 +241,7 @@ export function TorrentsView({
     if (!magnetInput.trim()) return;
     setError(null);
     try {
-      await onAddMagnet(magnetInput.trim());
+      await onAddMagnet(magnetInput.trim(), saveDir.trim() || null);
       setMagnetInput('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to add magnet link.');
@@ -359,42 +375,93 @@ export function TorrentsView({
         </button>
       </div>
 
-      {/* Add Magnet / .torrent bar */}
+      {/* Add Magnet / .torrent bar with destination folder picker */}
       <form
         onSubmit={(e) => void handleMagnetSubmit(e)}
-        className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-3 flex flex-col sm:flex-row gap-2"
+        className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-3 space-y-2.5"
       >
-        <input
-          type="text"
-          value={magnetInput}
-          onChange={(e) => {
-            setMagnetInput(e.target.value);
-            if (error) setError(null);
-          }}
-          placeholder="Paste magnet:?xt=urn:btih:... link"
-          aria-label="Magnet URI input"
-          className="flex-1 h-8 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] text-xs font-mono-tabular text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
-        />
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="submit"
-            className="vk-btn h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] text-xs font-semibold flex items-center gap-1.5 hover:brightness-110 whitespace-nowrap"
-          >
-            <Magnet className="w-3.5 h-3.5" /> Add Magnet
-          </button>
-          <label className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
-            <Upload className="w-3.5 h-3.5" /> Upload .torrent
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={magnetInput}
+            onChange={(e) => {
+              setMagnetInput(e.target.value);
+              if (error) setError(null);
+            }}
+            placeholder="Paste magnet:?xt=urn:btih:... link"
+            aria-label="Magnet URI input"
+            className="flex-1 h-8 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] text-xs font-mono-tabular text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+          />
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="submit"
+              className="vk-btn h-8 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] text-xs font-semibold flex items-center gap-1.5 hover:brightness-110 whitespace-nowrap"
+            >
+              <Magnet className="w-3.5 h-3.5" /> Add Magnet
+            </button>
+            <label className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+              <Upload className="w-3.5 h-3.5" /> Upload .torrent
+              <input
+                type="file"
+                accept=".torrent"
+                className="sr-only"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    void onUploadTorrent(file, saveDir.trim() || null).catch((err) =>
+                      setError(err instanceof Error ? err.message : 'Invalid .torrent file.'),
+                    );
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* Save Destination Row with Browse and Settings */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]/70 text-xs">
+          <div className="flex items-center gap-2 flex-1 min-w-[260px]">
+            <span className="text-[11px] text-[var(--text-secondary)] whitespace-nowrap flex items-center gap-1">
+              <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" /> Save to:
+            </span>
             <input
-              type="file"
-              accept=".torrent"
-              className="sr-only"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void onUploadTorrent(file).catch((err) => setError(err instanceof Error ? err.message : 'Invalid .torrent file.'));
-                e.target.value = '';
-              }}
+              type="text"
+              value={saveDir}
+              onChange={(e) => setSaveDir(e.target.value)}
+              placeholder="Default torrents folder"
+              className="flex-1 h-7 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
             />
-          </label>
+            <button
+              type="button"
+              onClick={() => setFolderPickerOpen(true)}
+              className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1 shrink-0"
+            >
+              Browse…
+            </button>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sequentialInput}
+                onChange={(e) => setSequentialInput(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              <span>Sequential pieces</span>
+            </label>
+            {onToggleAskSaveLocation && (
+              <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(askSaveLocation)}
+                  onChange={(e) => onToggleAskSaveLocation(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Always prompt location</span>
+              </label>
+            )}
+          </div>
         </div>
       </form>
 
@@ -1303,6 +1370,17 @@ export function TorrentsView({
           </div>
         </div>
       )}
+
+      <FolderPickerOverlay
+        open={folderPickerOpen}
+        initialDir={saveDir || defaultTorrentDir}
+        title="Select Torrent Save Folder"
+        onCancel={() => setFolderPickerOpen(false)}
+        onSelect={(picked) => {
+          setSaveDir(picked);
+          setFolderPickerOpen(false);
+        }}
+      />
     </div>
   );
 }

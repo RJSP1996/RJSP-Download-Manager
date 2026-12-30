@@ -14,8 +14,9 @@ import {
   parseCompactPeers6,
   parseInfoDict,
 } from '../src/shared/bencode';
-import type { FilePriority, SpeedSample, TorrentFileItem, TorrentPeer } from '../src/shared/types';
+import type { FilePriority, ProxySettings, SpeedSample, TorrentFileItem, TorrentPeer } from '../src/shared/types';
 import { computeEtaSeconds, sanitizeFilename } from '../src/shared/utils';
+import { fetchUrlBuffer, isProxyActiveFor } from './proxyAgent';
 import { validateExternalHttpUrl } from './security';
 
 const BLOCK_SIZE = 16384;
@@ -249,6 +250,7 @@ export interface SwarmSessionCallbacks {
     pexEnabled: boolean;
     globalUploadLimitKbps: number;
     incomingPort: number;
+    proxy?: ProxySettings;
   };
   onMetadataResolved: (meta: {
     name: string;
@@ -902,7 +904,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.13.0',
+      v: 'RJSP Download Manager 1.14.0',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;
@@ -1515,6 +1517,23 @@ export class TorrentSwarmSession {
   ): Promise<Buffer> {
     const checked = await validateExternalHttpUrl(urlStr);
     const targetStr = checked.toString();
+    const proxy = this.callbacks.getSettings().proxy;
+    if (isProxyActiveFor(proxy, 'torrents', checked.hostname)) {
+      const resp = await fetchUrlBuffer(targetStr, {
+        scope: 'torrents',
+        proxy,
+        timeoutMs: 10000,
+        maxBytes: Math.max(1024 * 1024, endByte - startByte + 4096),
+        headers: {
+          Range: `bytes=${startByte}-${endByte}`,
+          'User-Agent': 'RJSP-Download-Manager/1.14.0',
+        },
+      });
+      if (resp.statusCode !== 206 && resp.statusCode !== 200) {
+        throw new Error(`WebSeed HTTP ${resp.statusCode}`);
+      }
+      return resp.buffer;
+    }
     return new Promise<Buffer>((resolve, reject) => {
       const client = targetStr.startsWith('https://') ? https : http;
       const req = client.get(
@@ -1522,7 +1541,7 @@ export class TorrentSwarmSession {
         {
           headers: {
             Range: `bytes=${startByte}-${endByte}`,
-            'User-Agent': 'RJSP-Download-Manager/1.13.0',
+            'User-Agent': 'RJSP-Download-Manager/1.14.0',
           },
           timeout: 10000,
         },

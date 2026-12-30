@@ -367,7 +367,7 @@ export function AddDownloadModal({
     setError(null);
     try {
       if (detected === 'magnet') {
-        await onAddMagnet(trimmed, sequential, destinationDir.trim() || null);
+        await onAddMagnet(trimmed, sequential, destinationDir.trim() || defaultTorrentDir);
       } else {
         const scheduledAt = !startImmediately && scheduleTime ? new Date(scheduleTime).getTime() : null;
         await onAddDirect({
@@ -533,7 +533,7 @@ export function AddDownloadModal({
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         if (file) {
-                          void onUploadTorrent(file, folderTouched && destinationDir.trim() ? destinationDir.trim() : null)
+                          void onUploadTorrent(file, destinationDir.trim() || defaultTorrentDir)
                             .then(onClose)
                             .catch((err) => setError(err instanceof Error ? err.message : 'Invalid .torrent file.'));
                         }

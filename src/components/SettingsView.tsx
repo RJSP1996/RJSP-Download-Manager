@@ -9,10 +9,11 @@ import {
   Package,
   Plus,
   RefreshCw,
+  Shield,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AccentPreset, AppSettings, BrowserHostStatus, FileConflictPolicy, LayoutDensity, QueueCompleteAction, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
+import type { AccentPreset, AppSettings, BrowserHostStatus, FileConflictPolicy, LayoutDensity, ProxySettings, ProxyType, QueueCompleteAction, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
 import { formatBytes, formatCustomHeadersText, parseCustomHeadersText } from '../shared/utils';
 import {
   desktopGetBrowserHostStatus,
@@ -33,7 +34,7 @@ interface SettingsViewProps {
   onNotify: (msg: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
-type SettingsTab = 'general' | 'downloads' | 'bittorrent' | 'performance' | 'appearance' | 'desktop';
+type SettingsTab = 'general' | 'downloads' | 'bittorrent' | 'proxy' | 'performance' | 'appearance' | 'desktop';
 
 const ACCENT_OPTIONS: Array<{ id: AccentPreset; label: string; swatch: string }> = [
   { id: 'sky', label: 'Sky', swatch: '#38BDF8' },
@@ -74,9 +75,26 @@ export function SettingsView({
   const [savingPreset, setSavingPreset] = useState(false);
   const [browsingKey, setBrowsingKey] = useState<'defaultDownloadDir' | 'defaultTorrentDir' | 'torrentWatchFolderDir' | null>(null);
 
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<{ ok: boolean; latencyMs: number; error?: string } | null>(null);
+  const proxyDraft: ProxySettings = settings.proxy ?? {
+    enabled: false,
+    type: 'socks5',
+    host: '',
+    port: 1080,
+    username: '',
+    password: '',
+    bypassHosts: 'localhost,127.0.0.1',
+    applyToDirect: true,
+    applyToTorrents: true,
+    applyToRss: true,
+  };
+  const updateProxy = (patch: Partial<ProxySettings>) =>
+    onUpdate({ proxy: { ...proxyDraft, ...patch } });
+
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.13.0';
+  const appVersion = runtime.appVersion || '1.14.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -186,6 +204,7 @@ export function SettingsView({
     { id: 'general', label: 'General', color: 'text-sky-400', border: 'border-sky-400' },
     { id: 'downloads', label: 'Downloads', color: 'text-amber-400', border: 'border-amber-400' },
     { id: 'bittorrent', label: 'BitTorrent', color: 'text-purple-400', border: 'border-purple-400' },
+    { id: 'proxy', label: 'Proxy & SOCKS5', color: 'text-cyan-400', border: 'border-cyan-400' },
     { id: 'performance', label: 'Performance', color: 'text-emerald-400', border: 'border-emerald-400' },
     { id: 'appearance', label: 'Appearance', color: 'text-fuchsia-400', border: 'border-fuchsia-400' },
     { id: 'desktop', label: 'Desktop & Browser', color: 'text-indigo-400', border: 'border-indigo-400' },
@@ -1118,6 +1137,174 @@ export function SettingsView({
               <div>Build Kit: build.bat · scripts/build-windows.ps1 · electron-builder.json</div>
               <div>Browser Host: browser-extension/ · electron/native-host/</div>
               <div>Master Icons: build/icons/icon.ico (16–256px) + PNG set</div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'proxy' && (
+          <div className="space-y-4 text-xs">
+            <div className="flex items-start justify-between gap-4 pb-3 border-b border-[var(--border-subtle)]">
+              <div className="flex items-start gap-2.5">
+                <Shield className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
+                <div>
+                  <h2 className="text-sm font-semibold text-[var(--text-main)]">Proxy &amp; SOCKS5 Routing</h2>
+                  <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                    Route HTTP/HTTPS downloads, torrent trackers/WebSeeds, and RSS feed polling through an HTTP, HTTPS, or SOCKS5 proxy
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={proxyDraft.enabled}
+                onClick={() => void updateProxy({ enabled: !proxyDraft.enabled })}
+                className={`vk-btn w-10 h-5 rounded-full relative shrink-0 transition-colors ${
+                  proxyDraft.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--bg-hover)]'
+                }`}
+              >
+                <span
+                  className={`w-4 h-4 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    proxyDraft.enabled ? 'translate-x-5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Protocol</span>
+                <select
+                  value={proxyDraft.type}
+                  onChange={(e) => void updateProxy({ type: e.target.value as ProxyType })}
+                  className="w-full h-8 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                >
+                  <option value="socks5">SOCKS5</option>
+                  <option value="http">HTTP CONNECT</option>
+                  <option value="https">HTTPS CONNECT</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Host</span>
+                <input
+                  type="text"
+                  value={proxyDraft.host}
+                  onChange={(e) => void updateProxy({ host: e.target.value })}
+                  placeholder="127.0.0.1"
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Port</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={proxyDraft.port}
+                  onChange={(e) => void updateProxy({ port: Number(e.target.value) || 1080 })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Username (optional)</span>
+                <input
+                  type="text"
+                  value={proxyDraft.username}
+                  onChange={(e) => void updateProxy({ username: e.target.value })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Password (optional)</span>
+                <input
+                  type="password"
+                  value={proxyDraft.password}
+                  onChange={(e) => void updateProxy({ password: e.target.value })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[var(--text-secondary)]">Bypass Hosts (comma-separated, supports *.local)</span>
+              <input
+                type="text"
+                value={proxyDraft.bypassHosts}
+                onChange={(e) => void updateProxy({ bypassHosts: e.target.value })}
+                placeholder="localhost, 127.0.0.1, *.local"
+                className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+              />
+            </label>
+
+            <div className="pt-1 space-y-2">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">Apply proxy to:</div>
+              <div className="flex flex-wrap gap-5">
+                <label className="flex items-center gap-2 cursor-pointer text-[var(--text-main)]">
+                  <input
+                    type="checkbox"
+                    checked={proxyDraft.applyToDirect}
+                    onChange={(e) => void updateProxy({ applyToDirect: e.target.checked })}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>Direct HTTP/HTTPS Downloads</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-[var(--text-main)]">
+                  <input
+                    type="checkbox"
+                    checked={proxyDraft.applyToTorrents}
+                    onChange={(e) => void updateProxy({ applyToTorrents: e.target.checked })}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>Torrents (Trackers &amp; WebSeeds)</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-[var(--text-main)]">
+                  <input
+                    type="checkbox"
+                    checked={proxyDraft.applyToRss}
+                    onChange={(e) => void updateProxy({ applyToRss: e.target.checked })}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>RSS Feeds</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                disabled={testingProxy || !proxyDraft.host.trim()}
+                onClick={() => {
+                  setTestingProxy(true);
+                  setProxyTestResult(null);
+                  void api
+                    .testProxy(proxyDraft)
+                    .then((res) => {
+                      setProxyTestResult(res);
+                      onNotify(
+                        res.ok ? `Proxy connected (${res.latencyMs} ms)` : res.error || 'Proxy test failed.',
+                        res.ok ? 'success' : 'error',
+                      );
+                    })
+                    .catch((err) => {
+                      const msg = err instanceof Error ? err.message : 'Proxy test failed.';
+                      setProxyTestResult({ ok: false, latencyMs: 0, error: msg });
+                      onNotify(msg, 'error');
+                    })
+                    .finally(() => setTestingProxy(false));
+                }}
+                className="vk-btn h-8 px-3.5 rounded-md bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 disabled:opacity-50"
+              >
+                {testingProxy ? 'Testing…' : 'Test Proxy Connection'}
+              </button>
+              {proxyTestResult && (
+                <span className={`text-xs font-mono-tabular ${proxyTestResult.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {proxyTestResult.ok
+                    ? `Reachable in ${proxyTestResult.latencyMs} ms`
+                    : proxyTestResult.error || 'Connection failed'}
+                </span>
+              )}
             </div>
           </div>
         )}

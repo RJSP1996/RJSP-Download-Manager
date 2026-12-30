@@ -1,15 +1,22 @@
 import type {
+  AnalyticsSummary,
   AppSettings,
   AppSnapshot,
+  AutoRule,
+  ConversionJob,
   DownloadItem,
   FileConflictPolicy,
   FilePriority,
   MediaConvertFormat,
   ProbeResult,
+  ProxySettings,
+  RssFeed,
+  RssFeedItem,
   ScheduleRule,
   SitePreset,
   StorageBrowseResult,
   TorrentItem,
+  VideoPreset,
   YouTubeFormat,
   YouTubePlaylistInfo,
 } from '../shared/types';
@@ -220,6 +227,68 @@ export const api = {
     }),
   deleteSitePreset: (id: string) =>
     requestJson<{ ok: true }>(`/api/site-presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listAutoRules: () => requestJson<AutoRule[]>('/api/rules'),
+  saveAutoRule: (rule: Partial<AutoRule> & { name: string; pattern: string }) =>
+    requestJson<AutoRule>('/api/rules', {
+      method: 'POST',
+      body: JSON.stringify(rule),
+    }),
+  deleteAutoRule: (id: string) =>
+    requestJson<{ ok: true }>(`/api/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testAutoRule: (url: string, filename: string) =>
+    requestJson<{ matched: AutoRule | null }>('/api/rules/test', {
+      method: 'POST',
+      body: JSON.stringify({ url, filename }),
+    }),
+
+  testProxy: (proxy: Partial<ProxySettings>) =>
+    requestJson<{ ok: boolean; latencyMs: number; error?: string }>('/api/proxy/test', {
+      method: 'POST',
+      body: JSON.stringify(proxy),
+    }),
+
+  listRssFeeds: () => requestJson<RssFeed[]>('/api/rss'),
+  saveRssFeed: (feed: Partial<RssFeed> & { url: string }) =>
+    requestJson<RssFeed>('/api/rss', {
+      method: 'POST',
+      body: JSON.stringify(feed),
+    }),
+  deleteRssFeed: (id: string) =>
+    requestJson<{ ok: true }>(`/api/rss/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  checkRssFeed: (id: string) =>
+    requestJson<{ ok: boolean; matched: number; totalItems: number; error?: string }>(
+      `/api/rss/${encodeURIComponent(id)}/check`,
+      { method: 'POST' },
+    ),
+  checkAllRssFeeds: () =>
+    requestJson<{ checked: number; matched: number }>('/api/rss/check-all', { method: 'POST' }),
+  listRssItems: (feedId: string) =>
+    requestJson<RssFeedItem[]>(`/api/rss/${encodeURIComponent(feedId)}/items`),
+
+  listConversionJobs: () => requestJson<ConversionJob[]>('/api/converter/jobs'),
+  enqueueConversion: (payload: {
+    sourceDownloadId: string;
+    format: MediaConvertFormat;
+    bitrateKbps?: number;
+    videoPreset?: VideoPreset;
+  }) =>
+    requestJson<ConversionJob>('/api/converter/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelConversion: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/converter/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  retryConversion: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/converter/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+  deleteConversion: (id: string) =>
+    requestJson<{ ok: true }>(`/api/converter/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  clearCompletedConversions: () =>
+    requestJson<{ ok: true }>('/api/converter/clear-completed', { method: 'POST' }),
+
+  getAnalytics: (days = 30) =>
+    requestJson<AnalyticsSummary>(`/api/analytics?days=${encodeURIComponent(days)}`),
+  getAnalyticsExportUrl: (days = 30) => `/api/analytics/export?days=${encodeURIComponent(days)}`,
 
   deleteHistoryEntry: (id: string) =>
     requestJson<{ ok: true }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),

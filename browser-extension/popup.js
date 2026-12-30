@@ -4,9 +4,27 @@ const DESKTOP_API_BASE = 'http://127.0.0.1:37419';
 
 const statusEl = document.getElementById('status');
 const badgeEl = document.getElementById('host-badge');
+const speedsEl = document.getElementById('speeds');
+const proxyPillEl = document.getElementById('proxy-pill');
+const chipActive = document.getElementById('chip-active');
+const chipRules = document.getElementById('chip-rules');
+const chipRss = document.getElementById('chip-rss');
+const chipConv = document.getElementById('chip-conv');
 const autoToggle = document.getElementById('auto-intercept');
 const cookiesToggle = document.getElementById('intercept-cookies');
 const urlInput = document.getElementById('url');
+
+function formatRate(bps) {
+  if (!bps || bps <= 0) return '0 B/s';
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  let v = Number(bps);
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
 
 function sendViaNativeHost(payload) {
   return new Promise((resolve) => {
@@ -50,8 +68,10 @@ async function getCookiesIfEnabled(url) {
 async function sendViaLocalHttp(payload) {
   try {
     if (payload && payload.ping === true) {
-      const resp = await fetch(`${DESKTOP_API_BASE}/api/health`);
-      return { ok: resp.ok, via: 'http' };
+      const resp = await fetch(`${DESKTOP_API_BASE}/api/extension/status`, { cache: 'no-store' });
+      if (!resp.ok) return { ok: false };
+      const data = await resp.json();
+      return { ok: true, data, via: 'http' };
     }
     const url = Rules.normalizeInterceptUrl(payload?.url || '');
     const isMagnet = Rules.isMagnetUrl(url);
@@ -66,6 +86,7 @@ async function sendViaLocalHttp(payload) {
         url,
         referrer: payload?.referrer || undefined,
         cookie: cookie || undefined,
+        convertFormat: payload?.convertFormat || undefined,
         userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
       }),
     });
@@ -81,19 +102,43 @@ async function sendViaLocalHttp(payload) {
 
 async function checkHost() {
   const httpRes = await sendViaLocalHttp({ ping: true });
-  if (httpRes.ok) {
-    badgeEl.textContent = 'Connected';
+  if (httpRes.ok && httpRes.data) {
+    const data = httpRes.data;
+    badgeEl.textContent = `v${data.version || '1.14.0'}`;
     badgeEl.classList.add('ok');
+
+    speedsEl.textContent = `↓ ${formatRate(data.totalDownloadBps)} · ↑ ${formatRate(data.totalUploadBps)}`;
+    if (data.proxy?.enabled) {
+      proxyPillEl.textContent = `Proxy: ${String(data.proxy.type).toUpperCase()}`;
+      proxyPillEl.classList.add('ok');
+    } else {
+      proxyPillEl.textContent = 'Proxy: OFF';
+      proxyPillEl.classList.remove('ok');
+    }
+
+    const totalActive = (data.activeDownloads || 0) + (data.activeTorrents || 0);
+    chipActive.textContent = `${totalActive} Active`;
+    if (totalActive > 0) chipActive.classList.add('active');
+
+    chipRules.textContent = `${data.enabledRules || 0} Rules`;
+    chipRss.textContent = `${data.enabledRssFeeds || 0} RSS`;
+    chipConv.textContent = `${data.activeConversions || 0} Conv`;
+    if (data.activeConversions > 0) chipConv.classList.add('active');
     return;
   }
+
   const nativeRes = await sendViaNativeHost({ ping: true });
   if (nativeRes.ok) {
     badgeEl.textContent = 'Native Ready';
     badgeEl.classList.add('ok');
+    speedsEl.textContent = 'Desktop Running';
     return;
   }
+
   badgeEl.textContent = 'App Closed';
   badgeEl.classList.remove('ok');
+  speedsEl.textContent = 'Engine offline';
+  proxyPillEl.textContent = 'Offline';
 }
 
 chrome.storage.local.get({ autoIntercept: true, interceptCookies: true }, (cfg) => {
@@ -120,17 +165,20 @@ cookiesToggle.addEventListener('change', () => {
   });
 });
 
-async function dispatchUrl(url, referrer) {
+async function dispatchUrl(url, referrer, convertFormat) {
   statusEl.textContent = 'Sending to RJSP Download Manager…';
-  let res = await sendViaLocalHttp({ url, referrer });
+  let res = await sendViaLocalHttp({ url, referrer, convertFormat });
   if (!res.ok) {
-    res = await sendViaNativeHost({ url, referrer });
+    res = await sendViaNativeHost({ url, referrer, convertFormat });
   }
   if (!res.ok) {
     statusEl.textContent = res.error || 'Open RJSP Download Manager on Windows first.';
   } else {
-    statusEl.textContent = 'Queued in RJSP Download Manager.';
+    statusEl.textContent = convertFormat
+      ? 'Queued & set to auto-convert to MP3.'
+      : 'Queued in RJSP Download Manager.';
     urlInput.value = '';
+    void checkHost();
   }
 }
 
@@ -151,7 +199,48 @@ document.getElementById('send-tab').addEventListener('click', () => {
       statusEl.textContent = 'No downloadable URL on active tab.';
       return;
     }
-    void dispatchUrl(activeUrl);
+    void dispatchUrl(activeUrl, activeUrl);
+  });
+});
+
+document.getElementById('convert-tab-mp3').addEventListener('click', () => {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    void chrome.runtime.lastError;
+    const activeUrl = tabs && tabs[0] ? tabs[0].url : '';
+    if (!activeUrl || !/^(https?|ftps?):\/\//i.test(activeUrl)) {
+      statusEl.textContent = 'No downloadable media URL on active tab.';
+      return;
+    }
+    void dispatchUrl(activeUrl, activeUrl, 'mp3');
+  });
+});
+
+document.getElementById('sub-rss').addEventListener('click', () => {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    void chrome.runtime.lastError;
+    const activeUrl = tabs && tabs[0] ? tabs[0].url : '';
+    if (!activeUrl || !/^https?:\/\//i.test(activeUrl)) {
+      statusEl.textContent = 'No valid URL on active tab.';
+      return;
+    }
+    statusEl.textContent = 'Subscribing RSS feed…';
+    fetch(`${DESKTOP_API_BASE}/api/rss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: activeUrl, name: tabs[0]?.title || undefined }),
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data && !data.error) {
+          statusEl.textContent = `Subscribed to ${data.name || 'feed'}.`;
+          void checkHost();
+        } else {
+          statusEl.textContent = data?.error || 'Failed to subscribe.';
+        }
+      })
+      .catch(() => {
+        statusEl.textContent = 'Open RJSP Download Manager on Windows first.';
+      });
   });
 });
 

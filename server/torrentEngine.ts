@@ -9,6 +9,7 @@ import type { FilePriority, SpeedSample, TorrentItem, TorrentPeer, TorrentTracke
 import { buildMagnetUri, parseMagnetUri, sanitizeFilename } from '../src/shared/utils';
 import { db, DATA_DIR, DEFAULT_DOWNLOADS_DIR } from './database';
 import { DhtDiscoveryClient, LpdDiscoveryClient } from './dhtClient';
+import { fetchUrlBuffer, isProxyActiveFor } from './proxyAgent';
 import { assertAllowedStorageDir, resolveSafeChildPath, validateExternalHttpUrl } from './security';
 import { announceUdpTracker, type DiscoveredPeer, TorrentSwarmSession } from './torrentSwarm';
 
@@ -43,7 +44,7 @@ export class TorrentEngine {
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK1130-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1140-'), crypto.randomBytes(12)]);
     fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
     this.startIncomingListener();
     this.restoreActiveSessions();
@@ -342,6 +343,7 @@ export class TorrentEngine {
             pexEnabled: s.pexEnabled,
             globalUploadLimitKbps: s.globalUploadLimitKbps,
             incomingPort: s.incomingPort,
+            proxy: s.proxy,
           };
         },
         onMetadataResolved: (meta) => {
@@ -848,7 +850,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.13.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.14.0');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 
@@ -1088,6 +1090,50 @@ export class TorrentEngine {
     peerList: DiscoveredPeer[];
     message: string;
   }> {
+    const parsed = new URL(urlStr);
+    const settings = db.getSettings();
+    if (isProxyActiveFor(settings.proxy, 'torrents', parsed.hostname)) {
+      const resp = await fetchUrlBuffer(urlStr, {
+        scope: 'torrents',
+        proxy: settings.proxy,
+        timeoutMs: 8000,
+        maxBytes: 2 * 1024 * 1024,
+      });
+      if (resp.statusCode >= 400) {
+        throw new Error(`HTTP ${resp.statusCode}`);
+      }
+      const decoded = decodeBencode(new Uint8Array(resp.buffer));
+      if (!(decoded instanceof Map)) {
+        throw new Error('Invalid tracker response');
+      }
+      const failure = decoded.get('failure reason');
+      if (failure instanceof Uint8Array) {
+        throw new Error(Buffer.from(failure).toString('utf8'));
+      }
+      const complete = Number(decoded.get('complete') ?? 0) || 0;
+      const incomplete = Number(decoded.get('incomplete') ?? 0) || 0;
+      const peerList: DiscoveredPeer[] = [];
+      const peersVal = decoded.get('peers');
+      if (peersVal instanceof Uint8Array) {
+        for (const p of parseCompactPeers(peersVal)) {
+          peerList.push({ address: p.address, port: p.port });
+        }
+      }
+      const peers6Val = decoded.get('peers6');
+      if (peers6Val instanceof Uint8Array) {
+        for (const p of parseCompactPeers6(peers6Val)) {
+          peerList.push({ address: p.address, port: p.port });
+        }
+      }
+      return {
+        seeds: complete,
+        leechers: incomplete,
+        peers: peerList.length || complete + incomplete,
+        peerList,
+        message: 'Working (via proxy)',
+      };
+    }
+
     return new Promise((resolve, reject) => {
       const client = urlStr.startsWith('https://') ? https : http;
       const req = client.get(urlStr, { timeout: 7000 }, (res) => {

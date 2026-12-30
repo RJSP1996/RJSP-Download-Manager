@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
+import tls from 'node:tls';
 import type { DownloadCategory, DownloadItem, DownloadSegment, FileConflictPolicy, ProbeResult, YouTubeFormat } from '../src/shared/types';
 import {
   buildSitePresetHeaders,
@@ -13,12 +15,14 @@ import {
   extractFilenameFromUrl,
   findMatchingSitePreset,
   INTERNAL_TEST_SCHEME,
+  matchAutoRule,
   parseMagnetUri,
   sanitizeFilename,
 } from '../src/shared/utils';
 import { extractArchiveFile, isSupportedArchive, type ExtractResult } from './archiveExtractor';
 import { DATA_DIR, db, DEFAULT_DOWNLOADS_DIR } from './database';
 import { downloadFtpRange, probeFtp } from './ftpClient';
+import { isProxyActiveFor, openProxyTunnel } from './proxyAgent';
 import {
   assertAllowedStorageDir,
   assertInsideDirectory,
@@ -115,9 +119,14 @@ export class DirectDownloadEngine {
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private liveStageLabels = new Map<string, string>();
   private onChange: () => void;
+  private onCompleted: ((item: DownloadItem) => void) | null = null;
   private keepAliveHttp = new http.Agent({ keepAlive: true, maxSockets: 64 });
   private keepAliveHttps = new https.Agent({ keepAlive: true, maxSockets: 64 });
   private effectiveDownloadLimitBps = 0;
+
+  setOnCompleted(cb: (item: DownloadItem) => void): void {
+    this.onCompleted = cb;
+  }
 
   getLiveStageLabel(id: string): string | null {
     return this.liveStageLabels.get(id) ?? null;
@@ -378,6 +387,24 @@ export class DirectDownloadEngine {
     return { ...out, ...extra };
   }
 
+  private async prepareProxyConnection(
+    url: URL,
+    timeoutMs: number,
+  ): Promise<{ createConnection?: () => net.Socket; proxied: boolean }> {
+    const proxy = db.getSettings().proxy;
+    if (!isProxyActiveFor(proxy, 'direct', url.hostname) || !proxy) {
+      return { proxied: false };
+    }
+    const isHttps = url.protocol === 'https:';
+    const port = url.port ? Number(url.port) : isHttps ? 443 : 80;
+    const rawTunnel = await openProxyTunnel(proxy, url.hostname, port, timeoutMs);
+    const socket = isHttps ? tls.connect({ socket: rawTunnel, servername: url.hostname }) : rawTunnel;
+    return {
+      proxied: true,
+      createConnection: () => socket,
+    };
+  }
+
   private async probeHttpWithRedirects(
     url: URL,
     redirectCount: number,
@@ -388,6 +415,7 @@ export class DirectDownloadEngine {
     const initialHost = originHost ?? url.origin;
     const crossOrigin = url.origin !== initialHost;
     const fallbackToRange = () => this.probeRangeFallback(url, 0, customHeaders, initialHost);
+    const proxyConn = await this.prepareProxyConnection(url, 8000);
     return new Promise((resolve, reject) => {
       const client = url.protocol === 'https:' ? https : http;
       const headers = this.buildRequestHeaders(customHeaders, { Connection: 'close' }, crossOrigin);
@@ -404,7 +432,13 @@ export class DirectDownloadEngine {
       };
       const req = client.request(
         url,
-        { method: 'HEAD', agent: undefined, headers, timeout: 8000 },
+        {
+          method: 'HEAD',
+          agent: proxyConn.proxied ? false : undefined,
+          ...(proxyConn.createConnection ? { createConnection: proxyConn.createConnection } : {}),
+          headers,
+          timeout: 8000,
+        },
         async (res) => {
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400 && res.headers.location) {
@@ -475,6 +509,7 @@ export class DirectDownloadEngine {
     if (redirectCount > MAX_REDIRECTS) throw new Error('Too many redirects while probing URL.');
     const initialHost = originHost ?? url.origin;
     const crossOrigin = url.origin !== initialHost;
+    const proxyConn = await this.prepareProxyConnection(url, 8000);
     return new Promise((resolve, reject) => {
       const client = url.protocol === 'https:' ? https : http;
       const headers = this.buildRequestHeaders(
@@ -495,7 +530,13 @@ export class DirectDownloadEngine {
       };
       const req = client.request(
         url,
-        { method: 'GET', headers, timeout: 8000 },
+        {
+          method: 'GET',
+          agent: proxyConn.proxied ? false : undefined,
+          ...(proxyConn.createConnection ? { createConnection: proxyConn.createConnection } : {}),
+          headers,
+          timeout: 8000,
+        },
         async (res) => {
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400 && res.headers.location) {
@@ -604,17 +645,21 @@ export class DirectDownloadEngine {
       protocol === 'youtube' && youtubeFormat
         ? ensureMediaExtension(rawName, youtubeFormat)
         : sanitizeFilename(rawName);
-    const category = protocol === 'youtube' ? (youtubeFormat === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(filename);
+    const matchedRule = matchAutoRule(url, filename, db.listAutoRules());
+    const category = matchedRule?.targetCategory
+      ?? (protocol === 'youtube' ? (youtubeFormat === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(filename));
     let destDir: string;
-    if (input.destinationDir?.trim()) {
+    const requestedDir = input.destinationDir?.trim() || matchedRule?.destinationDir?.trim() || '';
+    if (requestedDir) {
       const configuredRoots = [
         DATA_DIR,
         DEFAULT_DOWNLOADS_DIR,
         settings.defaultDownloadDir,
         settings.defaultTorrentDir,
         ...Object.values(settings.categoryFolderMap ?? {}),
+        ...db.listAutoRules().map((r) => r.destinationDir).filter((d): d is string => Boolean(d && d.trim())),
       ];
-      destDir = assertAllowedStorageDir(input.destinationDir.trim(), configuredRoots);
+      destDir = assertAllowedStorageDir(requestedDir, configuredRoots);
       fs.mkdirSync(destDir, { recursive: true });
     } else {
       destDir = resolveCategoryDir(
@@ -641,14 +686,20 @@ export class DirectDownloadEngine {
       ? Math.round(matchedPreset.speedLimitKbps)
       : 0;
 
-    const requestedConn = input.connections ?? (presetMaxConn > 0 ? presetMaxConn : settings.defaultConnectionsPerDownload);
+    const ruleConn = matchedRule?.connections && matchedRule.connections > 0 ? matchedRule.connections : 0;
+    const ruleSpeedCapKbps = matchedRule?.speedLimitKbps && matchedRule.speedLimitKbps > 0 ? matchedRule.speedLimitKbps : 0;
+    const requestedConn = input.connections ?? (ruleConn > 0 ? ruleConn : presetMaxConn > 0 ? presetMaxConn : settings.defaultConnectionsPerDownload);
     const cappedConn = presetMaxConn > 0 ? Math.min(requestedConn, presetMaxConn) : requestedConn;
     const maxConn = settings.lowResourceMode ? Math.min(4, cappedConn) : cappedConn;
     const connections = protocol === 'youtube' ? 1 : Math.max(1, Math.min(16, maxConn));
     const effectiveSpeedLimitKbps =
       input.speedLimitKbps && input.speedLimitKbps > 0
         ? Math.max(0, Math.round(input.speedLimitKbps))
-        : presetSpeedCapKbps;
+        : ruleSpeedCapKbps > 0
+          ? Math.round(ruleSpeedCapKbps)
+          : presetSpeedCapKbps;
+    const effectivePriority = input.priority ?? (matchedRule?.priority && matchedRule.priority > 0 ? matchedRule.priority : 5);
+    const shouldStartPaused = Boolean(matchedRule?.startPaused) && input.startImmediately === undefined;
     const existing = db.listDownloads();
 
     const id = `dl_${crypto.randomUUID().slice(0, 12)}`;
@@ -666,11 +717,11 @@ export class DirectDownloadEngine {
       downloadedBytes: 0,
       speedBps: 0,
       etaSeconds: null,
-      status: isScheduled ? 'scheduled' : 'queued',
+      status: isScheduled ? 'scheduled' : shouldStartPaused ? 'paused' : 'queued',
       connections,
       activeConnections: 0,
       supportsResume: protocol === 'internal-test' || protocol === 'youtube',
-      priority: input.priority ?? 5,
+      priority: effectivePriority,
       queuePosition: existing.length + 1,
       retries: 0,
       maxRetries: settings.maxRetries,
@@ -701,9 +752,12 @@ export class DirectDownloadEngine {
     }
 
     db.insertDownload(item);
+    if (matchedRule) {
+      db.incrementAutoRuleMatch(matchedRule.id);
+    }
     this.onChange();
 
-    if (!isScheduled && input.startImmediately !== false) {
+    if (!isScheduled && !shouldStartPaused && input.startImmediately !== false) {
       void this.startDownload(id);
     }
 
@@ -1279,15 +1333,23 @@ export class DirectDownloadEngine {
       const runWithRedirects = async (currentUrl: URL, redirectCount: number): Promise<void> => {
         if (redirectCount > MAX_REDIRECTS) throw new Error('Too many redirects while downloading.');
         const crossOrigin = currentUrl.origin !== targetUrl.origin;
+        const proxyConn = await this.prepareProxyConnection(currentUrl, 20000);
         await new Promise<void>((resolve, reject) => {
           const client = currentUrl.protocol === 'https:' ? https : http;
-          const agent = currentUrl.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
+          const agent = proxyConn.proxied ? false : currentUrl.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
           const extra: Record<string, string> = isRange ? { Range: `bytes=${startOffset}-${seg.endByte}` } : {};
           const headers = this.buildRequestHeaders(item.customHeaders, extra, crossOrigin);
 
           const req = client.request(
             currentUrl,
-            { method: 'GET', agent, headers, signal: controller.signal, timeout: 20000 },
+            {
+              method: 'GET',
+              agent,
+              ...(proxyConn.createConnection ? { createConnection: proxyConn.createConnection } : {}),
+              headers,
+              signal: controller.signal,
+              timeout: 20000,
+            },
             async (res) => {
               const status = res.statusCode ?? 0;
               if (status >= 300 && status < 400 && res.headers.location) {
@@ -1708,6 +1770,17 @@ export class DirectDownloadEngine {
       checksum: checksumActual,
       completedAt,
     });
+    if (verified) {
+      db.recordDailyTransfer({ downloadBytes: totalWritten, completedCount: 1 });
+      const completedItem = db.getDownload(latest.id);
+      if (completedItem && this.onCompleted) {
+        try {
+          this.onCompleted(completedItem);
+        } catch {
+          // Do not break completion state if post-action fails
+        }
+      }
+    }
     this.onChange();
   }
 

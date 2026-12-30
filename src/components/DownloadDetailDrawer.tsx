@@ -19,6 +19,7 @@ interface DownloadDetailDrawerProps {
   onSetSpeedLimit?: (id: string, kbps: number) => Promise<void>;
   onExtractArchive?: (id: string) => Promise<void>;
   onConvert?: (id: string, format: MediaConvertFormat, bitrateKbps?: number) => Promise<void>;
+  onQueueConvert?: (id: string, format: MediaConvertFormat, bitrateKbps?: number) => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
   onCopy?: (text: string, label: string) => void;
   onPreview?: (item: DownloadItem) => void;
@@ -33,6 +34,7 @@ export function DownloadDetailDrawer({
   onSetSpeedLimit,
   onExtractArchive,
   onConvert,
+  onQueueConvert,
   onRevealFolder,
   onCopy,
   onPreview,
@@ -326,6 +328,17 @@ export function DownloadDetailDrawer({
                   {converting ? 'Starting…' : `Convert`}
                 </button>
               </div>
+              {onQueueConvert && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onQueueConvert(item.id, convertFormat, convertFormat === 'mp3' ? convertBitrate : undefined)
+                  }
+                  className="vk-btn w-full h-7 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                >
+                  Send to Media Converter Queue ({convertFormat.toUpperCase()})
+                </button>
+              )}
             </div>
           </div>
         )}

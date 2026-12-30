@@ -17,6 +17,7 @@ import {
   desktopNotify,
   desktopOnExternalTorrent,
   desktopOnMiniModeChanged,
+  desktopOnTrayNavigate,
   desktopOnTrayOpenAddModal,
   desktopReadClipboardText,
   desktopRunQueueCompleteAction,
@@ -38,6 +39,12 @@ const DownloadDetailDrawer = lazy(() =>
 );
 const TorrentsView = lazy(() => import('./components/TorrentsView').then((m) => ({ default: m.TorrentsView })));
 const SchedulerView = lazy(() => import('./components/SchedulerView').then((m) => ({ default: m.SchedulerView })));
+const AutoRulesView = lazy(() => import('./components/AutoRulesView').then((m) => ({ default: m.AutoRulesView })));
+const RssFeedsView = lazy(() => import('./components/RssFeedsView').then((m) => ({ default: m.RssFeedsView })));
+const ConverterQueueView = lazy(() =>
+  import('./components/ConverterQueueView').then((m) => ({ default: m.ConverterQueueView })),
+);
+const AnalyticsView = lazy(() => import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
 const CategoriesView = lazy(() => import('./components/CategoriesView').then((m) => ({ default: m.CategoriesView })));
 const HistoryView = lazy(() => import('./components/HistoryView').then((m) => ({ default: m.HistoryView })));
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
@@ -388,10 +395,15 @@ export default function App() {
     const offMini = desktopOnMiniModeChanged((enabled) => {
       setMiniOverlayOpen(enabled);
     });
+    const offTrayNav = desktopOnTrayNavigate((section) => {
+      setCategoryFilter(null);
+      setActiveNav(section);
+    });
     return () => {
       offExt();
       offTrayAdd();
       offMini();
+      offTrayNav();
     };
   }, [notify, refreshSnapshot]);
 
@@ -640,6 +652,9 @@ export default function App() {
     seeding: snapshot.stats.seedingTorrents,
     queue: snapshot.stats.queuedDownloads,
     scheduled: snapshot.stats.scheduledDownloads,
+    rules: snapshot.stats.enabledRules ?? (snapshot.autoRules?.filter((r) => r.enabled).length ?? 0),
+    rss: snapshot.stats.enabledRssFeeds ?? (snapshot.rssFeeds?.filter((f) => f.enabled).length ?? 0),
+    converter: (snapshot.stats.activeConversions ?? 0) + (snapshot.stats.queuedConversions ?? 0),
   };
 
   if (isNativeDesktop() && miniOverlayOpen) {
@@ -841,7 +856,15 @@ export default function App() {
             globalSpeedHistory={snapshot.speedHistory}
             engineNote={snapshot.runtime.torrentEngineNote}
             dhtNodes={snapshot.runtime.dhtNodes}
-            onAddMagnet={async (uri) => {
+            defaultTorrentDir={snapshot.settings.defaultTorrentDir}
+            askSaveLocation={snapshot.settings.askSaveLocation}
+            onToggleAskSaveLocation={(val) => void handleUpdateSettings({ askSaveLocation: val })}
+            onAddMagnet={async (uri, saveDir) => {
+              if (saveDir) {
+                await api.addMagnet(uri, { saveDir });
+                notify('Magnet link parsed and added.', 'success');
+                return;
+              }
               if (snapshot.settings.askSaveLocation) {
                 setPendingSaveTarget({ kind: 'magnet', magnetUri: uri });
                 return;
@@ -879,7 +902,15 @@ export default function App() {
             globalSpeedHistory={snapshot.speedHistory}
             engineNote={snapshot.runtime.torrentEngineNote}
             dhtNodes={snapshot.runtime.dhtNodes}
-            onAddMagnet={async (uri) => {
+            defaultTorrentDir={snapshot.settings.defaultTorrentDir}
+            askSaveLocation={snapshot.settings.askSaveLocation}
+            onToggleAskSaveLocation={(val) => void handleUpdateSettings({ askSaveLocation: val })}
+            onAddMagnet={async (uri, saveDir) => {
+              if (saveDir) {
+                await api.addMagnet(uri, { saveDir });
+                notify('Magnet link parsed and added.', 'success');
+                return;
+              }
               if (snapshot.settings.askSaveLocation) {
                 setPendingSaveTarget({ kind: 'magnet', magnetUri: uri });
                 return;
@@ -916,6 +947,93 @@ export default function App() {
             onSaveRule={handleSaveSchedule}
             onDeleteRule={(id) => api.deleteSchedule(id).then(() => notify('Schedule rule deleted.', 'info'))}
             onStartDownloadNow={(id) => api.resumeDownload(id).then(() => notify('Download started immediately.', 'info'))}
+          />
+        );
+
+      case 'rules':
+        return (
+          <AutoRulesView
+            rules={snapshot.autoRules ?? []}
+            onSaveRule={async (rule) => {
+              await api.saveAutoRule(rule);
+              await refreshSnapshot();
+            }}
+            onDeleteRule={async (id) => {
+              await api.deleteAutoRule(id);
+              notify('Auto-rule deleted.', 'info');
+              await refreshSnapshot();
+            }}
+            onTestRule={(url, filename) => api.testAutoRule(url, filename)}
+            onNotify={notify}
+          />
+        );
+
+      case 'rss':
+        return (
+          <RssFeedsView
+            feeds={snapshot.rssFeeds ?? []}
+            onSaveFeed={async (feed) => {
+              await api.saveRssFeed(feed);
+              await refreshSnapshot();
+            }}
+            onDeleteFeed={async (id) => {
+              await api.deleteRssFeed(id);
+              notify('RSS feed removed.', 'info');
+              await refreshSnapshot();
+            }}
+            onCheckFeed={async (id) => {
+              const res = await api.checkRssFeed(id);
+              await refreshSnapshot();
+              return res;
+            }}
+            onCheckAll={async () => {
+              const res = await api.checkAllRssFeeds();
+              await refreshSnapshot();
+              return res;
+            }}
+            onLoadItems={(feedId) => api.listRssItems(feedId)}
+            onQueueUrl={async (url) => {
+              await handleQuickAdd(url);
+            }}
+            onNotify={notify}
+          />
+        );
+
+      case 'converter':
+        return (
+          <ConverterQueueView
+            jobs={snapshot.conversionJobs ?? []}
+            downloads={snapshot.downloads}
+            onEnqueue={async (payload) => {
+              await api.enqueueConversion(payload);
+              await refreshSnapshot();
+            }}
+            onCancel={async (id) => {
+              await api.cancelConversion(id);
+              await refreshSnapshot();
+            }}
+            onRetry={async (id) => {
+              await api.retryConversion(id);
+              await refreshSnapshot();
+            }}
+            onDelete={async (id) => {
+              await api.deleteConversion(id);
+              await refreshSnapshot();
+            }}
+            onClearCompleted={async () => {
+              await api.clearCompletedConversions();
+              await refreshSnapshot();
+            }}
+            onNotify={notify}
+          />
+        );
+
+      case 'analytics':
+        return (
+          <AnalyticsView
+            initialSummary={snapshot.analyticsSummary}
+            onFetchAnalytics={(days) => api.getAnalytics(days)}
+            getExportUrl={(days) => api.getAnalyticsExportUrl(days)}
           />
         );
 
@@ -1197,6 +1315,18 @@ export default function App() {
                 )
                 .catch((err) =>
                   notify(err instanceof Error ? err.message : 'Conversion failed to start.', 'error'),
+                )
+            }
+            onQueueConvert={(id, format, bitrateKbps) =>
+              api
+                .enqueueConversion({ sourceDownloadId: id, format, bitrateKbps })
+                .then(() => {
+                  notify(`Added to Media Converter Queue (${format.toUpperCase()}).`, 'success');
+                  setSelectedDownloadId(null);
+                  setActiveNav('converter');
+                })
+                .catch((err) =>
+                  notify(err instanceof Error ? err.message : 'Could not queue conversion.', 'error'),
                 )
             }
             onRevealFolder={handleRevealFolder}

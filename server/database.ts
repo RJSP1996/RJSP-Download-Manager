@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AnalyticsSummary,
   AppSettings,
+  AutoRule,
+  AutoRuleMatchType,
+  ConversionJob,
+  ConversionJobStatus,
   DownloadCategory,
   DownloadItem,
   DownloadSegment,
@@ -11,6 +16,9 @@ import type {
   FilePriority,
   HistoryEntry,
   LinkType,
+  MediaConvertFormat,
+  RssFeed,
+  RssFeedItem,
   ScheduleRule,
   SitePreset,
   SpeedSample,
@@ -18,8 +26,11 @@ import type {
   TorrentItem,
   TorrentStatus,
   TorrentTracker,
+  TransferDailyStat,
+  VideoPreset,
   YouTubeFormat,
 } from '../src/shared/types';
+import { formatDateKey } from '../src/shared/utils';
 
 export const DATA_DIR = path.resolve(
   process.env.VEKTOR_DATA_DIR || process.env.RJSP_DATA_DIR || path.join(process.cwd(), 'data'),
@@ -80,6 +91,18 @@ export function getDefaultSettings(): AppSettings {
     theme: 'charcoal',
     accent: 'sky',
     density: 'comfortable',
+    proxy: {
+      enabled: false,
+      type: 'socks5',
+      host: '',
+      port: 1080,
+      username: '',
+      password: '',
+      applyToDirect: true,
+      applyToTorrents: true,
+      applyToRss: true,
+      bypassHosts: 'localhost,127.0.0.1,::1',
+    },
   };
 }
 
@@ -89,6 +112,8 @@ class VektorDatabase {
   private settingsCache: AppSettings | null = null;
   private schedulesCache: ScheduleRule[] | null = null;
   private sitePresetsCache: SitePreset[] | null = null;
+  private autoRulesCache: AutoRule[] | null = null;
+  private rssFeedsCache: RssFeed[] | null = null;
   private speedSampleWrites = 0;
 
   constructor() {
@@ -326,10 +351,95 @@ class VektorDatabase {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS auto_rules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        match_type TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        target_category TEXT,
+        destination_dir TEXT,
+        connections INTEGER NOT NULL DEFAULT 0,
+        speed_limit_kbps INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 0,
+        auto_extract INTEGER NOT NULL DEFAULT 0,
+        auto_convert_format TEXT,
+        start_paused INTEGER NOT NULL DEFAULT 0,
+        match_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS rss_feeds (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        poll_interval_minutes INTEGER NOT NULL DEFAULT 30,
+        include_filter TEXT NOT NULL DEFAULT '',
+        exclude_filter TEXT NOT NULL DEFAULT '',
+        destination_dir TEXT,
+        auto_download INTEGER NOT NULL DEFAULT 1,
+        start_paused INTEGER NOT NULL DEFAULT 0,
+        last_checked_at INTEGER,
+        last_status TEXT NOT NULL DEFAULT 'Never checked',
+        last_error TEXT,
+        matched_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS rss_items (
+        id TEXT PRIMARY KEY,
+        feed_id TEXT NOT NULL,
+        guid TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        published_at INTEGER,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'seen',
+        matched_at INTEGER NOT NULL,
+        FOREIGN KEY (feed_id) REFERENCES rss_feeds(id) ON DELETE CASCADE,
+        UNIQUE(feed_id, guid)
+      );
+
+      CREATE TABLE IF NOT EXISTS conversion_jobs (
+        id TEXT PRIMARY KEY,
+        source_download_id TEXT,
+        source_path TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        output_filename TEXT NOT NULL,
+        output_path TEXT NOT NULL,
+        format TEXT NOT NULL,
+        bitrate_kbps INTEGER NOT NULL DEFAULT 192,
+        video_preset TEXT NOT NULL DEFAULT 'original',
+        status TEXT NOT NULL DEFAULT 'queued',
+        progress_pct REAL NOT NULL DEFAULT 0,
+        speed_multiplier REAL NOT NULL DEFAULT 0,
+        eta_seconds INTEGER,
+        stage_label TEXT,
+        output_bytes INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS transfer_daily_stats (
+        date TEXT PRIMARY KEY,
+        download_bytes INTEGER NOT NULL DEFAULT 0,
+        upload_bytes INTEGER NOT NULL DEFAULT 0,
+        completed_count INTEGER NOT NULL DEFAULT 0,
+        peak_down_bps INTEGER NOT NULL DEFAULT 0,
+        peak_up_bps INTEGER NOT NULL DEFAULT 0
+      );
+
       CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
       CREATE INDEX IF NOT EXISTS idx_segments_download ON download_segments(download_id);
       CREATE INDEX IF NOT EXISTS idx_history_completed ON history(completed_at DESC);
       CREATE INDEX IF NOT EXISTS idx_speed_samples_ts ON speed_samples(timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_rss_items_feed ON rss_items(feed_id, matched_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conversion_jobs_status ON conversion_jobs(status, created_at ASC);
     `);
 
     // Idempotent column migrations for pre-existing vektor.db files
@@ -1208,6 +1318,387 @@ class VektorDatabase {
       downloadBps: Number(r.download_bps),
       uploadBps: Number(r.upload_bps),
     }));
+  }
+
+  // --- Smart Auto-Rules ---
+  listAutoRules(): AutoRule[] {
+    if (this.autoRulesCache) {
+      return this.autoRulesCache.map((r) => ({ ...r }));
+    }
+    const rows = this.prepareCached('SELECT * FROM auto_rules ORDER BY created_at ASC').all() as Array<Record<string, unknown>>;
+    this.autoRulesCache = rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      enabled: Boolean(r.enabled),
+      matchType: String(r.match_type) as AutoRuleMatchType,
+      pattern: String(r.pattern),
+      targetCategory: r.target_category ? (String(r.target_category) as DownloadCategory) : null,
+      destinationDir: r.destination_dir ? String(r.destination_dir) : null,
+      connections: Number(r.connections ?? 0),
+      speedLimitKbps: Number(r.speed_limit_kbps ?? 0),
+      priority: Number(r.priority ?? 0),
+      autoExtract: Boolean(r.auto_extract),
+      autoConvertFormat: r.auto_convert_format ? (String(r.auto_convert_format) as MediaConvertFormat) : null,
+      startPaused: Boolean(r.start_paused),
+      matchCount: Number(r.match_count ?? 0),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+    return this.autoRulesCache.map((r) => ({ ...r }));
+  }
+
+  upsertAutoRule(rule: AutoRule): void {
+    this.prepareCached(`
+      INSERT INTO auto_rules (
+        id, name, enabled, match_type, pattern, target_category, destination_dir,
+        connections, speed_limit_kbps, priority, auto_extract, auto_convert_format,
+        start_paused, match_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        enabled = excluded.enabled,
+        match_type = excluded.match_type,
+        pattern = excluded.pattern,
+        target_category = excluded.target_category,
+        destination_dir = excluded.destination_dir,
+        connections = excluded.connections,
+        speed_limit_kbps = excluded.speed_limit_kbps,
+        priority = excluded.priority,
+        auto_extract = excluded.auto_extract,
+        auto_convert_format = excluded.auto_convert_format,
+        start_paused = excluded.start_paused,
+        updated_at = excluded.updated_at
+    `).run(
+      rule.id,
+      rule.name.trim(),
+      rule.enabled ? 1 : 0,
+      rule.matchType,
+      rule.pattern.trim(),
+      rule.targetCategory ?? null,
+      rule.destinationDir?.trim() || null,
+      Math.max(0, Math.min(16, Math.floor(rule.connections ?? 0))),
+      Math.max(0, Math.floor(rule.speedLimitKbps ?? 0)),
+      Math.max(0, Math.min(10, Math.floor(rule.priority ?? 0))),
+      rule.autoExtract ? 1 : 0,
+      rule.autoConvertFormat ?? null,
+      rule.startPaused ? 1 : 0,
+      Math.max(0, Math.floor(rule.matchCount ?? 0)),
+      rule.createdAt,
+      rule.updatedAt,
+    );
+    this.autoRulesCache = null;
+  }
+
+  incrementAutoRuleMatch(id: string): void {
+    this.prepareCached('UPDATE auto_rules SET match_count = match_count + 1, updated_at = ? WHERE id = ?').run(Date.now(), id);
+    this.autoRulesCache = null;
+  }
+
+  deleteAutoRule(id: string): void {
+    this.prepareCached('DELETE FROM auto_rules WHERE id = ?').run(id);
+    this.autoRulesCache = null;
+  }
+
+  // --- RSS Feeds ---
+  listRssFeeds(): RssFeed[] {
+    if (this.rssFeedsCache) {
+      return this.rssFeedsCache.map((f) => ({ ...f }));
+    }
+    const rows = this.prepareCached('SELECT * FROM rss_feeds ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+    this.rssFeedsCache = rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      url: String(r.url),
+      enabled: Boolean(r.enabled),
+      pollIntervalMinutes: Number(r.poll_interval_minutes ?? 30),
+      includeFilter: String(r.include_filter ?? ''),
+      excludeFilter: String(r.exclude_filter ?? ''),
+      destinationDir: r.destination_dir ? String(r.destination_dir) : null,
+      autoDownload: Boolean(r.auto_download),
+      startPaused: Boolean(r.start_paused),
+      lastCheckedAt: r.last_checked_at === null ? null : Number(r.last_checked_at),
+      lastStatus: String(r.last_status ?? 'Never checked'),
+      lastError: r.last_error ? String(r.last_error) : null,
+      matchedCount: Number(r.matched_count ?? 0),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+    return this.rssFeedsCache.map((f) => ({ ...f }));
+  }
+
+  upsertRssFeed(feed: RssFeed): void {
+    this.prepareCached(`
+      INSERT INTO rss_feeds (
+        id, name, url, enabled, poll_interval_minutes, include_filter, exclude_filter,
+        destination_dir, auto_download, start_paused, last_checked_at, last_status,
+        last_error, matched_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        url = excluded.url,
+        enabled = excluded.enabled,
+        poll_interval_minutes = excluded.poll_interval_minutes,
+        include_filter = excluded.include_filter,
+        exclude_filter = excluded.exclude_filter,
+        destination_dir = excluded.destination_dir,
+        auto_download = excluded.auto_download,
+        start_paused = excluded.start_paused,
+        updated_at = excluded.updated_at
+    `).run(
+      feed.id,
+      feed.name.trim(),
+      feed.url.trim(),
+      feed.enabled ? 1 : 0,
+      Math.max(5, Math.min(1440, Math.floor(feed.pollIntervalMinutes ?? 30))),
+      feed.includeFilter ?? '',
+      feed.excludeFilter ?? '',
+      feed.destinationDir?.trim() || null,
+      feed.autoDownload ? 1 : 0,
+      feed.startPaused ? 1 : 0,
+      feed.lastCheckedAt ?? null,
+      feed.lastStatus ?? 'Never checked',
+      feed.lastError ?? null,
+      Math.max(0, Math.floor(feed.matchedCount ?? 0)),
+      feed.createdAt,
+      feed.updatedAt,
+    );
+    this.rssFeedsCache = null;
+  }
+
+  updateRssFeedStatus(id: string, status: string, error: string | null, addedMatches = 0): void {
+    this.prepareCached(`
+      UPDATE rss_feeds
+      SET last_checked_at = ?, last_status = ?, last_error = ?, matched_count = matched_count + ?, updated_at = ?
+      WHERE id = ?
+    `).run(Date.now(), status, error, addedMatches, Date.now(), id);
+    this.rssFeedsCache = null;
+  }
+
+  deleteRssFeed(id: string): void {
+    this.prepareCached('DELETE FROM rss_feeds WHERE id = ?').run(id);
+    this.rssFeedsCache = null;
+  }
+
+  hasRssItem(feedId: string, guid: string): boolean {
+    const row = this.prepareCached('SELECT 1 as ok FROM rss_items WHERE feed_id = ? AND guid = ? LIMIT 1').get(feedId, guid) as { ok?: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  insertRssItem(item: RssFeedItem): void {
+    this.prepareCached(`
+      INSERT OR IGNORE INTO rss_items (id, feed_id, guid, title, url, published_at, size_bytes, status, matched_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      item.id, item.feedId, item.guid, item.title, item.url,
+      item.publishedAt ?? null, Math.max(0, Math.floor(item.sizeBytes ?? 0)),
+      item.status, item.matchedAt,
+    );
+  }
+
+  listRssItems(feedId: string, limit = 100): RssFeedItem[] {
+    const rows = this.prepareCached(
+      'SELECT * FROM rss_items WHERE feed_id = ? ORDER BY matched_at DESC LIMIT ?',
+    ).all(feedId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      feedId: String(r.feed_id),
+      guid: String(r.guid),
+      title: String(r.title),
+      url: String(r.url),
+      publishedAt: r.published_at === null ? null : Number(r.published_at),
+      sizeBytes: Number(r.size_bytes ?? 0),
+      status: String(r.status) as RssFeedItem['status'],
+      matchedAt: Number(r.matched_at),
+    }));
+  }
+
+  // --- Media Conversion Queue ---
+  listConversionJobs(limit = 100): ConversionJob[] {
+    const rows = this.prepareCached(
+      'SELECT * FROM conversion_jobs ORDER BY created_at DESC LIMIT ?',
+    ).all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sourceDownloadId: r.source_download_id ? String(r.source_download_id) : null,
+      sourcePath: String(r.source_path),
+      sourceName: String(r.source_name),
+      outputFilename: String(r.output_filename),
+      outputPath: String(r.output_path),
+      format: String(r.format) as MediaConvertFormat,
+      bitrateKbps: Number(r.bitrate_kbps ?? 192),
+      videoPreset: String(r.video_preset ?? 'original') as VideoPreset,
+      status: String(r.status) as ConversionJobStatus,
+      progressPct: Number(r.progress_pct ?? 0),
+      speedMultiplier: Number(r.speed_multiplier ?? 0),
+      etaSeconds: r.eta_seconds === null ? null : Number(r.eta_seconds),
+      stageLabel: r.stage_label ? String(r.stage_label) : null,
+      outputBytes: Number(r.output_bytes ?? 0),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+      completedAt: r.completed_at === null ? null : Number(r.completed_at),
+    }));
+  }
+
+  getConversionJob(id: string): ConversionJob | null {
+    const r = this.prepareCached('SELECT * FROM conversion_jobs WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      sourceDownloadId: r.source_download_id ? String(r.source_download_id) : null,
+      sourcePath: String(r.source_path),
+      sourceName: String(r.source_name),
+      outputFilename: String(r.output_filename),
+      outputPath: String(r.output_path),
+      format: String(r.format) as MediaConvertFormat,
+      bitrateKbps: Number(r.bitrate_kbps ?? 192),
+      videoPreset: String(r.video_preset ?? 'original') as VideoPreset,
+      status: String(r.status) as ConversionJobStatus,
+      progressPct: Number(r.progress_pct ?? 0),
+      speedMultiplier: Number(r.speed_multiplier ?? 0),
+      etaSeconds: r.eta_seconds === null ? null : Number(r.eta_seconds),
+      stageLabel: r.stage_label ? String(r.stage_label) : null,
+      outputBytes: Number(r.output_bytes ?? 0),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+      completedAt: r.completed_at === null ? null : Number(r.completed_at),
+    };
+  }
+
+  insertConversionJob(job: ConversionJob): void {
+    this.prepareCached(`
+      INSERT INTO conversion_jobs (
+        id, source_download_id, source_path, source_name, output_filename, output_path,
+        format, bitrate_kbps, video_preset, status, progress_pct, speed_multiplier,
+        eta_seconds, stage_label, output_bytes, error_message, created_at, updated_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      job.id, job.sourceDownloadId ?? null, job.sourcePath, job.sourceName, job.outputFilename, job.outputPath,
+      job.format, job.bitrateKbps, job.videoPreset, job.status, job.progressPct, job.speedMultiplier,
+      job.etaSeconds ?? null, job.stageLabel ?? null, job.outputBytes, job.errorMessage ?? null,
+      job.createdAt, job.updatedAt, job.completedAt ?? null,
+    );
+  }
+
+  updateConversionJob(id: string, patch: Partial<ConversionJob>): void {
+    const fields: string[] = [];
+    const values: Array<string | number | null> = [];
+    const map: Record<string, string> = {
+      status: 'status',
+      progressPct: 'progress_pct',
+      speedMultiplier: 'speed_multiplier',
+      etaSeconds: 'eta_seconds',
+      stageLabel: 'stage_label',
+      outputBytes: 'output_bytes',
+      errorMessage: 'error_message',
+      completedAt: 'completed_at',
+    };
+    for (const [k, col] of Object.entries(map)) {
+      if (k in patch) {
+        fields.push(`${col} = ?`);
+        values.push(((patch as Record<string, unknown>)[k] as string | number | null) ?? null);
+      }
+    }
+    fields.push('updated_at = ?');
+    values.push(Date.now());
+    values.push(id);
+    this.prepareCached(`UPDATE conversion_jobs SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  }
+
+  deleteConversionJob(id: string): void {
+    this.prepareCached('DELETE FROM conversion_jobs WHERE id = ?').run(id);
+  }
+
+  clearCompletedConversionJobs(): void {
+    this.prepareCached("DELETE FROM conversion_jobs WHERE status IN ('completed', 'failed', 'cancelled')").run();
+  }
+
+  // --- Bandwidth & Transfer Analytics ---
+  recordDailyTransfer(opts: {
+    downloadBytes?: number;
+    uploadBytes?: number;
+    completedCount?: number;
+    peakDownBps?: number;
+    peakUpBps?: number;
+  }): void {
+    const date = formatDateKey(Date.now());
+    this.prepareCached(`
+      INSERT INTO transfer_daily_stats (date, download_bytes, upload_bytes, completed_count, peak_down_bps, peak_up_bps)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(date) DO UPDATE SET
+        download_bytes = download_bytes + excluded.download_bytes,
+        upload_bytes = upload_bytes + excluded.upload_bytes,
+        completed_count = completed_count + excluded.completed_count,
+        peak_down_bps = MAX(peak_down_bps, excluded.peak_down_bps),
+        peak_up_bps = MAX(peak_up_bps, excluded.peak_up_bps)
+    `).run(
+      date,
+      Math.max(0, Math.floor(opts.downloadBytes ?? 0)),
+      Math.max(0, Math.floor(opts.uploadBytes ?? 0)),
+      Math.max(0, Math.floor(opts.completedCount ?? 0)),
+      Math.max(0, Math.floor(opts.peakDownBps ?? 0)),
+      Math.max(0, Math.floor(opts.peakUpBps ?? 0)),
+    );
+  }
+
+  getAnalyticsSummary(days = 30): AnalyticsSummary {
+    const rows = this.prepareCached(
+      'SELECT * FROM transfer_daily_stats ORDER BY date DESC LIMIT ?',
+    ).all(days) as Array<Record<string, unknown>>;
+    const daily: TransferDailyStat[] = rows.reverse().map((r) => ({
+      date: String(r.date),
+      dateKey: String(r.date),
+      downloadBytes: Number(r.download_bytes ?? 0),
+      uploadBytes: Number(r.upload_bytes ?? 0),
+      completedCount: Number(r.completed_count ?? 0),
+      peakDownBps: Number(r.peak_down_bps ?? 0),
+      peakUpBps: Number(r.peak_up_bps ?? 0),
+    }));
+
+    const catRows = this.prepareCached(
+      "SELECT category, COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as bytes FROM history WHERE status = 'completed' GROUP BY category ORDER BY bytes DESC",
+    ).all() as Array<{ category: string; cnt: number; bytes: number }>;
+
+    const engRows = this.prepareCached(
+      "SELECT engine, COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as bytes FROM history WHERE status = 'completed' GROUP BY engine ORDER BY bytes DESC",
+    ).all() as Array<{ engine: string; cnt: number; bytes: number }>;
+
+    const protoRows = this.prepareCached(
+      "SELECT protocol, COUNT(*) as cnt, COALESCE(SUM(downloaded_bytes), 0) as bytes FROM downloads GROUP BY protocol ORDER BY bytes DESC",
+    ).all() as Array<{ protocol: string; cnt: number; bytes: number }>;
+
+    const totals = this.prepareCached(`
+      SELECT
+        COALESCE(SUM(download_bytes), 0) as dl,
+        COALESCE(SUM(upload_bytes), 0) as ul,
+        COALESCE(SUM(completed_count), 0) as cnt,
+        COALESCE(MAX(peak_down_bps), 0) as pdown,
+        COALESCE(MAX(peak_up_bps), 0) as pup
+      FROM transfer_daily_stats
+    `).get() as { dl: number; ul: number; cnt: number; pdown: number; pup: number };
+
+    // Fall back to history totals when daily table is newly created
+    const histTotalBytes = catRows.reduce((s, r) => s + Number(r.bytes ?? 0), 0);
+    const histTotalCount = catRows.reduce((s, r) => s + Number(r.cnt ?? 0), 0);
+    const totalDownloadBytes = Math.max(Number(totals.dl ?? 0), histTotalBytes);
+    const totalUploadBytes = Number(totals.ul ?? 0);
+    const totalCompletedCount = Math.max(Number(totals.cnt ?? 0), histTotalCount);
+
+    return {
+      daily,
+      totalDownloadBytes,
+      totalDownloadedBytes: totalDownloadBytes,
+      totalUploadBytes,
+      totalUploadedBytes: totalUploadBytes,
+      totalCompletedCount,
+      totalCompleted: totalCompletedCount,
+      peakDownBps: Number(totals.pdown ?? 0),
+      peakUpBps: Number(totals.pup ?? 0),
+      byCategory: catRows.map((r) => ({ category: String(r.category), count: Number(r.cnt), bytes: Number(r.bytes) })),
+      byProtocol: protoRows.map((r) => ({ protocol: String(r.protocol), count: Number(r.cnt), bytes: Number(r.bytes) })),
+      byEngine: engRows.map((r) => ({ engine: String(r.engine), count: Number(r.cnt), bytes: Number(r.bytes) })),
+    };
   }
 
   close(): void {
