@@ -1,4 +1,4 @@
-import type { BrowserHostStatus } from '../shared/types';
+import type { BrowserHostStatus, QueueCompleteAction } from '../shared/types';
 
 export const isNativeDesktop = (): boolean => Boolean(window.vektorDesktop?.isNative);
 
@@ -132,5 +132,18 @@ export function desktopOnMiniModeChanged(cb: (enabled: boolean) => void): () => 
     return window.vektorDesktop.onMiniModeChanged(cb);
   }
   return () => {};
+}
+
+export async function desktopRunQueueCompleteAction(
+  action: QueueCompleteAction,
+  scriptPath?: string,
+): Promise<{ ok: boolean; message: string }> {
+  if (window.vektorDesktop?.runQueueCompleteAction) {
+    return window.vektorDesktop.runQueueCompleteAction(action, scriptPath);
+  }
+  return {
+    ok: false,
+    message: 'System power and custom script actions run in the installed Windows desktop app.',
+  };
 }
 

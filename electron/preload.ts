@@ -39,4 +39,6 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
     ipcRenderer.on('tray:mini-mode-changed', listener);
     return () => ipcRenderer.removeListener('tray:mini-mode-changed', listener);
   },
+  runQueueCompleteAction: (action: 'none' | 'shutdown' | 'sleep' | 'script', scriptPath?: string) =>
+    ipcRenderer.invoke('system:run-queue-action', action, scriptPath),
 });

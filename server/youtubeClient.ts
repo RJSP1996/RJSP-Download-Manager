@@ -6,8 +6,14 @@ import { promisify } from 'node:util';
 import vm from 'node:vm';
 import ffmpegStatic from 'ffmpeg-static';
 import { Constants, Innertube, Platform, type Types } from 'youtubei.js';
-import type { YouTubeFormat } from '../src/shared/types';
-import { ensureMediaExtension, extractYouTubeVideoId, sanitizeFilename } from '../src/shared/utils';
+import type { MediaConvertFormat, YouTubeFormat, YouTubePlaylistInfo, YouTubePlaylistItem } from '../src/shared/types';
+import {
+  ensureMediaExtension,
+  extractYouTubePlaylistId,
+  extractYouTubeVideoId,
+  isYouTubeChannelUrl,
+  sanitizeFilename,
+} from '../src/shared/utils';
 import { validateExternalHttpUrl } from './security';
 
 type VideoInfo = Awaited<ReturnType<Innertube['getBasicInfo']>>;
@@ -684,6 +690,7 @@ async function downloadStreamToFile(params: {
   cpn: string;
   signal: AbortSignal;
   cookie?: string | null;
+  resumeOffset?: number;
   getRateLimitBps: () => number;
   onChunk: (bytes: number, contentLength: number) => void;
 }): Promise<number> {
@@ -692,11 +699,16 @@ async function downloadStreamToFile(params: {
   }
 
   let knownTotal = Math.max(0, params.contentLengthHint || 0);
+  const startOffset = Math.max(0, Math.floor(params.resumeOffset ?? 0));
+  if (startOffset > 0 && knownTotal > 0 && startOffset >= knownTotal) {
+    return startOffset;
+  }
+
   let lastError: Error | null = null;
   let activeStrategy: StreamStrategy | null = null;
 
-  // Choose the first working fetch strategy on chunk 0 (avoids wasting time on full-GET 403s)
-  const strategies =
+  // When resuming from a byte offset, prefer strategies that support byte ranges
+  const baseStrategies =
     knownTotal > CHUNK_SIZE_BYTES || knownTotal === 0
       ? STREAM_STRATEGIES
       : [
@@ -705,9 +717,13 @@ async function downloadStreamToFile(params: {
           STREAM_STRATEGIES[1],
           STREAM_STRATEGIES[2],
         ];
+  const strategies =
+    startOffset > 0
+      ? baseStrategies.filter((s) => s.useRangeQuery || s.useRangeHeader)
+      : baseStrategies;
 
-  const writeStream = fs.createWriteStream(params.destPath);
-  let written = 0;
+  const writeStream = fs.createWriteStream(params.destPath, { flags: startOffset > 0 ? 'a' : 'w' });
+  let written = startOffset;
 
   const streamBodyToFile = async (res: Response, expectedTotal: number): Promise<number> => {
     if (!res.body) throw new Error('Empty response body from YouTube media CDN.');
@@ -749,15 +765,15 @@ async function downloadStreamToFile(params: {
   };
 
   try {
-    // Step 1: Probe & stream first chunk / full stream with header/range strategy negotiation
+    // Step 1: Probe & stream first chunk (starting from startOffset when resuming)
     let firstRes: Response | null = null;
     for (const strategy of strategies) {
       if (params.signal.aborted) throw new Error('Download aborted.');
       const firstEnd =
-        knownTotal > 0 ? Math.min(CHUNK_SIZE_BYTES - 1, knownTotal - 1) : CHUNK_SIZE_BYTES - 1;
+        knownTotal > 0 ? Math.min(startOffset + CHUNK_SIZE_BYTES - 1, knownTotal - 1) : startOffset + CHUNK_SIZE_BYTES - 1;
       const reqUrl = buildChunkedStreamUrl(
         params.streamUrl,
-        0,
+        startOffset,
         strategy.useRangeQuery ? firstEnd : null,
         params.cpn,
         strategy.useRangeQuery,
@@ -769,11 +785,19 @@ async function downloadStreamToFile(params: {
         strategy.forceWebHeaders,
       );
       if (strategy.useRangeHeader) {
-        headers.Range = `bytes=0-${firstEnd}`;
+        headers.Range = `bytes=${startOffset}-${firstEnd}`;
       }
 
       try {
         const res = await fetchWithValidatedRedirects(reqUrl, headers, params.signal);
+        if (res.status === 416 && startOffset > 0) {
+          await res.body?.cancel().catch(() => {});
+          await new Promise<void>((resolve, reject) => {
+            writeStream.end(() => resolve());
+            writeStream.on('error', reject);
+          });
+          return startOffset;
+        }
         if (res.ok) {
           firstRes = res;
           activeStrategy = strategy;
@@ -812,7 +836,7 @@ async function downloadStreamToFile(params: {
 
     // Step 2: If strategy is chunked, fetch remaining 10 MB chunks until EOF
     if (activeStrategy.useRangeQuery || activeStrategy.useRangeHeader) {
-      let nextStart = firstChunkBytes;
+      let nextStart = startOffset + firstChunkBytes;
       let hitEof =
         (knownTotal > 0 && nextStart >= knownTotal) ||
         (knownTotal === 0 && firstChunkBytes < CHUNK_SIZE_BYTES);
@@ -1165,6 +1189,54 @@ async function runYtDlpFallback(options: YouTubeDownloadOptions, videoId: string
   });
 }
 
+interface YouTubeResumeMeta {
+  client: InnertubeClientName;
+  format: YouTubeFormat;
+  quality: string;
+  videoItag?: number;
+  audioItag?: number;
+  muxedItag?: number;
+  videoTotal?: number;
+  audioTotal?: number;
+  muxedTotal?: number;
+}
+
+function getResumeMetaPath(tmpDir: string): string {
+  return path.join(tmpDir, 'yt_resume.json');
+}
+
+function loadResumeMeta(tmpDir: string): YouTubeResumeMeta | null {
+  try {
+    const p = getResumeMetaPath(tmpDir);
+    if (!fs.existsSync(p)) return null;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as YouTubeResumeMeta;
+    if (!raw || typeof raw.format !== 'string') return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function saveResumeMeta(tmpDir: string, meta: YouTubeResumeMeta): void {
+  try {
+    fs.writeFileSync(getResumeMetaPath(tmpDir), JSON.stringify(meta, null, 2), 'utf8');
+  } catch {
+    // Non-fatal if sidecar write fails
+  }
+}
+
+function clearResumeMeta(tmpDir: string): void {
+  fs.rmSync(getResumeMetaPath(tmpDir), { force: true });
+}
+
+function getFileSizeSafe(filePath: string): number {
+  try {
+    return fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function createProgressTracker(options: YouTubeDownloadOptions) {
   let downloadedTotal = 0;
   let lastReportTs = Date.now();
@@ -1174,6 +1246,12 @@ function createProgressTracker(options: YouTubeDownloadOptions) {
   return {
     reset() {
       downloadedTotal = 0;
+      bytesWindow = 0;
+      smoothedBps = 0;
+      lastReportTs = Date.now();
+    },
+    seed(existingBytes: number) {
+      downloadedTotal = Math.max(0, Math.floor(existingBytes));
       bytesWindow = 0;
       smoothedBps = 0;
       lastReportTs = Date.now();
@@ -1220,19 +1298,31 @@ async function attemptClientDownload(params: {
   const cpn = (info as unknown as { cpn?: string }).cpn || generateCpn();
   const tracker = createProgressTracker(options);
   const ffmpegPath = await findExistingFfmpegBinary();
+  const targetQualityKey = options.quality?.trim() || (options.format === 'mp3' ? '320kbps' : 'best');
+  const savedResume = loadResumeMeta(options.tmpDir);
+  const matchingResume =
+    savedResume && savedResume.format === options.format && savedResume.quality === targetQualityKey
+      ? savedResume
+      : null;
 
   let lastAttemptErr: Error | null = null;
 
   if (options.format === 'mp3') {
     if (!ffmpegPath) {
       throw new Error(
-        'FFmpeg was not found to convert audio to MP3. Please reinstall using the latest RJSP Download Manager v1.11.2 installer.',
+        'FFmpeg was not found to convert audio to MP3. Please reinstall using the latest RJSP Download Manager v1.12.0 installer.',
       );
     }
-    const audioCandidates = [
+    let audioCandidates = [
       ...sortAudioCandidates(adaptive).slice(0, 2),
       ...sortMuxedForAudio(muxed).slice(0, 1),
     ];
+    if (matchingResume?.audioItag) {
+      const resumedAudio = [...adaptive, ...muxed].find((f) => f.itag === matchingResume.audioItag);
+      if (resumedAudio) {
+        audioCandidates = [resumedAudio, ...audioCandidates.filter((f) => f.itag !== resumedAudio.itag)];
+      }
+    }
     if (audioCandidates.length === 0) {
       throw new Error(`No playable audio stream found via ${client}.`);
     }
@@ -1241,13 +1331,30 @@ async function attemptClientDownload(params: {
       if (options.signal.aborted) throw new Error('Download aborted.');
       tracker.reset();
       const rawAudioPath = path.join(options.tmpDir, 'yt_audio.src');
+      const canResume = matchingResume?.audioItag === audioFmt.itag;
+      const existingBytes = canResume ? getFileSizeSafe(rawAudioPath) : 0;
+      if (!canResume && existingBytes > 0) {
+        fs.rmSync(rawAudioPath, { force: true });
+      }
+      if (existingBytes > 0) tracker.seed(existingBytes);
+
       try {
         const streamUrl = await audioFmt.decipher(yt.session.player);
         if (!streamUrl || isSabrOnlyUrl(streamUrl)) {
           throw makeHttpError(403, `Stream decipher produced no direct audio URL (${client}).`);
         }
 
-        const audioEst = estimateStreamBytes(audioFmt, durationSeconds);
+        const audioEst = Math.max(
+          estimateStreamBytes(audioFmt, durationSeconds),
+          canResume ? matchingResume?.audioTotal ?? 0 : 0,
+        );
+        saveResumeMeta(options.tmpDir, {
+          client,
+          format: 'mp3',
+          quality: targetQualityKey,
+          audioItag: audioFmt.itag,
+          audioTotal: audioEst,
+        });
         options.onMetadata?.({ title, author, durationSeconds, estimatedBytes: audioEst, filename });
 
         let knownTotal = audioEst;
@@ -1259,6 +1366,7 @@ async function attemptClientDownload(params: {
           cpn,
           signal: options.signal,
           cookie: options.cookie,
+          resumeOffset: existingBytes,
           getRateLimitBps: options.getRateLimitBps,
           onChunk: (len, contentLen) => {
             if (contentLen > 0) knownTotal = contentLen;
@@ -1323,15 +1431,20 @@ async function attemptClientDownload(params: {
           },
         );
 
+        fs.rmSync(rawAudioPath, { force: true });
+        clearResumeMeta(options.tmpDir);
         const finalStat = fs.statSync(options.outputPartPath);
         return { filename, title, author, mimeType, totalBytes: finalStat.size };
       } catch (err) {
         fs.rmSync(options.outputPartPath, { force: true });
-        if (options.signal.aborted) throw err;
+        if (options.signal.aborted) {
+          // Preserve rawAudioPath + yt_resume.json for true byte-range resume
+          throw err;
+        }
+        fs.rmSync(rawAudioPath, { force: true });
+        clearResumeMeta(options.tmpDir);
         lastAttemptErr = err instanceof Error ? err : new Error(String(err));
         if (!isRetryableClientError(lastAttemptErr)) throw lastAttemptErr;
-      } finally {
-        fs.rmSync(rawAudioPath, { force: true });
       }
     }
 
@@ -1348,6 +1461,19 @@ async function attemptClientDownload(params: {
     | { kind: 'muxed'; muxedFmt: Format };
 
   const plans: Mp4Plan[] = [];
+  if (matchingResume?.videoItag && matchingResume?.audioItag && ffmpegPath) {
+    const rv = adaptive.find((f) => f.itag === matchingResume.videoItag);
+    const ra = adaptive.find((f) => f.itag === matchingResume.audioItag);
+    if (rv && ra) {
+      plans.push({ kind: 'adaptive', videoFmt: rv, audioFmt: ra });
+    }
+  } else if (matchingResume?.muxedItag) {
+    const rm = muxed.find((f) => f.itag === matchingResume.muxedItag);
+    if (rm) {
+      plans.push({ kind: 'muxed', muxedFmt: rm });
+    }
+  }
+
   if (ffmpegPath && videoCandidates.length > 0 && audioCandidates.length > 0) {
     const bestMuxedHeight = muxedCandidates[0]?.height ?? 0;
     const bestAdaptiveHeight = videoCandidates[0]?.height ?? 0;
@@ -1367,7 +1493,7 @@ async function attemptClientDownload(params: {
   if (plans.length === 0) {
     if (!ffmpegPath && videoCandidates.length > 0) {
       throw new Error(
-        'FFmpeg was not found to merge adaptive video and audio streams. Please reinstall using the latest RJSP Download Manager v1.11.1 installer.',
+        'FFmpeg was not found to merge adaptive video and audio streams. Please reinstall using the latest RJSP Download Manager v1.12.0 installer.',
       );
     }
     throw new Error(`No playable MP4 video stream found via ${client}.`);
@@ -1381,6 +1507,17 @@ async function attemptClientDownload(params: {
       const { videoFmt, audioFmt } = plan;
       const rawVideoPath = path.join(options.tmpDir, 'yt_video.src');
       const rawAudioPath = path.join(options.tmpDir, 'yt_audio.src');
+      const canResumePair =
+        matchingResume?.videoItag === videoFmt.itag && matchingResume?.audioItag === audioFmt.itag;
+      const vidResumeBytes = canResumePair ? getFileSizeSafe(rawVideoPath) : 0;
+      const audResumeBytes = canResumePair ? getFileSizeSafe(rawAudioPath) : 0;
+      if (!canResumePair) {
+        fs.rmSync(rawVideoPath, { force: true });
+        fs.rmSync(rawAudioPath, { force: true });
+      }
+      if (vidResumeBytes + audResumeBytes > 0) {
+        tracker.seed(vidResumeBytes + audResumeBytes);
+      }
       const attemptController = new AbortController();
       const onParentAbort = () => attemptController.abort();
       if (options.signal.aborted) {
@@ -1397,11 +1534,26 @@ async function attemptClientDownload(params: {
           throw makeHttpError(403, `Adaptive stream decipher produced no direct URL (${client}).`);
         }
 
-        const vidEst = estimateStreamBytes(videoFmt, durationSeconds);
-        const audEst = estimateStreamBytes(audioFmt, durationSeconds);
+        const vidEst = Math.max(
+          estimateStreamBytes(videoFmt, durationSeconds),
+          canResumePair ? matchingResume?.videoTotal ?? 0 : 0,
+        );
+        const audEst = Math.max(
+          estimateStreamBytes(audioFmt, durationSeconds),
+          canResumePair ? matchingResume?.audioTotal ?? 0 : 0,
+        );
         let vidContentLen = vidEst;
         let audContentLen = audEst;
         let knownTotal = vidEst + audEst;
+        saveResumeMeta(options.tmpDir, {
+          client,
+          format: 'mp4',
+          quality: targetQualityKey,
+          videoItag: videoFmt.itag,
+          audioItag: audioFmt.itag,
+          videoTotal: vidEst,
+          audioTotal: audEst,
+        });
         options.onMetadata?.({ title, author, durationSeconds, estimatedBytes: knownTotal, filename });
 
         const pairResults = await Promise.allSettled([
@@ -1413,6 +1565,7 @@ async function attemptClientDownload(params: {
             cpn,
             signal: attemptController.signal,
             cookie: options.cookie,
+            resumeOffset: vidResumeBytes,
             getRateLimitBps: options.getRateLimitBps,
             onChunk: (len, cLen) => {
               if (attemptController.signal.aborted) return;
@@ -1429,6 +1582,7 @@ async function attemptClientDownload(params: {
             cpn,
             signal: attemptController.signal,
             cookie: options.cookie,
+            resumeOffset: audResumeBytes,
             getRateLimitBps: options.getRateLimitBps,
             onChunk: (len, cLen) => {
               if (attemptController.signal.aborted) return;
@@ -1502,30 +1656,54 @@ async function attemptClientDownload(params: {
             });
           },
         });
+        fs.rmSync(rawVideoPath, { force: true });
+        fs.rmSync(rawAudioPath, { force: true });
+        clearResumeMeta(options.tmpDir);
         const finalStat = fs.statSync(options.outputPartPath);
         return { filename, title, author, mimeType, totalBytes: finalStat.size };
       } catch (err) {
         attemptController.abort();
-        if (options.signal.aborted) throw err;
+        if (options.signal.aborted) {
+          // Keep partial .src files + yt_resume.json for resume
+          throw err;
+        }
+        fs.rmSync(rawVideoPath, { force: true });
+        fs.rmSync(rawAudioPath, { force: true });
+        clearResumeMeta(options.tmpDir);
         lastAttemptErr = err instanceof Error ? err : new Error(String(err));
         if (!isRetryableClientError(lastAttemptErr)) throw lastAttemptErr;
       } finally {
         options.signal.removeEventListener('abort', onParentAbort);
         attemptController.abort();
-        fs.rmSync(rawVideoPath, { force: true });
-        fs.rmSync(rawAudioPath, { force: true });
       }
     } else {
       const { muxedFmt } = plan;
       const rawMuxedPath = path.join(options.tmpDir, 'yt_muxed.src');
+      const canResumeMuxed = matchingResume?.muxedItag === muxedFmt.itag;
+      const muxedResumeBytes = canResumeMuxed ? getFileSizeSafe(rawMuxedPath) : 0;
+      if (!canResumeMuxed && muxedResumeBytes > 0) {
+        fs.rmSync(rawMuxedPath, { force: true });
+      }
+      if (muxedResumeBytes > 0) tracker.seed(muxedResumeBytes);
+
       try {
         const muxedUrl = await muxedFmt.decipher(yt.session.player);
         if (!muxedUrl || isSabrOnlyUrl(muxedUrl)) {
           throw makeHttpError(403, `Muxed stream decipher produced no direct URL (${client}).`);
         }
 
-        const est = estimateStreamBytes(muxedFmt, durationSeconds);
+        const est = Math.max(
+          estimateStreamBytes(muxedFmt, durationSeconds),
+          canResumeMuxed ? matchingResume?.muxedTotal ?? 0 : 0,
+        );
         let knownTotal = est;
+        saveResumeMeta(options.tmpDir, {
+          client,
+          format: 'mp4',
+          quality: targetQualityKey,
+          muxedItag: muxedFmt.itag,
+          muxedTotal: est,
+        });
         options.onMetadata?.({ title, author, durationSeconds, estimatedBytes: knownTotal, filename });
 
         await downloadStreamToFile({
@@ -1536,6 +1714,7 @@ async function attemptClientDownload(params: {
           cpn,
           signal: options.signal,
           cookie: options.cookie,
+          resumeOffset: muxedResumeBytes,
           getRateLimitBps: options.getRateLimitBps,
           onChunk: (len, cLen) => {
             if (cLen > 0) knownTotal = cLen;
@@ -1577,14 +1756,19 @@ async function attemptClientDownload(params: {
             }
           }
         }
+        fs.rmSync(rawMuxedPath, { force: true });
+        clearResumeMeta(options.tmpDir);
         const finalStat = fs.statSync(options.outputPartPath);
         return { filename, title, author, mimeType, totalBytes: finalStat.size };
       } catch (err) {
-        if (options.signal.aborted) throw err;
+        if (options.signal.aborted) {
+          // Keep rawMuxedPath + yt_resume.json for resume
+          throw err;
+        }
+        fs.rmSync(rawMuxedPath, { force: true });
+        clearResumeMeta(options.tmpDir);
         lastAttemptErr = err instanceof Error ? err : new Error(String(err));
         if (!isRetryableClientError(lastAttemptErr)) throw lastAttemptErr;
-      } finally {
-        fs.rmSync(rawMuxedPath, { force: true });
       }
     }
   }
@@ -1692,4 +1876,255 @@ export async function downloadYouTubeMedia(options: YouTubeDownloadOptions): Pro
     ? ' Try saving a youtube.com Cookie preset in Settings → Downloads or installing yt-dlp alongside the Windows app.'
     : '';
   throw new Error(`${detail}${hint}`);
+}
+
+function parseDurationTextToSeconds(text: unknown): number {
+  if (typeof text === 'number' && Number.isFinite(text)) return Math.max(0, Math.floor(text));
+  if (typeof text !== 'string') return 0;
+  const parts = text.trim().split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  return 0;
+}
+
+function extractNodePlaylistItem(node: unknown, fallbackAuthor = 'YouTube'): YouTubePlaylistItem | null {
+  if (!node || typeof node !== 'object') return null;
+  const rec = node as Record<string, unknown>;
+
+  const rawId =
+    (typeof rec.video_id === 'string' && rec.video_id) ||
+    (typeof rec.id === 'string' && rec.id) ||
+    (typeof rec.content_id === 'string' && rec.content_id) ||
+    '';
+  if (!/^[A-Za-z0-9_-]{11}$/.test(rawId)) return null;
+
+  const titleObj = rec.title as { toString?: () => string; text?: string } | string | undefined;
+  const title =
+    (typeof titleObj === 'string'
+      ? titleObj
+      : typeof titleObj?.text === 'string'
+      ? titleObj.text
+      : typeof titleObj?.toString === 'function'
+      ? titleObj.toString()
+      : ''
+    ).trim() || `YouTube Video ${rawId}`;
+
+  const authorObj = rec.author as { name?: string; toString?: () => string } | string | undefined;
+  const author =
+    (typeof authorObj === 'string'
+      ? authorObj
+      : typeof authorObj?.name === 'string'
+      ? authorObj.name
+      : typeof authorObj?.toString === 'function' && authorObj.toString() !== '[object Object]'
+      ? authorObj.toString()
+      : ''
+    ).trim() || fallbackAuthor;
+
+  const durObj = rec.duration as { seconds?: number; text?: string } | number | string | undefined;
+  let durationSeconds = 0;
+  if (typeof durObj === 'object' && durObj !== null) {
+    if (typeof durObj.seconds === 'number' && Number.isFinite(durObj.seconds)) {
+      durationSeconds = Math.max(0, Math.floor(durObj.seconds));
+    } else if (typeof durObj.text === 'string') {
+      durationSeconds = parseDurationTextToSeconds(durObj.text);
+    }
+  } else {
+    durationSeconds = parseDurationTextToSeconds(durObj);
+  }
+
+  let thumbnailUrl: string | null = `https://i.ytimg.com/vi/${rawId}/mqdefault.jpg`;
+  const thumbs = (rec.thumbnails ?? rec.thumbnail) as Array<{ url?: string }> | undefined;
+  if (Array.isArray(thumbs) && thumbs.length > 0 && typeof thumbs[0]?.url === 'string') {
+    thumbnailUrl = thumbs[0].url;
+  }
+
+  return {
+    videoId: rawId,
+    title,
+    author,
+    durationSeconds,
+    thumbnailUrl,
+    url: `https://www.youtube.com/watch?v=${rawId}`,
+  };
+}
+
+export async function probeYouTubePlaylist(
+  rawUrl: string,
+  cookie?: string | null,
+): Promise<YouTubePlaylistInfo> {
+  const trimmed = rawUrl.trim();
+  const listId = extractYouTubePlaylistId(trimmed);
+  const isChannel = isYouTubeChannelUrl(trimmed);
+  if (!listId && !isChannel) {
+    throw new Error('Enter a valid YouTube playlist or channel URL.');
+  }
+
+  configureYoutubeJsEval();
+  const yt = await Innertube.create({
+    retrieve_player: false,
+    generate_session_locally: true,
+    ...(cookie?.trim() ? { cookie: cookie.trim() } : {}),
+  });
+
+  if (listId && !trimmed.includes('/@') && !trimmed.includes('/channel/')) {
+    const playlist = await yt.getPlaylist(listId);
+    const title = playlist.info?.title?.trim() || `YouTube Playlist ${listId}`;
+    const author = playlist.info?.author?.name?.trim() || 'YouTube';
+    const seen = new Set<string>();
+    const items: YouTubePlaylistItem[] = [];
+
+    const collect = (list: unknown[]) => {
+      for (const node of list) {
+        const parsed = extractNodePlaylistItem(node, author);
+        if (parsed && !seen.has(parsed.videoId)) {
+          seen.add(parsed.videoId);
+          items.push(parsed);
+          if (items.length >= 200) return;
+        }
+      }
+    };
+
+    collect(Array.from(playlist.items ?? []));
+    let current = playlist;
+    let pages = 0;
+    while (current.has_continuation && items.length < 200 && pages < 5) {
+      pages++;
+      try {
+        current = await current.getContinuation();
+        collect(Array.from(current.items ?? []));
+      } catch {
+        break;
+      }
+    }
+
+    if (items.length === 0) {
+      throw new Error('No playable videos were found in this YouTube playlist.');
+    }
+
+    return {
+      kind: 'playlist',
+      id: listId,
+      title,
+      author,
+      itemCount: items.length,
+      items,
+    };
+  }
+
+  // Channel URL resolution
+  const resolved = await yt.resolveURL(trimmed);
+  const browseId =
+    (resolved.payload as { browseId?: string } | undefined)?.browseId ||
+    trimmed.match(/\/channel\/(UC[A-Za-z0-9_-]{20,})/i)?.[1] ||
+    '';
+  if (!browseId) {
+    throw new Error('Could not resolve YouTube channel ID from this URL.');
+  }
+
+  const channel = await yt.getChannel(browseId);
+  const channelTitle = channel.metadata?.title?.trim() || 'YouTube Channel';
+  const videosTab = channel.has_videos ? await channel.getVideos() : channel;
+
+  const seen = new Set<string>();
+  const items: YouTubePlaylistItem[] = [];
+  const collectVideos = (nodes: unknown[]) => {
+    for (const node of nodes) {
+      const parsed = extractNodePlaylistItem(node, channelTitle);
+      if (parsed && !seen.has(parsed.videoId)) {
+        seen.add(parsed.videoId);
+        items.push(parsed);
+        if (items.length >= 150) return;
+      }
+    }
+  };
+
+  collectVideos(Array.from(videosTab.videos ?? []));
+  let contFeed: { has_continuation: boolean; getContinuation: () => Promise<{ videos?: unknown[]; has_continuation: boolean; getContinuation: () => Promise<unknown> }> } =
+    videosTab as unknown as typeof contFeed;
+  let pages = 0;
+  while (contFeed.has_continuation && items.length < 150 && pages < 4) {
+    pages++;
+    try {
+      const next = await contFeed.getContinuation();
+      collectVideos(Array.from(next.videos ?? []));
+      contFeed = next as unknown as typeof contFeed;
+    } catch {
+      break;
+    }
+  }
+
+  if (items.length === 0) {
+    throw new Error('No videos were found on this YouTube channel.');
+  }
+
+  return {
+    kind: 'channel',
+    id: browseId,
+    title: channelTitle,
+    author: channelTitle,
+    itemCount: items.length,
+    items,
+  };
+}
+
+export async function convertMediaFile(opts: {
+  inputPath: string;
+  outputPath: string;
+  format: MediaConvertFormat;
+  mp3BitrateKbps?: number;
+  signal: AbortSignal;
+  onProgress?: (info: {
+    percent: number | null;
+    speedMultiplier: number;
+    etaSeconds: number | null;
+    stageLabel: string;
+  }) => void;
+}): Promise<{ outputBytes: number }> {
+  const ffmpegPath = await findExistingFfmpegBinary();
+  if (!ffmpegPath) {
+    throw new Error(
+      'FFmpeg is required for format conversion. Please reinstall using the latest RJSP Download Manager v1.12.0 installer.',
+    );
+  }
+  const bitrate = Math.min(320, Math.max(96, Math.round(opts.mp3BitrateKbps ?? 192)));
+  const fmtUpper = opts.format.toUpperCase();
+  const baseArgs = ['-y', '-hide_banner', '-loglevel', 'info', '-i', opts.inputPath];
+
+  let codecArgs: string[];
+  if (opts.format === 'mp3') {
+    codecArgs = ['-vn', '-acodec', 'libmp3lame', '-b:a', `${bitrate}k`, '-compression_level', '7', '-ar', '44100', '-f', 'mp3'];
+  } else if (opts.format === 'wav') {
+    codecArgs = ['-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-f', 'wav'];
+  } else if (opts.format === 'webm') {
+    codecArgs = ['-c:v', 'libvpx', '-crf', '28', '-b:v', '1M', '-deadline', 'realtime', '-cpu-used', '4', '-c:a', 'libvorbis', '-q:a', '4', '-f', 'webm'];
+  } else {
+    // mp4
+    codecArgs = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-f', 'mp4'];
+  }
+
+  try {
+    opts.onProgress?.({
+      percent: 0,
+      speedMultiplier: 0,
+      etaSeconds: null,
+      stageLabel: `Converting to ${fmtUpper}…`,
+    });
+    await runFfmpegCommand([...baseArgs, ...codecArgs, opts.outputPath], opts.signal, {
+      onProgress: ({ percent, speedMultiplier, etaSeconds, currentSec }) => {
+        const spdText = speedMultiplier > 0 ? ` (${speedMultiplier.toFixed(1)}x)` : '';
+        const stageLabel =
+          percent !== null
+            ? `Converting to ${fmtUpper} · ${Math.round(percent)}%${spdText}`
+            : `Converting to ${fmtUpper} · ${Math.floor(currentSec / 60)}m ${Math.floor(currentSec % 60)}s${spdText}`;
+        opts.onProgress?.({ percent, speedMultiplier, etaSeconds, stageLabel });
+      },
+    });
+    const stat = fs.statSync(opts.outputPath);
+    return { outputBytes: stat.size };
+  } catch (err) {
+    fs.rmSync(opts.outputPath, { force: true });
+    throw err;
+  }
 }

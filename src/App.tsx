@@ -11,7 +11,7 @@ import type {
   TorrentItem,
   YouTubeFormat,
 } from './shared/types';
-import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, validateDownloadUrl } from './shared/utils';
+import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, isYouTubeCollectionUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
 import {
   desktopNotify,
@@ -19,6 +19,7 @@ import {
   desktopOnMiniModeChanged,
   desktopOnTrayOpenAddModal,
   desktopReadClipboardText,
+  desktopRunQueueCompleteAction,
   desktopSetMiniMode,
   desktopSetProgressBar,
   desktopShowInFolder,
@@ -76,7 +77,12 @@ export default function App() {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [pendingSaveTarget, setPendingSaveTarget] = useState<PendingSaveTarget | null>(null);
   const [modalInitialUrl, setModalInitialUrl] = useState<string | undefined>(undefined);
-  const [clipboardOffer, setClipboardOffer] = useState<{ url: string; label: string } | null>(null);
+  const [clipboardOffer, setClipboardOffer] = useState<{
+    url: string;
+    label: string;
+    kind: 'standard' | 'youtube' | 'playlist';
+  } | null>(null);
+  const [queueCompleteCountdown, setQueueCompleteCountdown] = useState<number | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [miniOverlayOpen, setMiniOverlayOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -98,6 +104,7 @@ export default function App() {
 
   const completedIdsRef = useRef<Set<string>>(new Set());
   const firstSnapshotRef = useRef(true);
+  const hadActiveQueueRef = useRef(false);
   const seenClipboardRef = useRef<Set<string>>(new Set());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -210,8 +217,9 @@ export default function App() {
       try {
         const text = (await desktopReadClipboardText()).trim();
         if (!text || text.length > 2048 || seenClipboardRef.current.has(text)) return;
+        const isPlaylist = isYouTubeCollectionUrl(text);
         const check = validateDownloadUrl(text);
-        if (!check.valid || check.protocol === 'unknown' || check.protocol === 'internal-test') return;
+        if (!isPlaylist && (!check.valid || check.protocol === 'unknown' || check.protocol === 'internal-test')) return;
         // Skip if already present in downloads or torrents
         const exists =
           snapshot?.downloads.some((d) => d.url === text) ||
@@ -221,9 +229,21 @@ export default function App() {
           return;
         }
         seenClipboardRef.current.add(text);
+        const kind: 'standard' | 'youtube' | 'playlist' = isPlaylist
+          ? 'playlist'
+          : check.protocol === 'youtube'
+          ? 'youtube'
+          : 'standard';
         setClipboardOffer({
           url: text,
-          label: check.protocol === 'magnet' ? 'Magnet link' : extractFilenameFromUrl(text),
+          kind,
+          label: isPlaylist
+            ? 'YouTube Playlist / Channel'
+            : check.protocol === 'youtube'
+            ? 'YouTube Video'
+            : check.protocol === 'magnet'
+            ? 'Magnet link'
+            : extractFilenameFromUrl(text),
         });
       } catch {
         // Ignore clipboard permission errors
@@ -312,6 +332,42 @@ export default function App() {
     const ratio = total > 0 ? Math.max(0.02, Math.min(1, done / total)) : 0.05;
     void desktopSetProgressBar(ratio);
   }, [snapshot]);
+
+  // Queue completion watcher (triggers cancelable countdown when active+queued drops from >0 to 0)
+  useEffect(() => {
+    if (!snapshot) return;
+    const totalPending =
+      snapshot.stats.activeDownloads + snapshot.stats.queuedDownloads + snapshot.stats.activeTorrents;
+    if (totalPending > 0) {
+      hadActiveQueueRef.current = true;
+      if (queueCompleteCountdown !== null) setQueueCompleteCountdown(null);
+      return;
+    }
+    const action = snapshot.settings.onQueueCompleteAction ?? 'none';
+    if (hadActiveQueueRef.current && action !== 'none') {
+      hadActiveQueueRef.current = false;
+      setQueueCompleteCountdown(8);
+    }
+  }, [snapshot, queueCompleteCountdown]);
+
+  useEffect(() => {
+    if (queueCompleteCountdown === null) return;
+    if (queueCompleteCountdown <= 0) {
+      setQueueCompleteCountdown(null);
+      const action = snapshot?.settings.onQueueCompleteAction ?? 'none';
+      const scriptPath = snapshot?.settings.onQueueCompleteScript ?? '';
+      if (action !== 'none') {
+        void desktopRunQueueCompleteAction(action, scriptPath).then((res) => {
+          notify(res.message, res.ok ? 'info' : 'error');
+        });
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setQueueCompleteCountdown((c) => (c === null ? null : c - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [queueCompleteCountdown, snapshot?.settings.onQueueCompleteAction, snapshot?.settings.onQueueCompleteScript, notify]);
 
   // Listen for external magnet:// or .torrent OS launches and tray actions forwarded by Electron
   useEffect(() => {
@@ -982,36 +1038,112 @@ export default function App() {
         />
 
         <main className="flex-1 min-w-0 h-full overflow-y-auto px-5 py-5 bg-[var(--bg-main)]">
+          {queueCompleteCountdown !== null && (
+            <div className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
+              <div className="text-[var(--text-main)]">
+                <span className="font-semibold text-amber-400">Queue finished: </span>
+                <span>
+                  Running <span className="font-semibold capitalize">{snapshot.settings.onQueueCompleteAction}</span> in{' '}
+                  <span className="font-mono-tabular font-semibold">{queueCompleteCountdown}s</span>…
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQueueCompleteCountdown(null)}
+                className="vk-btn h-7 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] font-medium hover:bg-[var(--bg-hover)]"
+              >
+                Cancel Action
+              </button>
+            </div>
+          )}
           {clipboardOffer && (
             <div className="mb-4 rounded-xl bg-[var(--bg-card)] border border-[var(--accent)]/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
               <div className="min-w-0 flex-1">
-                <span className="font-semibold text-[var(--accent)]">Clipboard link detected: </span>
+                <span className="font-semibold text-[var(--accent)]">
+                  {clipboardOffer.kind === 'playlist'
+                    ? 'YouTube playlist detected: '
+                    : clipboardOffer.kind === 'youtube'
+                    ? 'YouTube link detected: '
+                    : 'Clipboard link detected: '}
+                </span>
                 <span className="font-medium text-[var(--text-main)]">{clipboardOffer.label}</span>
                 <div className="text-[11px] font-mono-tabular text-[var(--text-muted)] truncate">{clipboardOffer.url}</div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = clipboardOffer.url;
-                    setClipboardOffer(null);
-                    void handleQuickAdd(target);
-                  }}
-                  className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold hover:brightness-110"
-                >
-                  Download Now
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setModalInitialUrl(clipboardOffer.url);
-                    setClipboardOffer(null);
-                    setAddModalOpen(true);
-                  }}
-                  className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
-                >
-                  Configure…
-                </button>
+                {clipboardOffer.kind === 'playlist' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalInitialUrl(clipboardOffer.url);
+                      setClipboardOffer(null);
+                      setAddModalOpen(true);
+                    }}
+                    className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold hover:brightness-110"
+                  >
+                    Import Playlist…
+                  </button>
+                ) : clipboardOffer.kind === 'youtube' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = clipboardOffer.url;
+                        setClipboardOffer(null);
+                        void handleQuickAdd(target, { youtubeFormat: 'mp4', youtubeQuality: 'best' });
+                      }}
+                      className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold hover:brightness-110"
+                    >
+                      Download MP4
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = clipboardOffer.url;
+                        setClipboardOffer(null);
+                        void handleQuickAdd(target, { youtubeFormat: 'mp3', youtubeQuality: '320kbps' });
+                      }}
+                      className="vk-btn h-7 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--accent)]/50 text-[var(--accent)] font-semibold hover:bg-[var(--accent-soft)]"
+                    >
+                      Download MP3
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModalInitialUrl(clipboardOffer.url);
+                        setClipboardOffer(null);
+                        setAddModalOpen(true);
+                      }}
+                      className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Configure…
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = clipboardOffer.url;
+                        setClipboardOffer(null);
+                        void handleQuickAdd(target);
+                      }}
+                      className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold hover:brightness-110"
+                    >
+                      Download Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModalInitialUrl(clipboardOffer.url);
+                        setClipboardOffer(null);
+                        setAddModalOpen(true);
+                      }}
+                      className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Configure…
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setClipboardOffer(null)}
@@ -1055,6 +1187,16 @@ export default function App() {
                 )
                 .catch((err) =>
                   notify(err instanceof Error ? err.message : 'Archive extraction failed.', 'error'),
+                )
+            }
+            onConvert={(id, format, bitrateKbps) =>
+              api
+                .convertDownloadMedia(id, { format, bitrateKbps })
+                .then((res) =>
+                  notify(`Converting to ${res.outputFilename}…`, 'info'),
+                )
+                .catch((err) =>
+                  notify(err instanceof Error ? err.message : 'Conversion failed to start.', 'error'),
                 )
             }
             onRevealFolder={handleRevealFolder}

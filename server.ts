@@ -9,13 +9,14 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import type { AppSettings, AppSnapshot, BuildKitInfo, FileConflictPolicy, FilePriority, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
-import { extractDownloadLinksFromText } from './src/shared/utils';
+import type { AppSettings, AppSnapshot, BuildKitInfo, DownloadItem, FileConflictPolicy, FilePriority, MediaConvertFormat, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
+import { buildSitePresetHeaders, ensureMediaExtension, extractDownloadLinksFromText, findMatchingSitePreset } from './src/shared/utils';
 import { DATA_DIR, db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
 import { assertAllowedStorageDir, resolveSafeChildPath, validateExternalHttpUrl } from './server/security';
 import { TorrentEngine } from './server/torrentEngine';
 import { DownloadScheduler } from './server/scheduler';
+import { convertMediaFile, probeYouTubePlaylist } from './server/youtubeClient';
 
 const execAsync = promisify(exec);
 
@@ -35,7 +36,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.11.2';
+  return '1.12.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -439,6 +440,23 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
+  app.post('/api/youtube/playlist/probe', async (req, res) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!url) {
+      res.status(400).json({ error: 'YouTube playlist or channel URL is required.' });
+      return;
+    }
+    try {
+      await validateExternalHttpUrl(url);
+      const preset = findMatchingSitePreset(url, db.listSitePresets());
+      const cookie = preset ? (buildSitePresetHeaders(preset).Cookie ?? null) : null;
+      const info = await probeYouTubePlaylist(url, cookie);
+      res.json(info);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to probe YouTube playlist or channel.' });
+    }
+  });
+
   app.post('/api/downloads/grab-links', async (req, res) => {
     try {
       const sourceUrl = typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl.trim() : '';
@@ -649,6 +667,147 @@ async function startServer(): Promise<void> {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to extract archive.' });
     }
+  });
+
+  app.post('/api/downloads/:id/convert', async (req, res) => {
+    const sourceId = req.params.id;
+    const item = db.getDownload(sourceId);
+    if (!item || item.status !== 'completed') {
+      res.status(400).json({ error: 'Only completed downloads can be converted.' });
+      return;
+    }
+    const rawFormat = typeof req.body?.format === 'string' ? req.body.format.toLowerCase() : '';
+    if (!['mp4', 'mp3', 'wav', 'webm'].includes(rawFormat)) {
+      res.status(400).json({ error: 'Supported conversion formats are mp4, mp3, wav, and webm.' });
+      return;
+    }
+    const format = rawFormat as MediaConvertFormat;
+    const bitrateKbps = typeof req.body?.bitrateKbps === 'number' ? req.body.bitrateKbps : 192;
+
+    const inputPath = directEngine.getFilePath(sourceId);
+    if (!inputPath) {
+      res.status(404).json({ error: 'Source file not found on disk.' });
+      return;
+    }
+
+    const settings = db.getSettings();
+    const configuredRoots = [
+      DATA_DIR,
+      DEFAULT_DOWNLOADS_DIR,
+      settings.defaultDownloadDir,
+      settings.defaultTorrentDir,
+      ...Object.values(settings.categoryFolderMap ?? {}),
+    ].filter((r): r is string => Boolean(r && r.trim()));
+
+    let safeDir: string;
+    try {
+      safeDir = assertAllowedStorageDir(item.destinationDir, configuredRoots);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Destination folder is not permitted.' });
+      return;
+    }
+
+    const baseName = ensureMediaExtension(item.filename, format);
+    let outputFilename = baseName;
+    let outputPath = resolveSafeChildPath(safeDir, outputFilename);
+    if (fs.existsSync(outputPath)) {
+      const ext = path.extname(baseName);
+      const stem = baseName.slice(0, baseName.length - ext.length);
+      for (let i = 1; i < 1000; i++) {
+        const candidateName = `${stem} (${i})${ext}`;
+        const candidatePath = resolveSafeChildPath(safeDir, candidateName);
+        if (!fs.existsSync(candidatePath)) {
+          outputFilename = candidateName;
+          outputPath = candidatePath;
+          break;
+        }
+      }
+    }
+
+    const fmtUpper = format.toUpperCase();
+    directEngine.setStageLabel(sourceId, `Starting ${fmtUpper} conversion…`);
+    res.status(202).json({ ok: true, outputFilename, format });
+
+    const abortController = new AbortController();
+    void convertMediaFile({
+      inputPath,
+      outputPath,
+      format,
+      mp3BitrateKbps: bitrateKbps,
+      signal: abortController.signal,
+      onProgress: ({ stageLabel }) => {
+        directEngine.setStageLabel(sourceId, stageLabel);
+      },
+    })
+      .then(({ outputBytes }) => {
+        const now = Date.now();
+        const isAudio = format === 'mp3' || format === 'wav';
+        const convertedId = `dl_${crypto.randomUUID().slice(0, 12)}`;
+        const mimeMap: Record<MediaConvertFormat, string> = {
+          mp4: 'video/mp4',
+          mp3: 'audio/mpeg',
+          wav: 'audio/wav',
+          webm: 'video/webm',
+        };
+        const convertedItem: DownloadItem = {
+          id: convertedId,
+          url: item.url,
+          filename: outputFilename,
+          category: isAudio ? 'Audio' : 'Videos',
+          protocol: item.protocol,
+          destinationDir: safeDir,
+          totalBytes: outputBytes,
+          downloadedBytes: outputBytes,
+          speedBps: 0,
+          etaSeconds: 0,
+          status: 'completed',
+          connections: 1,
+          activeConnections: 0,
+          supportsResume: false,
+          priority: 5,
+          queuePosition: db.listDownloads().length + 1,
+          retries: 0,
+          maxRetries: 0,
+          checksumExpected: null,
+          checksumActual: null,
+          checksumVerified: true,
+          errorMessage: null,
+          mimeType: mimeMap[format],
+          createdAt: now,
+          updatedAt: now,
+          completedAt: now,
+          scheduledAt: null,
+          speedLimitKbps: 0,
+          customHeaders: null,
+          mirrorUrls: [],
+          conflictPolicy: null,
+          youtubeFormat: format === 'mp3' || format === 'mp4' ? format : item.youtubeFormat,
+          youtubeQuality: format === 'mp3' ? `${bitrateKbps}kbps` : item.youtubeQuality,
+        };
+        db.insertDownload(convertedItem);
+        db.addHistory({
+          id: `hist_${crypto.randomUUID().slice(0, 12)}`,
+          itemId: convertedId,
+          engine: 'direct',
+          name: outputFilename,
+          urlOrHash: item.url,
+          category: convertedItem.category,
+          sizeBytes: outputBytes,
+          status: 'completed',
+          destination: outputPath,
+          checksum: null,
+          completedAt: now,
+        });
+        directEngine.setStageLabel(sourceId, `Converted → ${outputFilename}`);
+        setTimeout(() => directEngine.setStageLabel(sourceId, null), 6000);
+        scheduleBroadcast();
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Conversion failed.';
+        directEngine.setStageLabel(sourceId, `Convert error: ${msg}`);
+        setTimeout(() => directEngine.setStageLabel(sourceId, null), 8000);
+        scheduleBroadcast();
+      });
   });
 
   app.post('/api/downloads/pause-all', (_req, res) => {
@@ -878,6 +1037,8 @@ async function startServer(): Promise<void> {
       password: typeof body.password === 'string' ? body.password : '',
       cookie: typeof body.cookie === 'string' ? body.cookie.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim() : '',
       headers: cleanHeaders,
+      maxConnections: Math.max(0, Math.min(32, Math.round(Number(body.maxConnections ?? 0) || 0))),
+      speedLimitKbps: Math.max(0, Math.round(Number(body.speedLimitKbps ?? 0) || 0)),
       enabled: body.enabled !== false,
       createdAt: typeof body.createdAt === 'number' ? body.createdAt : now,
       updatedAt: now,

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Archive, Copy, ExternalLink, Eye, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
-import type { DownloadItem } from '../shared/types';
+import { Archive, ArrowRightLeft, Copy, ExternalLink, Eye, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import type { DownloadItem, MediaConvertFormat } from '../shared/types';
 import {
   computeOverallProgress,
   formatBytes,
@@ -18,6 +18,7 @@ interface DownloadDetailDrawerProps {
   onRestart: (id: string) => Promise<void>;
   onSetSpeedLimit?: (id: string, kbps: number) => Promise<void>;
   onExtractArchive?: (id: string) => Promise<void>;
+  onConvert?: (id: string, format: MediaConvertFormat, bitrateKbps?: number) => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
   onCopy?: (text: string, label: string) => void;
   onPreview?: (item: DownloadItem) => void;
@@ -31,18 +32,23 @@ export function DownloadDetailDrawer({
   onRestart,
   onSetSpeedLimit,
   onExtractArchive,
+  onConvert,
   onRevealFolder,
   onCopy,
   onPreview,
 }: DownloadDetailDrawerProps) {
   const [speedCapDraft, setSpeedCapDraft] = useState('0');
   const [extracting, setExtracting] = useState(false);
+  const [convertFormat, setConvertFormat] = useState<MediaConvertFormat>('mp3');
+  const [convertBitrate, setConvertBitrate] = useState(192);
+  const [converting, setConverting] = useState(false);
 
   useEffect(() => {
     if (item) {
       setSpeedCapDraft(String(item.speedLimitKbps ?? 0));
+      setConvertFormat(item.filename.toLowerCase().endsWith('.mp3') ? 'wav' : 'mp3');
     }
-  }, [item?.id, item?.speedLimitKbps]);
+  }, [item?.id, item?.speedLimitKbps, item?.filename]);
 
   if (!item) return null;
 
@@ -51,6 +57,10 @@ export function DownloadDetailDrawer({
   const segments = item.segments ?? [];
   const canPreview = item.status === 'completed' && getPreviewKind(item.filename, item.mimeType) !== 'none';
   const canExtract = item.status === 'completed' && /(\.zip|\.tar\.gz|\.tgz|\.tar)$/i.test(item.filename);
+  const canConvert =
+    item.status === 'completed' &&
+    Boolean(onConvert) &&
+    (item.protocol === 'youtube' || /\.(mp4|mp3|wav|webm|mkv|m4a|flac|ogg|mov|avi)$/i.test(item.filename));
 
   return (
     <div
@@ -260,6 +270,65 @@ export function DownloadDetailDrawer({
             )}
           </dl>
         </div>
+
+        {/* Post-Download Format Converter */}
+        {canConvert && onConvert && (
+          <div className="border-t border-[var(--border-subtle)] pt-4 space-y-2.5">
+            <h3 className="font-semibold text-[var(--text-main)] flex items-center gap-1.5">
+              <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span>Convert Format</span>
+            </h3>
+            <div className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-3 space-y-2.5">
+              <div className="grid grid-cols-4 gap-1.5">
+                {(['mp4', 'mp3', 'wav', 'webm'] as MediaConvertFormat[]).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setConvertFormat(fmt)}
+                    className={`vk-btn h-7 rounded-md border text-[11px] font-semibold uppercase ${
+                      convertFormat === fmt
+                        ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]'
+                        : 'border-[var(--border)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                {convertFormat === 'mp3' ? (
+                  <select
+                    aria-label="MP3 bitrate"
+                    value={convertBitrate}
+                    onChange={(e) => setConvertBitrate(Number(e.target.value) || 192)}
+                    className="flex-1 h-7 px-2 rounded bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                  >
+                    <option value={320}>320 kbps</option>
+                    <option value={192}>192 kbps</option>
+                    <option value={128}>128 kbps</option>
+                  </select>
+                ) : (
+                  <span className="flex-1 text-[11px] text-[var(--text-muted)]">
+                    Saves a new .{convertFormat} copy in the same folder
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={converting}
+                  onClick={() => {
+                    setConverting(true);
+                    void onConvert(item.id, convertFormat, convertFormat === 'mp3' ? convertBitrate : undefined).finally(
+                      () => setConverting(false),
+                    );
+                  }}
+                  className="vk-btn h-7 px-3 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold hover:brightness-110 disabled:opacity-50"
+                >
+                  {converting ? 'Starting…' : `Convert`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Footer Actions */}

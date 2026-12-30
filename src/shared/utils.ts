@@ -103,9 +103,64 @@ export function isYouTubeUrl(rawInput: string): boolean {
   return extractYouTubeVideoId(rawInput) !== null;
 }
 
-export function ensureMediaExtension(rawFilename: string, ext: 'mp3' | 'mp4'): string {
+export function extractYouTubePlaylistId(rawInput: string): string | null {
+  const input = rawInput.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
+  if (!input) return null;
+  try {
+    const parsed = new URL(input);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!YOUTUBE_HOSTNAMES.has(host)) return null;
+    const listId = parsed.searchParams.get('list')?.trim();
+    if (listId && /^[A-Za-z0-9_-]{10,64}$/.test(listId)) {
+      return listId;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isYouTubePlaylistUrl(rawInput: string): boolean {
+  return extractYouTubePlaylistId(rawInput) !== null;
+}
+
+export function isYouTubeChannelUrl(rawInput: string): boolean {
+  const input = rawInput.trim().replace(/^[\\"'`\s]+|[\\"'`\s]+$/g, '').trim();
+  if (!input) return false;
+  try {
+    const parsed = new URL(input);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!YOUTUBE_HOSTNAMES.has(host) || host.includes('youtu.be')) return false;
+    const pathname = parsed.pathname;
+    if (/^\/@[A-Za-z0-9._-]{2,}(\/(videos|shorts|streams|playlists|releases)?)?\/?$/i.test(pathname)) return true;
+    if (/^\/channel\/UC[A-Za-z0-9_-]{18,}(\/(videos|shorts|streams|playlists)?)?\/?$/i.test(pathname)) return true;
+    if (/^\/(c|user)\/[A-Za-z0-9._-]{2,}(\/(videos|shorts|streams|playlists)?)?\/?$/i.test(pathname)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isYouTubeCollectionUrl(rawInput: string): boolean {
+  if (isYouTubeChannelUrl(rawInput)) return true;
+  const listId = extractYouTubePlaylistId(rawInput);
+  if (!listId) return false;
+  // Pure playlist URL (/playlist?list=...) or non-Radio watch URL with list=
+  try {
+    const parsed = new URL(rawInput.trim());
+    if (parsed.pathname.startsWith('/playlist')) return true;
+    if (listId.startsWith('RD') && extractYouTubeVideoId(rawInput)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function ensureMediaExtension(rawFilename: string, ext: 'mp3' | 'mp4' | 'wav' | 'webm'): string {
   const clean = sanitizeFilename(rawFilename, `youtube-video.${ext}`);
-  const withoutMediaExt = clean.replace(/\.(mp3|mp4|webm|m4a|mkv)$/i, '');
+  const withoutMediaExt = clean.replace(/\.(mp3|mp4|webm|wav|m4a|mkv|flac|ogg)$/i, '');
   return sanitizeFilename(`${withoutMediaExt || 'youtube-video'}.${ext}`, `youtube-video.${ext}`);
 }
 

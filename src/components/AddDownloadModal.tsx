@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ChevronDown, ChevronRight, Download, FolderOpen, Globe, KeyRound, Layers, Music, Search, Upload, Video, X } from 'lucide-react';
-import type { DownloadCategory, FileConflictPolicy, ProbeResult, SitePreset, YouTubeFormat } from '../shared/types';
+import { ChevronDown, ChevronRight, Download, FolderOpen, Globe, KeyRound, Layers, ListVideo, Music, Search, Upload, Video, X } from 'lucide-react';
+import type { DownloadCategory, FileConflictPolicy, ProbeResult, SitePreset, YouTubeFormat, YouTubePlaylistInfo } from '../shared/types';
 import {
   categorizeFile,
   detectLinkType,
@@ -11,6 +11,7 @@ import {
   formatEta,
   getProtocolLabel,
   INTERNAL_TEST_SCHEME,
+  isYouTubeCollectionUrl,
   parseCustomHeadersText,
   parseMirrorUrlsText,
 } from '../shared/utils';
@@ -77,7 +78,7 @@ export function AddDownloadModal({
   onAddMagnet,
   onUploadTorrent,
 }: AddDownloadModalProps) {
-  const [mode, setMode] = useState<'single' | 'batch'>('single');
+  const [mode, setMode] = useState<'single' | 'playlist' | 'batch'>('single');
   const [url, setUrl] = useState('');
   const [filename, setFilename] = useState('');
   const [connections, setConnections] = useState(defaultConnections);
@@ -101,6 +102,14 @@ export function AddDownloadModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // YouTube Playlist / Channel state
+  const [playlistUrl, setPlaylistUrl] = useState('');
+  const [probingPlaylist, setProbingPlaylist] = useState(false);
+  const [playlistInfo, setPlaylistInfo] = useState<YouTubePlaylistInfo | null>(null);
+  const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<string>>(new Set());
+  const [playlistFormat, setPlaylistFormat] = useState<YouTubeFormat>('mp4');
+  const [playlistQuality, setPlaylistQuality] = useState<string>('best');
+
   // Batch & Link Grabber state
   const [grabPageUrl, setGrabPageUrl] = useState('');
   const [batchRawText, setBatchRawText] = useState('');
@@ -114,8 +123,15 @@ export function AddDownloadModal({
       setFolderTouched(false);
       setDestinationDir(defaultDownloadDir);
       if (initialUrl) {
-        setMode('single');
-        setUrl(initialUrl);
+        if (isYouTubeCollectionUrl(initialUrl)) {
+          setMode('playlist');
+          setPlaylistUrl(initialUrl);
+          setPlaylistInfo(null);
+          setSelectedPlaylistIds(new Set());
+        } else {
+          setMode('single');
+          setUrl(initialUrl);
+        }
         setProbe(null);
         setError(null);
       }
@@ -253,8 +269,60 @@ export function AddDownloadModal({
     setError(null);
   };
 
+  const handleProbePlaylist = async () => {
+    const trimmed = playlistUrl.trim();
+    if (!trimmed) return;
+    setProbingPlaylist(true);
+    setError(null);
+    setPlaylistInfo(null);
+    try {
+      const info = await api.probeYouTubePlaylist(trimmed);
+      setPlaylistInfo(info);
+      setSelectedPlaylistIds(new Set(info.items.map((it) => it.videoId)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to probe YouTube playlist or channel.');
+    } finally {
+      setProbingPlaylist(false);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (mode === 'playlist') {
+      if (!playlistInfo || selectedPlaylistIds.size === 0) {
+        setError('Probe a YouTube playlist/channel and select at least one video.');
+        return;
+      }
+      setSubmitting(true);
+      setError(null);
+      try {
+        const chosen = playlistInfo.items.filter((it) => selectedPlaylistIds.has(it.videoId));
+        for (const vid of chosen) {
+          await onAddDirect({
+            url: vid.url,
+            filename: ensureMediaExtension(vid.title, playlistFormat),
+            destinationDir: destinationDir.trim() || null,
+            connections: 1,
+            startImmediately,
+            speedLimitKbps,
+            customHeaders: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null,
+            conflictPolicy: conflictPolicy === 'default' ? null : conflictPolicy,
+            youtubeFormat: playlistFormat,
+            youtubeQuality: playlistQuality,
+          });
+        }
+        setPlaylistUrl('');
+        setPlaylistInfo(null);
+        setSelectedPlaylistIds(new Set());
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to queue playlist videos.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (mode === 'batch') {
       const urls = Array.from(selectedBatchUrls);
       if (urls.length === 0) {
@@ -366,6 +434,20 @@ export function AddDownloadModal({
               <button
                 type="button"
                 onClick={() => {
+                  setMode('playlist');
+                  setError(null);
+                }}
+                className={`vk-btn px-2.5 py-1 rounded-md font-medium flex items-center gap-1 ${
+                  mode === 'playlist'
+                    ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                }`}
+              >
+                <ListVideo className="w-3 h-3" /> Playlist
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setMode('batch');
                   setError(null);
                 }}
@@ -410,7 +492,8 @@ export function AddDownloadModal({
                     autoFocus
                     value={url}
                     onChange={(e) => {
-                      setUrl(e.target.value);
+                      const nextVal = e.target.value;
+                      setUrl(nextVal);
                       setProbe(null);
                       setError(null);
                     }}
@@ -458,6 +541,26 @@ export function AddDownloadModal({
                     />
                   </label>
                 </div>
+                {isYouTubeCollectionUrl(url) && (
+                  <div className="mt-1.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent)]/40 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-main)]">
+                    <span className="flex items-center gap-1.5 truncate">
+                      <ListVideo className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                      <span>YouTube playlist or channel link detected.</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlaylistUrl(url.trim());
+                        setMode('playlist');
+                        setPlaylistInfo(null);
+                        setError(null);
+                      }}
+                      className="vk-btn px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold shrink-0"
+                    >
+                      Open in Playlist Tab
+                    </button>
+                  </div>
+                )}
                 {matchedPreset && (
                   <div className="mt-1.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent)]/40 px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-[var(--text-main)]">
                     <KeyRound className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
@@ -755,6 +858,185 @@ export function AddDownloadModal({
                 </div>
               </div>
             </>
+          ) : mode === 'playlist' ? (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label htmlFor="playlist-url-input" className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  YouTube Playlist or Channel URL
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="playlist-url-input"
+                    type="text"
+                    value={playlistUrl}
+                    onChange={(e) => {
+                      setPlaylistUrl(e.target.value);
+                      setError(null);
+                    }}
+                    placeholder="https://www.youtube.com/playlist?list=... or https://www.youtube.com/@channel"
+                    className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleProbePlaylist()}
+                    disabled={probingPlaylist || !playlistUrl.trim()}
+                    className="vk-btn h-9 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>{probingPlaylist ? 'Loading…' : 'Load'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] p-2.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlaylistFormat('mp4');
+                      setPlaylistQuality('best');
+                    }}
+                    className={`vk-btn h-8 px-2.5 rounded-md border font-medium flex items-center justify-center gap-1.5 ${
+                      playlistFormat === 'mp4'
+                        ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]'
+                        : 'border-[var(--border)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    <Video className="w-3.5 h-3.5" /> MP4
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlaylistFormat('mp3');
+                      setPlaylistQuality('320kbps');
+                    }}
+                    className={`vk-btn h-8 px-2.5 rounded-md border font-medium flex items-center justify-center gap-1.5 ${
+                      playlistFormat === 'mp3'
+                        ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]'
+                        : 'border-[var(--border)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                    }`}
+                  >
+                    <Music className="w-3.5 h-3.5" /> MP3
+                  </button>
+                </div>
+                <select
+                  aria-label="Playlist quality"
+                  value={playlistQuality}
+                  onChange={(e) => setPlaylistQuality(e.target.value)}
+                  className="h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                >
+                  {playlistFormat === 'mp3' ? (
+                    <>
+                      <option value="320kbps">320 kbps MP3 (Best Audio)</option>
+                      <option value="192kbps">192 kbps MP3 (Balanced)</option>
+                      <option value="128kbps">128 kbps MP3 (Compact)</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="best">Best Available MP4</option>
+                      <option value="1080p">1080p MP4</option>
+                      <option value="720p">720p MP4</option>
+                      <option value="480p">480p MP4</option>
+                      <option value="360p">360p MP4</option>
+                    </>
+                  )}
+                </select>
+              </div>
+
+              {playlistInfo && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-[var(--text-main)]">{playlistInfo.title}</span>
+                      <span className="text-[var(--text-muted)] ml-2">
+                        {playlistInfo.author} · {playlistInfo.itemCount} video(s)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPlaylistIds(new Set(playlistInfo.items.map((it) => it.videoId)))}
+                        className="text-[var(--accent)] hover:underline"
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPlaylistIds(new Set())}
+                        className="text-[var(--text-muted)] hover:underline"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] divide-y divide-[var(--border-subtle)]">
+                    {playlistInfo.items.map((vid) => {
+                      const checked = selectedPlaylistIds.has(vid.videoId);
+                      return (
+                        <label
+                          key={vid.videoId}
+                          className="flex items-center gap-2.5 px-2.5 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)]/40"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setSelectedPlaylistIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(vid.videoId)) next.delete(vid.videoId);
+                                else next.add(vid.videoId);
+                                return next;
+                              });
+                            }}
+                            className="accent-[var(--accent)] shrink-0"
+                          />
+                          {vid.thumbnailUrl && /^https:\/\//i.test(vid.thumbnailUrl) && (
+                            <img
+                              src={vid.thumbnailUrl}
+                              alt=""
+                              className="w-12 h-7 object-cover rounded shrink-0 border border-[var(--border-subtle)]"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium text-[var(--text-main)] truncate">{vid.title}</div>
+                            <div className="text-[10px] font-mono-tabular text-[var(--text-muted)] truncate">
+                              {vid.author}
+                              {vid.durationSeconds > 0 ? ` · ${formatEta(vid.durationSeconds)}` : ''}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5 pt-1 border-t border-[var(--border-subtle)]">
+                <label htmlFor="playlist-save-dir" className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  Save To Folder
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="playlist-save-dir"
+                    type="text"
+                    value={destinationDir}
+                    onChange={(e) => {
+                      setDestinationDir(e.target.value);
+                      setFolderTouched(true);
+                    }}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFolderPickerOpen(true)}
+                    className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] flex items-center gap-1.5 shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    <span>Browse…</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           ) : (
             <div className="space-y-3">
               {/* Grab from web page */}
@@ -882,13 +1164,19 @@ export function AddDownloadModal({
             </button>
             <button
               type="submit"
-              disabled={submitting || (mode === 'batch' && selectedBatchUrls.size === 0)}
+              disabled={
+                submitting ||
+                (mode === 'batch' && selectedBatchUrls.size === 0) ||
+                (mode === 'playlist' && (!playlistInfo || selectedPlaylistIds.size === 0))
+              }
               className="vk-btn h-8 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
               <span>
                 {submitting
                   ? 'Adding…'
+                  : mode === 'playlist'
+                  ? `Queue Selected (${selectedPlaylistIds.size})`
                   : mode === 'batch'
                   ? `Add ${selectedBatchUrls.size} Selected`
                   : startImmediately || detected === 'magnet'

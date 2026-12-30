@@ -4,12 +4,14 @@ import type {
   DownloadItem,
   FileConflictPolicy,
   FilePriority,
+  MediaConvertFormat,
   ProbeResult,
   ScheduleRule,
   SitePreset,
   StorageBrowseResult,
   TorrentItem,
   YouTubeFormat,
+  YouTubePlaylistInfo,
 } from '../shared/types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -37,6 +39,12 @@ export const api = {
     requestJson<ProbeResult>('/api/downloads/probe', {
       method: 'POST',
       body: JSON.stringify({ url, customHeaders, youtubeFormat }),
+    }),
+
+  probeYouTubePlaylist: (url: string) =>
+    requestJson<YouTubePlaylistInfo>('/api/youtube/playlist/probe', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
     }),
 
   grabLinks: (payload: { sourceUrl?: string; text?: string }) =>
@@ -87,6 +95,15 @@ export const api = {
     requestJson<{ ok: true; targetDir: string; extractedFiles: number; extractedBytes: number }>(
       `/api/downloads/${encodeURIComponent(id)}/extract`,
       { method: 'POST' },
+    ),
+
+  convertDownloadMedia: (id: string, payload: { format: MediaConvertFormat; bitrateKbps?: number }) =>
+    requestJson<{ ok: true; outputFilename: string; format: MediaConvertFormat }>(
+      `/api/downloads/${encodeURIComponent(id)}/convert`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
     ),
 
   reorderDownload: (id: string, target: 'up' | 'down' | number) =>

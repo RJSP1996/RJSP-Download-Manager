@@ -14,6 +14,7 @@ import {
   ensureMediaExtension,
   extractDownloadLinksFromText,
   extractFilenameFromUrl,
+  extractYouTubePlaylistId,
   extractYouTubeVideoId,
   findMatchingSitePreset,
   formatBytes,
@@ -22,6 +23,9 @@ import {
   formatSpeed,
   getPreviewKind,
   getProtocolLabel,
+  isYouTubeChannelUrl,
+  isYouTubeCollectionUrl,
+  isYouTubePlaylistUrl,
   isYouTubeUrl,
   matchSitePresetDomain,
   parseCustomHeadersText,
@@ -558,4 +562,46 @@ test('FFmpeg progress parsers and smallest-muxed MP3 fallback selection work acc
   ]);
   assert.equal(sorted.length, 2);
   assert.equal(sorted[0].height, 360);
+});
+
+test('YouTube playlist/channel URL helpers, wav/webm extensions, and per-domain SitePreset limits', () => {
+  assert.equal(
+    extractYouTubePlaylistId('https://www.youtube.com/playlist?list=PL1234567890abcdef'),
+    'PL1234567890abcdef',
+  );
+  assert.equal(isYouTubePlaylistUrl('https://www.youtube.com/playlist?list=PL1234567890abcdef'), true);
+  assert.equal(isYouTubeCollectionUrl('https://www.youtube.com/playlist?list=PL1234567890abcdef'), true);
+  // Radio mixes on watch URLs should stay treated as single videos rather than collections
+  assert.equal(
+    isYouTubeCollectionUrl('https://www.youtube.com/watch?v=0pztRxZpcYY&list=RD0pztRxZpcYY&start_radio=1'),
+    false,
+  );
+  assert.equal(isYouTubeChannelUrl('https://www.youtube.com/@mkbhd'), true);
+  assert.equal(isYouTubeCollectionUrl('https://www.youtube.com/@mkbhd/videos'), true);
+  assert.equal(isYouTubeChannelUrl('https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ'), true);
+  assert.equal(isYouTubeChannelUrl('https://example.com/@fake'), false);
+
+  assert.equal(ensureMediaExtension('song.mp4', 'wav'), 'song.wav');
+  assert.equal(ensureMediaExtension('clip.mp3', 'webm'), 'clip.webm');
+
+  const presets: SitePreset[] = [
+    {
+      id: 'dom_1',
+      domainPattern: '*.cdn-example.org',
+      label: 'Throttled CDN',
+      username: '',
+      password: '',
+      cookie: '',
+      headers: {},
+      maxConnections: 3,
+      speedLimitKbps: 1024,
+      enabled: true,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  const matched = findMatchingSitePreset('https://edge1.cdn-example.org/bundle.zip', presets);
+  assert.ok(matched);
+  assert.equal(matched.maxConnections, 3);
+  assert.equal(matched.speedLimitKbps, 1024);
 });

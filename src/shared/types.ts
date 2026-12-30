@@ -2,6 +2,10 @@ export type LinkType = 'http' | 'https' | 'ftp' | 'ftps' | 'magnet' | 'torrent' 
 
 export type YouTubeFormat = 'mp4' | 'mp3';
 
+export type MediaConvertFormat = 'mp4' | 'mp3' | 'wav' | 'webm';
+
+export type QueueCompleteAction = 'none' | 'shutdown' | 'sleep' | 'script';
+
 export type DownloadCategory =
   | 'Documents'
   | 'Compressed'
@@ -186,6 +190,8 @@ export interface SitePreset {
   password: string;
   cookie: string;
   headers: Record<string, string>;
+  maxConnections?: number;
+  speedLimitKbps?: number;
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
@@ -232,6 +238,8 @@ export interface AppSettings {
   clipboardMonitoring: boolean;
   notificationsEnabled: boolean;
   language: string;
+  onQueueCompleteAction: QueueCompleteAction;
+  onQueueCompleteScript: string;
   // Downloads
   defaultDownloadDir: string;
   askSaveLocation: boolean;
@@ -374,6 +382,7 @@ export interface VektorDesktopAPI {
   onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => () => void;
   onTrayOpenAddModal?: (cb: () => void) => () => void;
   onMiniModeChanged?: (cb: (enabled: boolean) => void) => () => void;
+  runQueueCompleteAction?: (action: QueueCompleteAction, scriptPath?: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 export interface BrowserHostStatus {
@@ -414,6 +423,24 @@ export interface StorageBrowseResult {
   separator: string;
   roots: StorageQuickRoot[];
   folders: Array<{ name: string; path: string }>;
+}
+
+export interface YouTubePlaylistItem {
+  videoId: string;
+  title: string;
+  author: string;
+  durationSeconds: number;
+  thumbnailUrl: string | null;
+  url: string;
+}
+
+export interface YouTubePlaylistInfo {
+  kind: 'playlist' | 'channel';
+  id: string;
+  title: string;
+  author: string;
+  itemCount: number;
+  items: YouTubePlaylistItem[];
 }
 
 declare global {

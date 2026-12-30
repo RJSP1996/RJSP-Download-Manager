@@ -457,6 +457,73 @@ function registerIpcHandlers(): void {
     });
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
+
+  ipcMain.handle(
+    'system:run-queue-action',
+    async (_evt, action: string, scriptPath?: string): Promise<{ ok: boolean; message: string }> => {
+      if (action === 'none' || !action) {
+        return { ok: true, message: 'No action configured.' };
+      }
+      if (action === 'shutdown') {
+        if (process.platform !== 'win32') {
+          return { ok: false, message: 'System shutdown action is only supported on Windows.' };
+        }
+        try {
+          const child = spawn('shutdown', ['/s', '/t', '30'], {
+            shell: false,
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          return { ok: true, message: 'Windows shutdown scheduled in 30 seconds (run shutdown /a to cancel).' };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : 'Failed to schedule shutdown.' };
+        }
+      }
+      if (action === 'sleep') {
+        if (process.platform !== 'win32') {
+          return { ok: false, message: 'System sleep action is only supported on Windows.' };
+        }
+        try {
+          const child = spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], {
+            shell: false,
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          return { ok: true, message: 'Entering sleep mode…' };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : 'Failed to sleep PC.' };
+        }
+      }
+      if (action === 'script') {
+        const cleanPath = typeof scriptPath === 'string' ? scriptPath.trim() : '';
+        if (!cleanPath) {
+          return { ok: false, message: 'No custom script path configured.' };
+        }
+        try {
+          const resolved = path.resolve(cleanPath);
+          const stat = fs.statSync(resolved);
+          if (!stat.isFile()) {
+            return { ok: false, message: 'Configured script path is not a regular file.' };
+          }
+          const child = spawn(resolved, [], {
+            shell: false,
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          return { ok: true, message: `Launched ${path.basename(resolved)}.` };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : 'Failed to run custom script.' };
+        }
+      }
+      return { ok: false, message: 'Unsupported queue completion action.' };
+    },
+  );
 }
 
 const NATIVE_HOST_NAME = 'com.vektor.downloadmanager';

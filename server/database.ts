@@ -44,6 +44,8 @@ export function getDefaultSettings(): AppSettings {
     clipboardMonitoring: false,
     notificationsEnabled: true,
     language: 'en-US',
+    onQueueCompleteAction: 'none',
+    onQueueCompleteScript: '',
     defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
     askSaveLocation: true,
     categoryFoldersEnabled: true,
@@ -258,6 +260,8 @@ class VektorDatabase {
         cookie TEXT NOT NULL DEFAULT '',
         headers_json TEXT NOT NULL DEFAULT '{}',
         enabled INTEGER NOT NULL DEFAULT 1,
+        max_connections INTEGER NOT NULL DEFAULT 0,
+        speed_limit_kbps INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -283,6 +287,15 @@ class VektorDatabase {
     }
     if (!dlCols.has('conflict_policy')) {
       this.db.exec('ALTER TABLE downloads ADD COLUMN conflict_policy TEXT;');
+    }
+    const presetCols = new Set(
+      (this.db.prepare('PRAGMA table_info(site_presets)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!presetCols.has('max_connections')) {
+      this.db.exec('ALTER TABLE site_presets ADD COLUMN max_connections INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!presetCols.has('speed_limit_kbps')) {
+      this.db.exec('ALTER TABLE site_presets ADD COLUMN speed_limit_kbps INTEGER NOT NULL DEFAULT 0;');
     }
     if (!dlCols.has('youtube_format')) {
       this.db.exec('ALTER TABLE downloads ADD COLUMN youtube_format TEXT;');
@@ -1067,6 +1080,8 @@ class VektorDatabase {
           return {};
         }
       })(),
+      maxConnections: Number(r.max_connections ?? 0) || 0,
+      speedLimitKbps: Number(r.speed_limit_kbps ?? 0) || 0,
       enabled: Boolean(r.enabled),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
@@ -1076,8 +1091,8 @@ class VektorDatabase {
 
   upsertSitePreset(preset: SitePreset): void {
     this.prepareCached(`
-      INSERT INTO site_presets (id, domain_pattern, label, username, password, cookie, headers_json, enabled, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO site_presets (id, domain_pattern, label, username, password, cookie, headers_json, max_connections, speed_limit_kbps, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         domain_pattern = excluded.domain_pattern,
         label = excluded.label,
@@ -1085,6 +1100,8 @@ class VektorDatabase {
         password = excluded.password,
         cookie = excluded.cookie,
         headers_json = excluded.headers_json,
+        max_connections = excluded.max_connections,
+        speed_limit_kbps = excluded.speed_limit_kbps,
         enabled = excluded.enabled,
         updated_at = excluded.updated_at
     `).run(
@@ -1095,6 +1112,8 @@ class VektorDatabase {
       preset.password ?? '',
       preset.cookie ?? '',
       JSON.stringify(preset.headers ?? {}),
+      Math.max(0, Math.min(32, Math.floor(preset.maxConnections ?? 0))),
+      Math.max(0, Math.floor(preset.speedLimitKbps ?? 0)),
       preset.enabled ? 1 : 0,
       preset.createdAt,
       preset.updatedAt,

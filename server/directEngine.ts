@@ -110,6 +110,15 @@ export class DirectDownloadEngine {
     return this.liveStageLabels.get(id) ?? null;
   }
 
+  setStageLabel(id: string, label: string | null): void {
+    if (label && label.trim()) {
+      this.liveStageLabels.set(id, label.trim());
+    } else {
+      this.liveStageLabels.delete(id);
+    }
+    this.onChange();
+  }
+
   constructor(onChange: () => void) {
     this.onChange = onChange;
   }
@@ -556,10 +565,22 @@ export class DirectDownloadEngine {
       }
     }
 
-    const maxConn = settings.lowResourceMode
-      ? Math.min(4, input.connections ?? settings.defaultConnectionsPerDownload)
-      : (input.connections ?? settings.defaultConnectionsPerDownload);
+    const matchedPreset = findMatchingSitePreset(url, db.listSitePresets());
+    const presetMaxConn = matchedPreset?.maxConnections && matchedPreset.maxConnections > 0
+      ? Math.min(16, Math.max(1, Math.round(matchedPreset.maxConnections)))
+      : 0;
+    const presetSpeedCapKbps = matchedPreset?.speedLimitKbps && matchedPreset.speedLimitKbps > 0
+      ? Math.round(matchedPreset.speedLimitKbps)
+      : 0;
+
+    const requestedConn = input.connections ?? (presetMaxConn > 0 ? presetMaxConn : settings.defaultConnectionsPerDownload);
+    const cappedConn = presetMaxConn > 0 ? Math.min(requestedConn, presetMaxConn) : requestedConn;
+    const maxConn = settings.lowResourceMode ? Math.min(4, cappedConn) : cappedConn;
     const connections = protocol === 'youtube' ? 1 : Math.max(1, Math.min(16, maxConn));
+    const effectiveSpeedLimitKbps =
+      input.speedLimitKbps && input.speedLimitKbps > 0
+        ? Math.max(0, Math.round(input.speedLimitKbps))
+        : presetSpeedCapKbps;
     const existing = db.listDownloads();
 
     const id = `dl_${crypto.randomUUID().slice(0, 12)}`;
@@ -580,7 +601,7 @@ export class DirectDownloadEngine {
       status: isScheduled ? 'scheduled' : 'queued',
       connections,
       activeConnections: 0,
-      supportsResume: protocol === 'internal-test',
+      supportsResume: protocol === 'internal-test' || protocol === 'youtube',
       priority: input.priority ?? 5,
       queuePosition: existing.length + 1,
       retries: 0,
@@ -594,7 +615,7 @@ export class DirectDownloadEngine {
       updatedAt: now,
       completedAt: null,
       scheduledAt: input.scheduledAt ?? null,
-      speedLimitKbps: Math.max(0, Math.round(input.speedLimitKbps ?? 0)),
+      speedLimitKbps: effectiveSpeedLimitKbps,
       customHeaders: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : null,
       mirrorUrls: validatedMirrors,
       conflictPolicy: input.conflictPolicy ?? null,
@@ -1011,8 +1032,9 @@ export class DirectDownloadEngine {
     const quality = item.youtubeQuality ?? (format === 'mp3' ? '320kbps' : 'best');
     const cookie = this.resolveEffectiveHeaders(item.url, item.customHeaders)?.Cookie ?? null;
 
+    const existingSegBytes = Math.max(0, item.downloadedBytes || 0);
     const segments = [
-      { segmentIndex: 0, startByte: 0, endByte: -1, downloadedBytes: 0, status: 'active' as const },
+      { segmentIndex: 0, startByte: 0, endByte: -1, downloadedBytes: existingSegBytes, status: 'active' as const },
     ];
     db.replaceSegments(item.id, segments);
 
@@ -1024,6 +1046,7 @@ export class DirectDownloadEngine {
 
     db.updateDownload(item.id, {
       status: 'downloading',
+      supportsResume: true,
       activeConnections: 1,
       mimeType: format === 'mp3' ? 'audio/mpeg' : 'video/mp4',
     });

@@ -12,7 +12,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AccentPreset, AppSettings, BrowserHostStatus, FileConflictPolicy, LayoutDensity, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
+import type { AccentPreset, AppSettings, BrowserHostStatus, FileConflictPolicy, LayoutDensity, QueueCompleteAction, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
 import { formatBytes, formatCustomHeadersText, parseCustomHeadersText } from '../shared/utils';
 import {
   desktopGetBrowserHostStatus,
@@ -69,12 +69,14 @@ export function SettingsView({
   const [presetPassword, setPresetPassword] = useState('');
   const [presetCookie, setPresetCookie] = useState('');
   const [presetHeadersText, setPresetHeadersText] = useState('');
+  const [presetMaxConnections, setPresetMaxConnections] = useState(0);
+  const [presetSpeedLimitKbps, setPresetSpeedLimitKbps] = useState(0);
   const [savingPreset, setSavingPreset] = useState(false);
   const [browsingKey, setBrowsingKey] = useState<'defaultDownloadDir' | 'defaultTorrentDir' | 'torrentWatchFolderDir' | null>(null);
 
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.11.2';
+  const appVersion = runtime.appVersion || '1.12.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -92,6 +94,8 @@ export function SettingsView({
     setPresetPassword('');
     setPresetCookie('');
     setPresetHeadersText('');
+    setPresetMaxConnections(0);
+    setPresetSpeedLimitKbps(0);
   };
 
   const handleEditPreset = (p: SitePreset) => {
@@ -102,6 +106,8 @@ export function SettingsView({
     setPresetPassword(p.password);
     setPresetCookie(p.cookie);
     setPresetHeadersText(formatCustomHeadersText(p.headers));
+    setPresetMaxConnections(p.maxConnections ?? 0);
+    setPresetSpeedLimitKbps(p.speedLimitKbps ?? 0);
   };
 
   const handleSavePresetSubmit = async (e: FormEvent) => {
@@ -120,6 +126,8 @@ export function SettingsView({
         password: presetPassword,
         cookie: presetCookie.trim(),
         headers: parseCustomHeadersText(presetHeadersText),
+        maxConnections: Math.max(0, Math.min(32, Math.round(presetMaxConnections || 0))),
+        speedLimitKbps: Math.max(0, Math.round(presetSpeedLimitKbps || 0)),
         enabled: true,
       });
       onNotify(editingPresetId ? 'Updated site preset.' : 'Saved new site preset.', 'success');
@@ -299,6 +307,36 @@ export function SettingsView({
               checked={settings.notificationsEnabled}
               onChange={(v) => void onUpdate({ notificationsEnabled: v })}
             />
+            <div className="py-3 border-b border-[var(--border-subtle)] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-[var(--text-main)]">When all downloads finish</div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                    Runs automatically after an active queue becomes empty (Windows desktop app)
+                  </div>
+                </div>
+                <select
+                  aria-label="When all downloads finish"
+                  value={settings.onQueueCompleteAction ?? 'none'}
+                  onChange={(e) => void onUpdate({ onQueueCompleteAction: e.target.value as QueueCompleteAction })}
+                  className="h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+                >
+                  <option value="none">Do nothing</option>
+                  <option value="shutdown">Shut down PC</option>
+                  <option value="sleep">Sleep PC</option>
+                  <option value="script">Run custom script / executable</option>
+                </select>
+              </div>
+              {settings.onQueueCompleteAction === 'script' && (
+                <input
+                  type="text"
+                  value={settings.onQueueCompleteScript ?? ''}
+                  onChange={(e) => void onUpdate({ onQueueCompleteScript: e.target.value })}
+                  placeholder="C:\Scripts\after-downloads.bat or full executable path"
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-xs text-[var(--text-main)]"
+                />
+              )}
+            </div>
             <div className="pt-4 flex flex-wrap items-center gap-2">
               <a
                 href={api.exportSettingsUrl}
@@ -509,6 +547,29 @@ export function SettingsView({
                     className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
                   />
                 </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Max Connections (0 = global default)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={32}
+                      value={presetMaxConnections}
+                      onChange={(e) => setPresetMaxConnections(Math.max(0, Math.min(32, Number(e.target.value) || 0)))}
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Domain Speed Cap (KB/s, 0 = unlimited)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={presetSpeedLimitKbps}
+                      onChange={(e) => setPresetSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                    />
+                  </label>
+                </div>
                 <div className="flex items-center gap-2 pt-0.5">
                   <button
                     type="submit"
@@ -540,6 +601,8 @@ export function SettingsView({
                           {p.domainPattern}
                           {p.username ? ` · User: ${p.username}` : ''}
                           {p.cookie ? ' · Cookie saved' : ''}
+                          {p.maxConnections && p.maxConnections > 0 ? ` · Max ${p.maxConnections} conn` : ''}
+                          {p.speedLimitKbps && p.speedLimitKbps > 0 ? ` · Cap ${p.speedLimitKbps} KB/s` : ''}
                           {Object.keys(p.headers || {}).length > 0 ? ` · ${Object.keys(p.headers).length} header(s)` : ''}
                         </div>
                       </div>
