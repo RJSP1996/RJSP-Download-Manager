@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Gauge,
   History,
+  Keyboard,
   LayoutDashboard,
   ListOrdered,
   Magnet,
@@ -50,6 +51,7 @@ interface CommandPaletteProps {
   onCheckAllRss: () => void;
   onExportBackup: () => void;
   onCleanupTemp: () => void;
+  onOpenShortcuts?: () => void;
 }
 
 interface PaletteEntry {
@@ -103,6 +105,7 @@ export function CommandPalette({
   onCheckAllRss,
   onExportBackup,
   onCleanupTemp,
+  onOpenShortcuts,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -206,6 +209,20 @@ export function CommandPalette({
         icon: Trash2,
         onSelect: run(onCleanupTemp),
       },
+      ...(onOpenShortcuts
+        ? [
+            {
+              id: 'act-shortcuts',
+              group: 'Actions' as const,
+              label: 'Show Keyboard Shortcuts',
+              subtitle: 'Open the shortcut cheat sheet modal',
+              shortcut: '?',
+              keywords: 'keyboard shortcuts hotkeys help cheatsheet',
+              icon: Keyboard,
+              onSelect: run(onOpenShortcuts),
+            },
+          ]
+        : []),
     ];
 
     const nav: PaletteEntry[] = NAV_ENTRIES.map((item) => ({
@@ -295,6 +312,7 @@ export function CommandPalette({
     onCheckAllRss,
     onExportBackup,
     onCleanupTemp,
+    onOpenShortcuts,
     onNavigate,
     onSelectDownload,
     onSelectTorrent,

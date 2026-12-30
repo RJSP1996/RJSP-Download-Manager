@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Command,
   Gauge,
+  Keyboard,
   Menu,
   Minus,
   Package,
@@ -33,8 +34,10 @@ interface TitleBarProps {
   totalUpBps: number;
   speedLimitKbps: number;
   onToggleSpeedLimit: () => void;
+  onSetSpeedLimit?: (kbps: number) => void;
   onOpenAddModal: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenShortcuts?: () => void;
   onToggleMobileNav: () => void;
   miniOverlayOpen: boolean;
   onToggleMiniOverlay: () => void;
@@ -50,8 +53,10 @@ export function TitleBar({
   totalUpBps,
   speedLimitKbps,
   onToggleSpeedLimit,
+  onSetSpeedLimit,
   onOpenAddModal,
   onOpenCommandPalette,
+  onOpenShortcuts,
   onToggleMobileNav,
   miniOverlayOpen,
   onToggleMiniOverlay,
@@ -60,7 +65,17 @@ export function TitleBar({
   const [maximized, setMaximized] = useState(false);
   const [downloadingKit, setDownloadingKit] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const native = isNativeDesktop();
+
+  const speedProfiles = [
+    { label: 'Unlimited', desc: 'Full line speed', kbps: 0 },
+    { label: '512 KB/s', desc: 'Light browsing', kbps: 512 },
+    { label: '1 MB/s', desc: 'Work / calls', kbps: 1024 },
+    { label: '2 MB/s', desc: 'Balanced', kbps: 2048 },
+    { label: '5 MB/s', desc: 'Streaming friendly', kbps: 5120 },
+    { label: '10 MB/s', desc: 'Fast capped', kbps: 10240 },
+  ];
 
   const handleDownloadBuildKit = async () => {
     if (downloadingKit) return;
@@ -170,22 +185,75 @@ export function TitleBar({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleSpeedLimit}
-          title={speedLimitKbps > 0 ? `Speed limit active (${speedLimitKbps} KB/s). Click to remove.` : 'Click to toggle 2 MB/s speed limit'}
-          aria-label="Toggle speed limit"
-          className={`vk-btn h-7 px-2 rounded-md flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 border ${
-            speedLimitKbps > 0
-              ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]'
-              : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]'
-          }`}
-        >
-          <Gauge className="w-3.5 h-3.5" />
-          <span className="hidden xl:inline font-mono-tabular">
-            {speedLimitKbps > 0 ? `${Math.round(speedLimitKbps)} KB/s` : 'Unlimited'}
-          </span>
-        </button>
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (onSetSpeedLimit) setSpeedMenuOpen((v) => !v);
+              else onToggleSpeedLimit();
+            }}
+            title={speedLimitKbps > 0 ? `Speed limit active (${speedLimitKbps} KB/s). Click to choose profile.` : 'Choose a saved bandwidth profile'}
+            aria-label="Bandwidth speed profile"
+            aria-expanded={onSetSpeedLimit ? speedMenuOpen : undefined}
+            className={`vk-btn h-7 px-2 rounded-md flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 border ${
+              speedLimitKbps > 0
+                ? 'bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]'
+                : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]'
+            }`}
+          >
+            <Gauge className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline font-mono-tabular">
+              {speedLimitKbps > 0 ? `${Math.round(speedLimitKbps)} KB/s` : 'Unlimited'}
+            </span>
+          </button>
+          {onSetSpeedLimit && speedMenuOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => setSpeedMenuOpen(false)}
+                aria-hidden="true"
+              />
+              <div className="absolute right-0 top-9 z-50 w-48 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] shadow-xl p-1 text-xs">
+                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Bandwidth Profiles
+                </div>
+                {speedProfiles.map((prof) => {
+                  const active = speedLimitKbps === prof.kbps;
+                  return (
+                    <button
+                      key={prof.kbps}
+                      type="button"
+                      onClick={() => {
+                        onSetSpeedLimit(prof.kbps);
+                        setSpeedMenuOpen(false);
+                      }}
+                      className={`w-full px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-left transition-colors ${
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                          : 'text-[var(--text-main)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <span className="font-mono-tabular">{prof.label}</span>
+                      <span className="text-[10px] text-[var(--text-muted)]">{prof.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+
+        {onOpenShortcuts && (
+          <button
+            type="button"
+            onClick={onOpenShortcuts}
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            className="hidden md:flex vk-btn h-7 w-7 rounded-md items-center justify-center shrink-0 border bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         <button
           type="button"

@@ -373,7 +373,7 @@ export function DownloadDetailDrawer({
                   setExtracting(true);
                   void onExtractArchive(item.id).finally(() => setExtracting(false));
                 }}
-                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-amber-500/40 text-xs font-medium text-amber-400 hover:bg-amber-500/10 flex items-center gap-1.5 disabled:opacity-50"
+                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--warning)]/40 text-xs font-medium text-[var(--warning)] hover:bg-[var(--warning)]/10 flex items-center gap-1.5 disabled:opacity-50"
               >
                 <Archive className="w-3.5 h-3.5" /> {extracting ? 'Extracting…' : 'Extract'}
               </button>

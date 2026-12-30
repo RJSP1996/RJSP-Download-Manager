@@ -27,15 +27,15 @@ interface CategoriesViewProps {
   onSelectCategory: (cat: DownloadCategory) => void;
 }
 
-const CATEGORIES: Array<{ id: DownloadCategory; desc: string; exts: string; icon: typeof Folder; color: string; bg: string }> = [
-  { id: 'Programs', desc: 'Installers, executables & packages', exts: '.exe · .msi · .dmg · .deb · .apk', icon: FileCode2, color: 'text-sky-400', bg: 'bg-sky-500/10 border-sky-500/30' },
-  { id: 'Compressed', desc: 'Archives & disk images', exts: '.zip · .rar · .7z · .tar.gz · .iso', icon: Archive, color: 'text-amber-400', bg: 'bg-amber-500/10 border-amber-500/30' },
-  { id: 'Videos', desc: 'Movies, clips & recordings', exts: '.mp4 · .mkv · .webm · .mov', icon: Film, color: 'text-rose-400', bg: 'bg-rose-500/10 border-rose-500/30' },
-  { id: 'Audio', desc: 'Music, podcasts & lossless tracks', exts: '.mp3 · .flac · .wav · .opus', icon: Music, color: 'text-purple-400', bg: 'bg-purple-500/10 border-purple-500/30' },
-  { id: 'Documents', desc: 'PDFs, sheets, text & data files', exts: '.pdf · .docx · .csv · .json', icon: FileText, color: 'text-emerald-400', bg: 'bg-emerald-500/10 border-emerald-500/30' },
-  { id: 'Images', desc: 'Photos, icons & raster graphics', exts: '.png · .jpg · .webp · .svg', icon: ImageIcon, color: 'text-cyan-400', bg: 'bg-cyan-500/10 border-cyan-500/30' },
-  { id: 'Torrents', desc: 'Peer-to-peer downloads & .torrent files', exts: '.torrent · magnet links', icon: Magnet, color: 'text-fuchsia-400', bg: 'bg-fuchsia-500/10 border-fuchsia-500/30' },
-  { id: 'Other', desc: 'Uncategorized binary & data files', exts: 'All other extensions', icon: Folder, color: 'text-indigo-400', bg: 'bg-indigo-500/10 border-indigo-500/30' },
+const CATEGORIES: Array<{ id: DownloadCategory; desc: string; exts: string; icon: typeof Folder }> = [
+  { id: 'Programs', desc: 'Installers, executables & packages', exts: '.exe · .msi · .dmg · .deb · .apk', icon: FileCode2 },
+  { id: 'Compressed', desc: 'Archives & disk images', exts: '.zip · .rar · .7z · .tar.gz · .iso', icon: Archive },
+  { id: 'Videos', desc: 'Movies, clips & recordings', exts: '.mp4 · .mkv · .webm · .mov', icon: Film },
+  { id: 'Audio', desc: 'Music, podcasts & lossless tracks', exts: '.mp3 · .flac · .wav · .opus', icon: Music },
+  { id: 'Documents', desc: 'PDFs, sheets, text & data files', exts: '.pdf · .docx · .csv · .json', icon: FileText },
+  { id: 'Images', desc: 'Photos, icons & raster graphics', exts: '.png · .jpg · .webp · .svg', icon: ImageIcon },
+  { id: 'Torrents', desc: 'Peer-to-peer downloads & .torrent files', exts: '.torrent · magnet links', icon: Magnet },
+  { id: 'Other', desc: 'Uncategorized binary & data files', exts: 'All other extensions', icon: Folder },
 ];
 
 export function CategoriesView({
@@ -114,7 +114,11 @@ export function CategoriesView({
               className="vk-btn text-left rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-[var(--border)] p-4 flex flex-col justify-between gap-3 cursor-pointer"
             >
               <div className="flex items-start justify-between gap-2">
-                <div className={`w-9 h-9 rounded-lg border flex items-center justify-center ${cat.bg} ${cat.color}`}>
+                <div className={`w-9 h-9 rounded-lg border flex items-center justify-center ${
+                  customDir || count > 0
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent)]/30 text-[var(--accent)]'
+                    : 'bg-[var(--bg-secondary)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                }`}>
                   <Icon className="w-4 h-4" />
                 </div>
                 <span className="text-xs font-mono-tabular text-[var(--text-muted)]">
@@ -123,7 +127,7 @@ export function CategoriesView({
               </div>
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className={`text-sm font-semibold ${cat.color}`}>{cat.id}</h2>
+                  <h2 className="text-sm font-semibold text-[var(--text-main)]">{cat.id}</h2>
                   {customDir && (
                     <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)]">
                       Custom

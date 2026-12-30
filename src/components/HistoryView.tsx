@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Copy, RotateCcw, Search, Trash2, X } from 'lucide-react';
+import { Copy, Download, History as HistoryIcon, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import type { DownloadCategory, HistoryEntry } from '../shared/types';
 import { formatBytes } from '../shared/utils';
 
@@ -32,22 +32,66 @@ export function HistoryView({
   const [filterQuery, setFilterQuery] = useState('');
   const [engineFilter, setEngineFilter] = useState<'all' | 'direct' | 'torrent'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [dateRange, setDateRange] = useState<'all' | 'today' | '7d' | '30d'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const hasFilters = filterQuery.trim() !== '' || engineFilter !== 'all' || categoryFilter !== 'all';
+  const hasFilters =
+    filterQuery.trim() !== '' ||
+    engineFilter !== 'all' ||
+    categoryFilter !== 'all' ||
+    dateRange !== 'all';
 
   const filteredEntries = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
+    const now = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
     return entries.filter((entry) => {
       if (engineFilter !== 'all' && entry.engine !== engineFilter) return false;
       if (categoryFilter !== 'all' && entry.category !== categoryFilter) return false;
+      if (dateRange === 'today' && entry.completedAt < startOfToday.getTime()) return false;
+      if (dateRange === '7d' && entry.completedAt < now - 7 * 86_400_000) return false;
+      if (dateRange === '30d' && entry.completedAt < now - 30 * 86_400_000) return false;
       if (q) {
         const hay = `${entry.name} ${entry.urlOrHash} ${entry.destination} ${entry.checksum ?? ''} ${entry.category}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [entries, filterQuery, engineFilter, categoryFilter]);
+  }, [entries, filterQuery, engineFilter, categoryFilter, dateRange]);
+
+  const handleExportCsv = () => {
+    const esc = (v: string | number | null | undefined) => {
+      const s = String(v ?? '');
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const header = ['Name', 'Engine', 'Category', 'SizeBytes', 'Status', 'Destination', 'UrlOrHash', 'ChecksumSHA256', 'CompletedAt'];
+    const rows = filteredEntries.map((e) =>
+      [
+        esc(e.name),
+        esc(e.engine),
+        esc(e.category),
+        e.sizeBytes,
+        esc(e.status),
+        esc(e.destination),
+        esc(e.urlOrHash),
+        esc(e.checksum ?? ''),
+        esc(new Date(e.completedAt).toISOString()),
+      ].join(','),
+    );
+    const csv = [header.join(','), ...rows].join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `rjsp-history-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
 
   const handleRedownloadClick = async (entry: HistoryEntry) => {
     setBusyId(entry.id);
@@ -77,13 +121,23 @@ export function HistoryView({
           </p>
         </div>
         {entries.length > 0 && (
-          <button
-            type="button"
-            onClick={onClearHistory}
-            className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--error)] hover:border-[var(--error)]/40 flex items-center gap-1.5"
-          >
-            <Trash2 className="w-3.5 h-3.5" /> Clear History
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={filteredEntries.length === 0}
+              className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5 text-[var(--accent)]" /> Export CSV ({filteredEntries.length})
+            </button>
+            <button
+              type="button"
+              onClick={onClearHistory}
+              className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--error)] hover:border-[var(--error)]/40 flex items-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Clear History
+            </button>
+          </div>
         )}
       </div>
 
@@ -123,6 +177,17 @@ export function HistoryView({
               </option>
             ))}
           </select>
+          <select
+            aria-label="Filter history by date range"
+            value={dateRange}
+            onChange={(e) => setDateRange(e.target.value as 'all' | 'today' | '7d' | '30d')}
+            className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+          >
+            <option value="all">All Time</option>
+            <option value="today">Today</option>
+            <option value="7d">Last 7 Days</option>
+            <option value="30d">Last 30 Days</option>
+          </select>
           {hasFilters && (
             <button
               type="button"
@@ -130,6 +195,7 @@ export function HistoryView({
                 setFilterQuery('');
                 setEngineFilter('all');
                 setCategoryFilter('all');
+                setDateRange('all');
               }}
               className="vk-btn h-7 px-2 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-main)] flex items-center gap-1"
             >
@@ -142,6 +208,7 @@ export function HistoryView({
       <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
         {filteredEntries.length === 0 ? (
           <div className="px-6 py-14 text-center space-y-1.5">
+            <HistoryIcon className="w-5 h-5 text-[var(--text-muted)] mx-auto" />
             <p className="text-sm font-medium text-[var(--text-main)]">
               {hasFilters ? 'No matching history entries' : 'Transfer history is empty'}
             </p>

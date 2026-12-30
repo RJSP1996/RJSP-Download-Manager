@@ -149,6 +149,19 @@ export function DownloadsTableView({
     });
   }, [items, filterQuery, statusFilter, protocolFilter, categoryFilter]);
 
+  const duplicateUrls = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      const key = item.url.trim().toLowerCase();
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [k, c] of counts) {
+      if (c > 1) dups.add(k);
+    }
+    return dups;
+  }, [items]);
+
   const sorted = useMemo(() => {
     if (sortBy === 'queue') {
       const mult = sortDir === 'asc' ? 1 : -1;
@@ -355,6 +368,7 @@ export function DownloadsTableView({
       >
         {sorted.length === 0 ? (
           <div className="px-6 py-14 text-center space-y-2.5">
+            <Download className="w-5 h-5 text-[var(--text-muted)] mx-auto" />
             <p className="text-sm font-medium text-[var(--text-main)]">
               {hasActiveFilters ? 'No matching downloads' : emptyTitle}
             </p>
@@ -498,8 +512,18 @@ export function DownloadsTableView({
                         />
                       </td>
                       <td className={`px-2 ${rowPad} max-w-[320px]`}>
-                        <div className="font-medium text-[var(--text-main)] truncate" title={item.filename}>
-                          {item.filename}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="font-medium text-[var(--text-main)] truncate" title={item.filename}>
+                            {item.filename}
+                          </div>
+                          {duplicateUrls.has(item.url.trim().toLowerCase()) && (
+                            <span
+                              title="Duplicate URL detected in download list"
+                              className="shrink-0 px-1.5 py-0.5 rounded bg-[var(--warning)]/15 text-[var(--warning)] font-mono-tabular text-[9px] font-semibold uppercase"
+                            >
+                              Dup
+                            </span>
+                          )}
                         </div>
                         <div
                           className="text-[11px] text-[var(--text-muted)] truncate mt-0.5 font-mono-tabular"
@@ -519,7 +543,7 @@ export function DownloadsTableView({
                       </td>
                       <td className={`px-2 ${rowPad}`}>
                         <div className="flex items-center gap-2">
-                          <div className="flex-1 h-1.5 rounded-full bg-[var(--bg-secondary)] overflow-hidden">
+                          <div className="flex-1 h-2 rounded-full bg-[var(--bg-secondary)] border border-[var(--border-subtle)] overflow-hidden">
                             <div
                               className="h-full rounded-full transition-all duration-200"
                               style={{
@@ -535,20 +559,22 @@ export function DownloadsTableView({
                               }}
                             />
                           </div>
-                          <span className="font-mono-tabular text-[11px] text-[var(--text-secondary)] w-11 text-right">
+                          <span className="font-mono-tabular text-[11px] font-medium text-[var(--text-main)] w-10 text-right">
                             {pct.toFixed(0)}%
                           </span>
                         </div>
-                        <div className="text-[10px] text-[var(--text-muted)] font-mono-tabular mt-0.5 truncate">
+                        <div className="text-[10px] text-[var(--text-secondary)] font-mono-tabular mt-0.5 truncate">
                           {item.stageLabel ? item.stageLabel : `${formatBytes(item.downloadedBytes)} downloaded`}
                         </div>
                       </td>
                       <td className={`px-2 ${rowPad} font-mono-tabular text-right whitespace-nowrap ${
-                        isActive ? 'text-[var(--accent)] font-medium' : 'text-[var(--text-muted)]'
+                        isActive ? 'text-[var(--accent)] font-semibold' : 'text-[var(--text-muted)]'
                       }`}>
                         {isActive && !item.stageLabel ? formatSpeed(item.speedBps) : '—'}
                       </td>
-                      <td className={`px-2 ${rowPad} font-mono-tabular text-right text-[var(--text-secondary)] whitespace-nowrap`}>
+                      <td className={`px-2 ${rowPad} font-mono-tabular text-right whitespace-nowrap ${
+                        isActive && item.etaSeconds !== null ? 'text-[var(--text-main)] font-medium' : 'text-[var(--text-muted)]'
+                      }`}>
                         {isActive ? (item.etaSeconds !== null ? formatEta(item.etaSeconds) : item.status === 'verifying' ? '…' : '—') : '—'}
                       </td>
                       <td className={`px-2 ${rowPad} whitespace-nowrap`}>

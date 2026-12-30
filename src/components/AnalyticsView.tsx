@@ -65,7 +65,7 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
                 onClick={() => setDays(w)}
                 className={`vk-btn h-8 px-2.5 font-mono-tabular ${
                   days === w
-                    ? 'bg-[var(--accent)] text-slate-950 font-semibold'
+                    ? 'bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold'
                     : 'bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
                 }`}
               >
@@ -89,7 +89,7 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
         <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4">
           <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
             <span>Downloaded ({days}d)</span>
-            <ArrowDownRight className="w-4 h-4 text-sky-400" />
+            <ArrowDownRight className="w-4 h-4 text-[var(--accent)]" />
           </div>
           <div className="text-xl font-bold font-mono-tabular text-[var(--text-main)] mt-1.5">
             {formatBytes(data?.totalDownloadedBytes ?? 0)}
@@ -98,7 +98,7 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
         <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4">
           <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
             <span>Uploaded ({days}d)</span>
-            <ArrowUpRight className="w-4 h-4 text-emerald-400" />
+            <ArrowUpRight className="w-4 h-4 text-[var(--success)]" />
           </div>
           <div className="text-xl font-bold font-mono-tabular text-[var(--text-main)] mt-1.5">
             {formatBytes(data?.totalUploadedBytes ?? 0)}
@@ -107,7 +107,7 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
         <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4">
           <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
             <span>Peak Down Speed</span>
-            <Gauge className="w-4 h-4 text-amber-400" />
+            <Gauge className="w-4 h-4 text-[var(--warning)]" />
           </div>
           <div className="text-xl font-bold font-mono-tabular text-[var(--text-main)] mt-1.5">
             {formatSpeed(data?.peakDownBps ?? 0)}
@@ -116,7 +116,7 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
         <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4">
           <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
             <span>Completed Files</span>
-            <CheckCircle2 className="w-4 h-4 text-teal-400" />
+            <CheckCircle2 className="w-4 h-4 text-[var(--success)]" />
           </div>
           <div className="text-xl font-bold font-mono-tabular text-[var(--text-main)] mt-1.5">
             {data?.totalCompleted ?? 0}
@@ -133,10 +133,10 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
           </h2>
           <div className="flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
             <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-sky-400 inline-block" /> Download
+              <span className="w-2.5 h-2.5 rounded-sm bg-[var(--accent)] inline-block" /> Download
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400 inline-block" /> Upload
+              <span className="w-2.5 h-2.5 rounded-sm bg-[var(--success)] inline-block" /> Upload
             </span>
           </div>
         </div>
@@ -144,6 +144,12 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
         {loading && !data ? (
           <div className="h-44 flex items-center justify-center text-xs text-[var(--text-muted)]">
             Loading transfer data…
+          </div>
+        ) : daily.every((d) => d.downloadBytes === 0 && d.uploadBytes === 0) ? (
+          <div className="h-44 flex flex-col items-center justify-center gap-1 text-center">
+            <BarChart3 className="w-5 h-5 text-[var(--text-muted)]" />
+            <p className="text-xs font-medium text-[var(--text-secondary)]">No transfer volume recorded in the last {days} days</p>
+            <p className="text-[11px] text-[var(--text-muted)]">Completed downloads and torrent uploads will chart here automatically.</p>
           </div>
         ) : (
           <div className="h-48 flex items-end gap-1 pt-4">
@@ -157,11 +163,11 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
                   className="flex-1 h-full flex items-end justify-center gap-0.5 min-w-0 group"
                 >
                   <div
-                    className="w-1/2 rounded-t bg-sky-400/80 group-hover:bg-sky-300 transition-all"
+                    className="w-1/2 rounded-t bg-[var(--accent)]/80 group-hover:bg-[var(--accent)] transition-all"
                     style={{ height: `${Math.max(d.downloadBytes > 0 ? 4 : 1, downPct)}%` }}
                   />
                   <div
-                    className="w-1/2 rounded-t bg-emerald-400/75 group-hover:bg-emerald-300 transition-all"
+                    className="w-1/2 rounded-t bg-[var(--success)]/75 group-hover:bg-[var(--success)] transition-all"
                     style={{ height: `${Math.max(d.uploadBytes > 0 ? 4 : 0, upPct)}%` }}
                   />
                 </div>
@@ -220,7 +226,7 @@ export function AnalyticsView({ initialSummary, onFetchAnalytics, getExportUrl }
                   </div>
                   <div className="h-1.5 rounded-full bg-[var(--bg-secondary)] overflow-hidden">
                     <div
-                      className="h-full bg-emerald-400"
+                      className="h-full bg-[var(--success)]"
                       style={{ width: `${Math.max(3, (proto.bytes / maxProtoBytes) * 100)}%` }}
                     />
                   </div>

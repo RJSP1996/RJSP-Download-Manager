@@ -11,7 +11,7 @@ import type {
   TorrentItem,
   YouTubeFormat,
 } from './shared/types';
-import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, isYouTubeCollectionUrl, validateDownloadUrl } from './shared/utils';
+import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, formatBytes, isYouTubeCollectionUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
 import {
   desktopNotify,
@@ -60,6 +60,9 @@ const SaveLocationModal = lazy(() =>
 const CommandPalette = lazy(() =>
   import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
 );
+const ShortcutsModal = lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
+);
 import type { PendingSaveTarget } from './components/SaveLocationModal';
 
 function fileToBase64(file: File): Promise<string> {
@@ -96,6 +99,8 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [miniOverlayOpen, setMiniOverlayOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [diskWarningDismissed, setDiskWarningDismissed] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<{
     open: boolean;
@@ -296,6 +301,9 @@ export default function App() {
       } else if (mod && key === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((v) => !v);
+      } else if (e.key === '?' && !mod && !e.altKey && !isEditableTarget(e.target)) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
       } else if (e.key === '/' && !mod && !e.altKey && !isEditableTarget(e.target)) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -305,7 +313,9 @@ export default function App() {
         setCategoryFilter(null);
         setActiveNav('settings');
       } else if (e.key === 'Escape') {
-        if (commandPaletteOpen) {
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+        } else if (commandPaletteOpen) {
           setCommandPaletteOpen(false);
         } else if (pendingSaveTarget) {
           setPendingSaveTarget(null);
@@ -322,7 +332,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [commandPaletteOpen, pendingSaveTarget, previewDownloadId, addModalOpen, selectedDownloadId]);
+  }, [shortcutsOpen, commandPaletteOpen, pendingSaveTarget, previewDownloadId, addModalOpen, selectedDownloadId]);
 
   // Windows taskbar progress bar synchronization
   useEffect(() => {
@@ -1204,8 +1214,17 @@ export default function App() {
         miniOverlayOpen={miniOverlayOpen}
         onToggleMiniOverlay={() => void handleToggleMiniOverlay()}
         onToggleSpeedLimit={() => void handleToggleSpeedLimit()}
+        onSetSpeedLimit={(kbps) =>
+          void handleUpdateSettings({ globalDownloadLimitKbps: kbps }).then(() =>
+            notify(
+              kbps > 0 ? `Bandwidth profile set to ${kbps >= 1024 ? `${kbps / 1024} MB/s` : `${kbps} KB/s`}.` : 'Bandwidth limit removed (Unlimited).',
+              'info',
+            ),
+          )
+        }
         onOpenAddModal={() => setAddModalOpen(true)}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
         onNotifyPreviewWindowAction={(msg) => notify(msg, 'info')}
       />
@@ -1231,11 +1250,46 @@ export default function App() {
           onCloseMobile={() => setMobileNavOpen(false)}
         />
 
-        <main className="flex-1 min-w-0 h-full overflow-y-auto px-5 py-5 bg-[var(--bg-main)]">
+        <main className="flex-1 min-w-0 h-full overflow-y-auto px-3.5 sm:px-5 py-4 sm:py-5 bg-[var(--bg-main)]">
+          {!diskWarningDismissed &&
+            snapshot.storage.available &&
+            snapshot.storage.totalBytes > 0 &&
+            (snapshot.storage.freeBytes < 5 * 1024 * 1024 * 1024 ||
+              snapshot.storage.freeBytes / snapshot.storage.totalBytes < 0.08) && (
+              <div className="mb-4 rounded-xl bg-[var(--warning)]/10 border border-[var(--warning)]/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="text-[var(--text-main)]">
+                  <span className="font-semibold text-[var(--warning)]">Low disk space: </span>
+                  <span>
+                    Only <span className="font-mono-tabular font-semibold">{formatBytes(snapshot.storage.freeBytes)}</span> free on{' '}
+                    <span className="font-mono-tabular text-[var(--text-secondary)]">{snapshot.storage.downloadDir}</span>.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void api
+                        .cleanupTemp()
+                        .then((res) => notify(`Removed ${res.removedFolders} orphaned temporary folder(s).`, 'success'))
+                    }
+                    className="vk-btn h-7 px-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-main)] font-medium hover:bg-[var(--bg-hover)]"
+                  >
+                    Clean Temp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDiskWarningDismissed(true)}
+                    className="vk-btn h-7 px-2 rounded-md text-[var(--text-muted)] hover:text-[var(--text-main)]"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
           {queueCompleteCountdown !== null && (
-            <div className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
+            <div className="mb-4 rounded-xl bg-[var(--warning)]/10 border border-[var(--warning)]/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
               <div className="text-[var(--text-main)]">
-                <span className="font-semibold text-amber-400">Queue finished: </span>
+                <span className="font-semibold text-[var(--warning)]">Queue finished: </span>
                 <span>
                   Running <span className="font-semibold capitalize">{snapshot.settings.onQueueCompleteAction}</span> in{' '}
                   <span className="font-mono-tabular font-semibold">{queueCompleteCountdown}s</span>…
@@ -1553,7 +1607,11 @@ export default function App() {
                 .then((res) => notify(`Removed ${res.removedFolders} orphaned temporary folder(s).`, 'success'))
                 .catch((err) => notify(err instanceof Error ? err.message : 'Temp cleanup failed.', 'error'))
             }
+            onOpenShortcuts={() => setShortcutsOpen(true)}
           />
+        )}
+        {shortcutsOpen && (
+          <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
         )}
       </Suspense>
 
