@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import {
@@ -13,6 +16,7 @@ import {
 } from '../src/shared/bencode';
 import type { FilePriority, SpeedSample, TorrentFileItem, TorrentPeer } from '../src/shared/types';
 import { computeEtaSeconds, sanitizeFilename } from '../src/shared/utils';
+import { validateExternalHttpUrl } from './security';
 
 const BLOCK_SIZE = 16384;
 const METADATA_PIECE_SIZE = 16384;
@@ -27,6 +31,7 @@ const METADATA_REQ_TIMEOUT_MS = 5000;
 export interface DiscoveredPeer {
   address: string;
   port: number;
+  source?: string;
 }
 
 export interface UdpTrackerResponse {
@@ -34,6 +39,11 @@ export interface UdpTrackerResponse {
   leechers: number;
   interval: number;
   peers: DiscoveredPeer[];
+}
+
+export function formatPeerKey(address: string, port: number): string {
+  const clean = address.trim();
+  return clean.includes(':') && !clean.startsWith('[') ? `[${clean}]:${port}` : `${clean}:${port}`;
 }
 
 export async function announceUdpTracker(
@@ -46,12 +56,25 @@ export async function announceUdpTracker(
   port: number,
 ): Promise<UdpTrackerResponse> {
   const parsed = new URL(trackerUrl);
-  const host = parsed.hostname;
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
   const trackerPort = Number(parsed.port || '80');
   if (!host || !trackerPort) throw new Error('Invalid UDP tracker URL');
 
+  let targetAddress = host;
+  let family: 4 | 6 = net.isIPv6(host) ? 6 : 4;
+  if (net.isIP(host) === 0) {
+    try {
+      const resolved = await dns.promises.lookup(host);
+      targetAddress = resolved.address;
+      family = resolved.family === 6 ? 6 : 4;
+    } catch {
+      targetAddress = host;
+      family = 4;
+    }
+  }
+
   return new Promise((resolve, reject) => {
-    const socket = dgram.createSocket('udp4');
+    const socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
     let settled = false;
     let stage: 'connect' | 'announce' = 'connect';
     const txId = crypto.randomInt(0, 0x7fffffff);
@@ -114,7 +137,7 @@ export async function announceUdpTracker(
         req.writeInt32BE(50, 92); // num_want
         req.writeUInt16BE(port & 0xffff, 96);
 
-        socket.send(req, trackerPort, host);
+        socket.send(req, trackerPort, targetAddress);
         return;
       }
 
@@ -122,7 +145,8 @@ export async function announceUdpTracker(
         const interval = msg.readUInt32BE(8);
         const leechers = msg.readUInt32BE(12);
         const seeds = msg.readUInt32BE(16);
-        const peers = parseCompactPeers(msg.subarray(20));
+        const body = msg.subarray(20);
+        const peers = family === 6 ? parseCompactPeers6(body) : parseCompactPeers(body);
         finish(null, { seeds, leechers, interval, peers });
       }
     });
@@ -132,7 +156,7 @@ export async function announceUdpTracker(
     connectReq.writeBigUInt64BE(0x41727101980n, 0);
     connectReq.writeUInt32BE(0, 8);
     connectReq.writeUInt32BE(txId, 12);
-    socket.send(connectReq, trackerPort, host);
+    socket.send(connectReq, trackerPort, targetAddress);
   });
 }
 
@@ -167,6 +191,7 @@ interface ActivePeerConn {
   key: string;
   address: string;
   port: number;
+  source: string;
   socket: net.Socket;
   connectTimer: NodeJS.Timeout | null;
   handshakeDone: boolean;
@@ -190,6 +215,16 @@ interface ActivePeerConn {
   lastTxAt: number;
   rxBuffer: Buffer;
   outgoing: boolean;
+  throttledPaused: boolean;
+}
+
+interface WebSeedWorker {
+  url: string;
+  activePiece: number | null;
+  downBytesTick: number;
+  downSpeedBps: number;
+  backoffUntil: number;
+  errorCount: number;
 }
 
 interface PeerDialStat {
@@ -200,6 +235,7 @@ interface PeerDialStat {
 
 interface FileSpan {
   fileIndex: number;
+  relPath: string;
   diskPath: string;
   offsetStart: number;
   offsetEnd: number; // exclusive
@@ -248,6 +284,7 @@ export class TorrentSwarmSession {
   readonly infoHashHex: string;
   readonly infoHashBuf: Buffer;
   readonly peerId: Buffer;
+  private torrentName: string;
   private savePath: string;
   private totalBytes: number;
   private pieceLength: number;
@@ -257,6 +294,10 @@ export class TorrentSwarmSession {
   private sequential: boolean;
   private ratioLimit: number;
   private seedTimeLimitMinutes: number;
+  private downLimitKbps = 0;
+  private upLimitKbps = 0;
+  private downBytesThisSecond = 0;
+  private upBytesThisSecond = 0;
   private completedAt: number | null;
   private downloadedBytes = 0;
   private uploadedBytes = 0;
@@ -271,6 +312,10 @@ export class TorrentSwarmSession {
     { buf: Buffer; receivedBlocks: Set<number>; totalBlocks: number; lastActivity: number }
   >();
   private globalBlockRequested = new Map<string, number>();
+
+  // BEP-19 HTTP/HTTPS web seeds
+  private webSeeds: WebSeedWorker[] = [];
+  private webSeedPiecesInFlight = new Set<number>();
 
   // Magnet metadata assembly
   private metadataPieces = new Map<number, Buffer>();
@@ -290,6 +335,7 @@ export class TorrentSwarmSession {
 
   constructor(opts: {
     torrentId: string;
+    torrentName?: string;
     infoHash: string;
     peerId: Buffer;
     savePath: string;
@@ -303,6 +349,9 @@ export class TorrentSwarmSession {
     sequential: boolean;
     ratioLimit: number;
     seedTimeLimitMinutes: number;
+    downLimitKbps?: number;
+    upLimitKbps?: number;
+    webSeeds?: string[];
     completedAt: number | null;
     downloadedBytes: number;
     uploadedBytes: number;
@@ -310,6 +359,7 @@ export class TorrentSwarmSession {
     callbacks: SwarmSessionCallbacks;
   }) {
     this.torrentId = opts.torrentId;
+    this.torrentName = opts.torrentName || path.basename(opts.savePath) || opts.infoHash;
     this.infoHashHex = opts.infoHash.toLowerCase();
     this.infoHashBuf = Buffer.from(this.infoHashHex, 'hex');
     this.peerId = opts.peerId;
@@ -322,6 +372,19 @@ export class TorrentSwarmSession {
     this.sequential = opts.sequential;
     this.ratioLimit = opts.ratioLimit;
     this.seedTimeLimitMinutes = opts.seedTimeLimitMinutes;
+    this.downLimitKbps = Math.max(0, opts.downLimitKbps ?? 0);
+    this.upLimitKbps = Math.max(0, opts.upLimitKbps ?? 0);
+    this.webSeeds = (opts.webSeeds ?? [])
+      .filter((u) => /^https?:\/\//i.test(u.trim()))
+      .slice(0, 8)
+      .map((url) => ({
+        url: url.trim(),
+        activePiece: null,
+        downBytesTick: 0,
+        downSpeedBps: 0,
+        backoffUntil: 0,
+        errorCount: 0,
+      }));
     this.completedAt = opts.completedAt;
     this.downloadedBytes = opts.downloadedBytes;
     this.uploadedBytes = opts.uploadedBytes;
@@ -351,13 +414,15 @@ export class TorrentSwarmSession {
         .split(/[\\/]+/)
         .filter((part) => part && part !== '.' && part !== '..')
         .map((part) => sanitizeFilename(part));
-      const candidate = path.resolve(rootResolved, ...(safeRelParts.length > 0 ? safeRelParts : [`file_${f.fileIndex}`]));
+      const cleanParts = safeRelParts.length > 0 ? safeRelParts : [sanitizeFilename(`file_${f.fileIndex}`)];
+      const candidate = path.resolve(rootResolved, ...cleanParts);
       const diskPath =
         candidate === rootResolved || candidate.startsWith(rootResolved + path.sep)
           ? candidate
           : path.join(rootResolved, sanitizeFilename(`file_${f.fileIndex}`));
       this.fileSpans.push({
         fileIndex: f.fileIndex,
+        relPath: cleanParts.join('/'),
         diskPath,
         offsetStart: offset,
         offsetEnd: offset + f.sizeBytes,
@@ -484,6 +549,11 @@ export class TorrentSwarmSession {
     this.seedTimeLimitMinutes = mins;
   }
 
+  setSpeedLimits(downLimitKbps: number, upLimitKbps: number): void {
+    this.downLimitKbps = Math.max(0, Math.round(downLimitKbps));
+    this.upLimitKbps = Math.max(0, Math.round(upLimitKbps));
+  }
+
   setFilePriority(fileIndex: number, priority: FilePriority): void {
     const span = this.fileSpans.find((f) => f.fileIndex === fileIndex);
     if (span) {
@@ -501,10 +571,16 @@ export class TorrentSwarmSession {
     let addedNew = false;
     for (const p of peers) {
       if (!p.address || !p.port || p.port <= 0 || p.port > 65535) continue;
-      if (net.isIP(p.address) === 0) continue;
-      const key = `${p.address}:${p.port}`;
+      const cleanAddr = p.address.replace(/^\[|\]$/g, '').trim();
+      if (net.isIP(cleanAddr) === 0) continue;
+      const normalizedPeer: DiscoveredPeer = {
+        address: cleanAddr,
+        port: p.port,
+        source: p.source ?? 'tracker',
+      };
+      const key = formatPeerKey(cleanAddr, p.port);
       if (!this.knownPeers.has(key)) {
-        this.knownPeers.set(key, p);
+        this.knownPeers.set(key, normalizedPeer);
         addedNew = true;
         if (this.knownPeers.size > 1500) {
           // Prune oldest non-active entry to bound memory
@@ -528,15 +604,15 @@ export class TorrentSwarmSession {
       socket.destroy();
       return;
     }
-    const addr = socket.remoteAddress || 'unknown';
+    const addr = (socket.remoteAddress || 'unknown').replace(/^::ffff:/i, '');
     const port = socket.remotePort || 0;
-    const key = `${addr}:${port}`;
+    const key = formatPeerKey(addr, port);
     if (this.activePeers.has(key)) {
       socket.destroy();
       return;
     }
 
-    const conn = this.createPeerConn(socket, addr, port, false);
+    const conn = this.createPeerConn(socket, addr, port, false, 'incoming');
     conn.handshakeDone = true;
     conn.peerId = remotePeerId;
     conn.client = decodePeerClientName(remotePeerId);
@@ -564,6 +640,7 @@ export class TorrentSwarmSession {
         p.amInterested ? 'I' : '',
         p.remoteInterested ? 'i' : '',
         p.outgoing ? 'Out' : 'In',
+        p.address.includes(':') ? 'IPv6' : '',
       ]
         .filter(Boolean)
         .join(' ');
@@ -576,7 +653,25 @@ export class TorrentSwarmSession {
         downSpeedBps: Math.round(p.downSpeedBps),
         upSpeedBps: Math.round(p.upSpeedBps),
         flags,
+        source: p.source,
       });
+    }
+    for (const ws of this.webSeeds) {
+      try {
+        const u = new URL(ws.url);
+        list.push({
+          address: u.hostname,
+          port: Number(u.port) || (u.protocol === 'https:' ? 443 : 80),
+          client: 'Web Seed (BEP-19)',
+          progress: 100,
+          downSpeedBps: Math.round(ws.downSpeedBps),
+          upSpeedBps: 0,
+          flags: ws.activePiece !== null ? 'WS DL' : ws.errorCount > 0 ? 'WS Wait' : 'WS Ready',
+          source: 'webseed',
+        });
+      } catch {
+        // ignore invalid webseed display
+      }
     }
     list.sort((a, b) => b.downSpeedBps - a.downSpeedBps || b.progress - a.progress);
     return list;
@@ -646,10 +741,11 @@ export class TorrentSwarmSession {
   }
 
   private connectToPeer(peer: DiscoveredPeer): void {
-    const key = `${peer.address}:${peer.port}`;
-    const socket = net.connect({ host: peer.address, port: peer.port });
+    const key = formatPeerKey(peer.address, peer.port);
+    const family = peer.address.includes(':') ? 6 : 4;
+    const socket = net.connect({ host: peer.address, port: peer.port, family });
     socket.setTimeout(CONNECT_HANDSHAKE_TIMEOUT_MS);
-    const conn = this.createPeerConn(socket, peer.address, peer.port, true);
+    const conn = this.createPeerConn(socket, peer.address, peer.port, true, peer.source ?? 'tracker');
 
     conn.connectTimer = setTimeout(() => {
       conn.connectTimer = null;
@@ -672,12 +768,19 @@ export class TorrentSwarmSession {
     });
   }
 
-  private createPeerConn(socket: net.Socket, address: string, port: number, outgoing: boolean): ActivePeerConn {
-    const key = `${address}:${port}`;
+  private createPeerConn(
+    socket: net.Socket,
+    address: string,
+    port: number,
+    outgoing: boolean,
+    source = 'tracker',
+  ): ActivePeerConn {
+    const key = formatPeerKey(address, port);
     const conn: ActivePeerConn = {
       key,
       address,
       port,
+      source,
       socket,
       connectTimer: null,
       handshakeDone: false,
@@ -701,6 +804,7 @@ export class TorrentSwarmSession {
       lastTxAt: Date.now(),
       rxBuffer: Buffer.alloc(0),
       outgoing,
+      throttledPaused: false,
     };
 
     const cleanup = () => {
@@ -798,7 +902,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.8.1',
+      v: 'RJSP Download Manager 1.9.0',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;
@@ -915,10 +1019,19 @@ export class TorrentSwarmSession {
           const data = payload.subarray(8);
           const key = `${idx}:${begin}`;
           conn.downBytesTick += data.length;
+          this.downBytesThisSecond += data.length;
           conn.inFlight.delete(key);
           this.globalBlockRequested.delete(key);
+          if (this.downLimitKbps > 0 && this.downBytesThisSecond >= this.downLimitKbps * 1024) {
+            if (!conn.throttledPaused && !conn.socket.destroyed) {
+              conn.throttledPaused = true;
+              conn.socket.pause();
+            }
+          }
           void this.handleIncomingBlock(idx, begin, data).then(() => {
-            this.pumpRequests(conn);
+            if (!conn.throttledPaused) {
+              this.pumpRequests(conn);
+            }
           });
         }
         break;
@@ -1011,8 +1124,12 @@ export class TorrentSwarmSession {
           const added = val.get('added');
           const added6 = val.get('added6');
           const discovered: DiscoveredPeer[] = [];
-          if (added instanceof Uint8Array) discovered.push(...parseCompactPeers(added));
-          if (added6 instanceof Uint8Array) discovered.push(...parseCompactPeers6(added6));
+          if (added instanceof Uint8Array) {
+            discovered.push(...parseCompactPeers(added).map((p) => ({ ...p, source: 'pex' })));
+          }
+          if (added6 instanceof Uint8Array) {
+            discovered.push(...parseCompactPeers6(added6).map((p) => ({ ...p, source: 'pex' })));
+          }
           if (discovered.length > 0) {
             this.addPeers(discovered);
             this.callbacks.onPeersDiscovered(discovered);
@@ -1217,7 +1334,8 @@ export class TorrentSwarmSession {
   }
 
   private pumpRequests(conn: ActivePeerConn): void {
-    if (this.stopped || conn.chokedByRemote || !conn.amInterested || this.pieceCount === 0) return;
+    if (this.stopped || conn.chokedByRemote || !conn.amInterested || this.pieceCount === 0 || conn.throttledPaused) return;
+    if (this.downLimitKbps > 0 && this.downBytesThisSecond >= this.downLimitKbps * 1024) return;
     const maxPipeline = this.callbacks.getSettings().lowResourceMode ? 12 : 24;
     const now = Date.now();
     while (conn.inFlight.size < maxPipeline) {
@@ -1234,22 +1352,11 @@ export class TorrentSwarmSession {
     }
   }
 
-  private async handleIncomingBlock(pieceIdx: number, begin: number, data: Buffer): Promise<void> {
+  private async completeVerifiedPiece(pieceIdx: number, buf: Buffer): Promise<void> {
     if (this.stopped || this.weHavePiece(pieceIdx)) return;
-    const state = this.pieceBuffers.get(pieceIdx);
-    if (!state) return;
 
-    const blockIndex = Math.floor(begin / BLOCK_SIZE);
-    if (begin + data.length > state.buf.length) return;
-    data.copy(state.buf, begin);
-    state.receivedBlocks.add(blockIndex);
-    state.lastActivity = Date.now();
-
-    if (state.receivedBlocks.size < state.totalBlocks) return;
-
-    // Verify SHA-1 hash of completed piece
     const expectedHash = this.piecesRaw.subarray(pieceIdx * 20, pieceIdx * 20 + 20);
-    const actualHash = crypto.createHash('sha1').update(state.buf).digest();
+    const actualHash = crypto.createHash('sha1').update(buf).digest();
     if (expectedHash.length === 20 && !actualHash.equals(expectedHash)) {
       this.pieceBuffers.delete(pieceIdx);
       return;
@@ -1257,9 +1364,9 @@ export class TorrentSwarmSession {
 
     this.pieceBuffers.delete(pieceIdx);
     this.markHavePiece(pieceIdx);
-    await this.writePieceToDisk(pieceIdx, state.buf);
+    await this.writePieceToDisk(pieceIdx, buf);
 
-    this.downloadedBytes = Math.min(this.totalBytes, this.downloadedBytes + state.buf.length);
+    this.downloadedBytes = Math.min(this.totalBytes, this.downloadedBytes + buf.length);
     if (this.callbacks.onSaveHavePieces) {
       try {
         this.callbacks.onSaveHavePieces(this.getHavePiecesBuffer());
@@ -1291,6 +1398,178 @@ export class TorrentSwarmSession {
       this.completedAt = Date.now();
       this.callbacks.onCompletedHistory();
     }
+  }
+
+  private async handleIncomingBlock(pieceIdx: number, begin: number, data: Buffer): Promise<void> {
+    if (this.stopped || this.weHavePiece(pieceIdx)) return;
+    const state = this.pieceBuffers.get(pieceIdx);
+    if (!state) return;
+
+    const blockIndex = Math.floor(begin / BLOCK_SIZE);
+    if (begin + data.length > state.buf.length) return;
+    data.copy(state.buf, begin);
+    state.receivedBlocks.add(blockIndex);
+    state.lastActivity = Date.now();
+
+    if (state.receivedBlocks.size < state.totalBlocks) return;
+
+    await this.completeVerifiedPiece(pieceIdx, state.buf);
+  }
+
+  private pickNextWebSeedPiece(): number {
+    for (let rank = 3; rank >= 1; rank--) {
+      for (let i = 0; i < this.pieceCount; i++) {
+        if (this.piecePriorities[i] !== rank) continue;
+        if (this.weHavePiece(i)) continue;
+        if (this.pieceBuffers.has(i) || this.webSeedPiecesInFlight.has(i)) continue;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private async pumpWebSeeds(): Promise<void> {
+    if (this.stopped || this.completedAt || this.webSeeds.length === 0) return;
+    if (this.pieceCount <= 0 || this.pieceLength <= 0 || this.piecesRaw.length < this.pieceCount * 20) return;
+    if (this.downLimitKbps > 0 && this.downBytesThisSecond >= this.downLimitKbps * 1024) return;
+
+    const now = Date.now();
+    for (const ws of this.webSeeds) {
+      if (ws.activePiece !== null || now < ws.backoffUntil) continue;
+      const activeWsCount = this.webSeeds.filter((w) => w.activePiece !== null).length;
+      if (activeWsCount >= 2) break;
+
+      const pieceIdx = this.pickNextWebSeedPiece();
+      if (pieceIdx === -1) break;
+
+      ws.activePiece = pieceIdx;
+      this.webSeedPiecesInFlight.add(pieceIdx);
+      void this.runWebSeedPiece(ws, pieceIdx).finally(() => {
+        ws.activePiece = null;
+        this.webSeedPiecesInFlight.delete(pieceIdx);
+      });
+    }
+  }
+
+  private async runWebSeedPiece(ws: WebSeedWorker, pieceIdx: number): Promise<void> {
+    const pieceBytes =
+      pieceIdx === this.pieceCount - 1 ? Math.max(0, this.totalBytes - pieceIdx * this.pieceLength) : this.pieceLength;
+    if (pieceBytes <= 0) return;
+
+    const pieceGlobalStart = pieceIdx * this.pieceLength;
+    const pieceGlobalEnd = pieceGlobalStart + pieceBytes;
+    const outBuf = Buffer.alloc(pieceBytes);
+
+    try {
+      if (this.fileSpans.length <= 1) {
+        const span = this.fileSpans[0];
+        let targetUrl = ws.url;
+        if (targetUrl.endsWith('/')) {
+          const fname = span?.relPath || this.torrentName;
+          targetUrl = `${targetUrl}${fname.split('/').map((s) => encodeURIComponent(s)).join('/')}`;
+        }
+        const buf = await this.fetchHttpRange(targetUrl, pieceGlobalStart, pieceGlobalEnd - 1, ws);
+        if (buf.length !== pieceBytes) throw new Error('Incomplete webseed piece');
+        buf.copy(outBuf, 0);
+      } else {
+        const baseUrl = ws.url.endsWith('/') ? ws.url : `${ws.url}/`;
+        const rootFolder = encodeURIComponent(this.torrentName);
+        for (const span of this.fileSpans) {
+          if (span.offsetEnd <= pieceGlobalStart || span.offsetStart >= pieceGlobalEnd) continue;
+          const overlapStart = Math.max(pieceGlobalStart, span.offsetStart);
+          const overlapEnd = Math.min(pieceGlobalEnd, span.offsetEnd);
+          const reqStart = overlapStart - span.offsetStart;
+          const reqEnd = overlapEnd - span.offsetStart - 1;
+          const relEncoded = span.relPath
+            .split('/')
+            .map((p) => encodeURIComponent(p))
+            .join('/');
+          const targetUrl = `${baseUrl}${rootFolder}/${relEncoded}`;
+          const chunk = await this.fetchHttpRange(targetUrl, reqStart, reqEnd, ws);
+          if (chunk.length !== overlapEnd - overlapStart) throw new Error('Incomplete multi-file webseed span');
+          chunk.copy(outBuf, overlapStart - pieceGlobalStart);
+        }
+      }
+
+      const expectedHash = this.piecesRaw.subarray(pieceIdx * 20, pieceIdx * 20 + 20);
+      const actualHash = crypto.createHash('sha1').update(outBuf).digest();
+      if (!actualHash.equals(expectedHash)) {
+        throw new Error('Webseed SHA-1 mismatch');
+      }
+
+      ws.errorCount = 0;
+      ws.backoffUntil = 0;
+      await this.completeVerifiedPiece(pieceIdx, outBuf);
+    } catch {
+      ws.errorCount += 1;
+      ws.backoffUntil = Date.now() + Math.min(120000, 5000 * Math.pow(2, Math.min(4, ws.errorCount - 1)));
+    }
+  }
+
+  private async fetchHttpRange(
+    urlStr: string,
+    startByte: number,
+    endByte: number,
+    ws: WebSeedWorker,
+    redirectDepth = 0,
+  ): Promise<Buffer> {
+    const checked = await validateExternalHttpUrl(urlStr);
+    const targetStr = checked.toString();
+    return new Promise<Buffer>((resolve, reject) => {
+      const client = targetStr.startsWith('https://') ? https : http;
+      const req = client.get(
+        targetStr,
+        {
+          headers: {
+            Range: `bytes=${startByte}-${endByte}`,
+            'User-Agent': 'RJSP-Download-Manager/1.9.0',
+          },
+          timeout: 10000,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400 && res.headers.location && redirectDepth < 3) {
+            res.resume();
+            const nextUrl = new URL(res.headers.location, targetStr).toString();
+            void this.fetchHttpRange(nextUrl, startByte, endByte, ws, redirectDepth + 1).then(resolve, reject);
+            return;
+          }
+          if (status !== 206 && status !== 200) {
+            res.resume();
+            reject(new Error(`WebSeed HTTP ${status}`));
+            return;
+          }
+          const expectedLen = endByte - startByte + 1;
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on('data', (chunk: Buffer) => {
+            if (this.stopped) {
+              req.destroy(new Error('Stopped'));
+              return;
+            }
+            total += chunk.length;
+            if (status === 206 && total > expectedLen + 4096) {
+              req.destroy(new Error('Unexpected range length'));
+              return;
+            }
+            ws.downBytesTick += chunk.length;
+            this.downBytesThisSecond += chunk.length;
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            const full = Buffer.concat(chunks);
+            if (status === 200) {
+              resolve(full.subarray(startByte, endByte + 1));
+            } else {
+              resolve(full);
+            }
+          });
+          res.on('error', reject);
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error('WebSeed timeout')));
+      req.on('error', reject);
+    });
   }
 
   private async materializeZeroByteFiles(): Promise<void> {
@@ -1339,8 +1618,12 @@ export class TorrentSwarmSession {
 
   private async serveBlockRequest(conn: ActivePeerConn, pieceIdx: number, begin: number, length: number): Promise<void> {
     if (this.stopped || length <= 0 || length > 32768 || !this.weHavePiece(pieceIdx)) return;
-    const upLimitKbps = this.callbacks.getSettings().globalUploadLimitKbps;
-    if (upLimitKbps > 0 && conn.upSpeedBps > upLimitKbps * 1024) {
+    const globalUpKbps = this.callbacks.getSettings().globalUploadLimitKbps;
+    const effectiveUpKbps =
+      globalUpKbps > 0 && this.upLimitKbps > 0
+        ? Math.min(globalUpKbps, this.upLimitKbps)
+        : Math.max(globalUpKbps, this.upLimitKbps);
+    if (effectiveUpKbps > 0 && this.upBytesThisSecond + length > effectiveUpKbps * 1024) {
       return;
     }
 
@@ -1371,6 +1654,7 @@ export class TorrentSwarmSession {
     header.writeUInt32BE(begin, 4);
     this.sendMessage(conn, 7, Buffer.concat([header, outBuf]));
     conn.upBytesTick += length;
+    this.upBytesThisSecond += length;
     this.uploadedBytes += length;
   }
 
@@ -1411,6 +1695,19 @@ export class TorrentSwarmSession {
   private onTick(): void {
     if (this.stopped) return;
     const now = Date.now();
+    this.downBytesThisSecond = 0;
+    this.upBytesThisSecond = 0;
+
+    // Resume any peer sockets paused by per-torrent download limit
+    for (const peer of this.activePeers.values()) {
+      if (peer.throttledPaused) {
+        peer.throttledPaused = false;
+        if (!peer.socket.destroyed) {
+          peer.socket.resume();
+          this.pumpRequests(peer);
+        }
+      }
+    }
 
     // Expire stalled in-flight requests and metadata requests
     for (const [key, reqAt] of this.globalBlockRequested.entries()) {
@@ -1432,6 +1729,7 @@ export class TorrentSwarmSession {
     }
 
     this.dialPeers();
+    void this.pumpWebSeeds();
 
     let downBps = 0;
     let upBps = 0;
@@ -1472,6 +1770,13 @@ export class TorrentSwarmSession {
       }
     }
 
+    for (const ws of this.webSeeds) {
+      ws.downSpeedBps =
+        ws.downSpeedBps === 0 ? ws.downBytesTick : ws.downSpeedBps * 0.6 + ws.downBytesTick * 0.4;
+      downBps += ws.downSpeedBps;
+      ws.downBytesTick = 0;
+    }
+
     this.currentDownBps = downBps;
     this.currentUpBps = upBps;
 
@@ -1509,7 +1814,7 @@ export class TorrentSwarmSession {
       upSpeedBps: Math.round(upBps),
       etaSeconds: eta,
       seeds: seedPeers,
-      peers: this.activePeers.size,
+      peers: this.activePeers.size + this.webSeeds.filter((w) => w.activePiece !== null).length,
       availability,
       piecesHex: this.buildDisplayBitfieldHex(),
       status: nextStatus,

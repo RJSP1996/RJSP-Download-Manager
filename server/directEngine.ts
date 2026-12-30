@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
-import type { DownloadItem, DownloadSegment, FileConflictPolicy, ProbeResult } from '../src/shared/types';
+import type { DownloadCategory, DownloadItem, DownloadSegment, FileConflictPolicy, ProbeResult } from '../src/shared/types';
 import {
   buildSitePresetHeaders,
   categorizeFile,
@@ -15,6 +15,7 @@ import {
   parseMagnetUri,
   sanitizeFilename,
 } from '../src/shared/utils';
+import { extractArchiveFile, isSupportedArchive, type ExtractResult } from './archiveExtractor';
 import { db, DEFAULT_DOWNLOADS_DIR } from './database';
 import { downloadFtpRange, probeFtp } from './ftpClient';
 import { assertInsideDirectory, resolveSafeChildPath, validateExternalFtpUrl, validateExternalHttpUrl } from './security';
@@ -72,9 +73,18 @@ function parseInternalTestSpec(rawUrl: string): { filename: string; sizeBytes: n
   };
 }
 
-function resolveCategoryDir(baseDir: string, category: string, useCategoryFolders: boolean): string {
-  const safeBase = path.resolve(baseDir || DEFAULT_DOWNLOADS_DIR);
-  const dir = useCategoryFolders ? path.join(safeBase, sanitizeFilename(category)) : safeBase;
+function resolveCategoryDir(
+  baseDir: string,
+  category: DownloadCategory,
+  useCategoryFolders: boolean,
+  categoryFolderMap?: Partial<Record<DownloadCategory, string>>,
+): string {
+  const mapped = categoryFolderMap?.[category]?.trim();
+  const dir = mapped
+    ? path.resolve(mapped)
+    : useCategoryFolders
+      ? path.join(path.resolve(baseDir || DEFAULT_DOWNLOADS_DIR), sanitizeFilename(category))
+      : path.resolve(baseDir || DEFAULT_DOWNLOADS_DIR);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -439,7 +449,12 @@ export class DirectDownloadEngine {
     const rawName = input.filename?.trim() || extractFilenameFromUrl(url);
     const filename = sanitizeFilename(rawName);
     const category = categorizeFile(filename);
-    const destDir = resolveCategoryDir(settings.defaultDownloadDir, category, settings.categoryFoldersEnabled);
+    const destDir = resolveCategoryDir(
+      settings.defaultDownloadDir,
+      category,
+      settings.categoryFoldersEnabled,
+      settings.categoryFolderMap,
+    );
     const effectivePolicy: FileConflictPolicy = input.conflictPolicy ?? settings.fileConflictPolicy ?? 'auto-rename';
 
     if (effectivePolicy === 'skip') {
@@ -1307,6 +1322,18 @@ export class DirectDownloadEngine {
     // Clean up temporary part files after successful assembly
     fs.rmSync(this.getTmpDir(latest.id), { recursive: true, force: true });
 
+    let extractNote: string | null = null;
+    if (verified && settings.autoExtractArchives && isSupportedArchive(destPath)) {
+      try {
+        await extractArchiveFile(destPath);
+        if (settings.autoExtractDeleteArchive && fs.existsSync(destPath)) {
+          fs.rmSync(destPath, { force: true });
+        }
+      } catch (err) {
+        extractNote = `Downloaded OK, archive extraction failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+      }
+    }
+
     const completedAt = Date.now();
     db.updateDownload(latest.id, {
       filename: path.basename(destPath),
@@ -1318,7 +1345,7 @@ export class DirectDownloadEngine {
       status: verified ? 'completed' : 'failed',
       checksumActual,
       checksumVerified: verified,
-      errorMessage: verified ? null : `SHA-256 mismatch (expected ${expected}, got ${checksumActual.slice(0, 16)}…).`,
+      errorMessage: verified ? extractNote : `SHA-256 mismatch (expected ${expected}, got ${checksumActual.slice(0, 16)}…).`,
       completedAt: verified ? completedAt : null,
     });
 
@@ -1410,13 +1437,31 @@ export class DirectDownloadEngine {
     void this.startDownload(id);
   }
 
+  private assertAllowedDownloadPath(target: string): string {
+    const settings = db.getSettings();
+    const roots = [
+      DEFAULT_DOWNLOADS_DIR,
+      settings.defaultDownloadDir,
+      ...Object.values(settings.categoryFolderMap ?? {}),
+    ].filter((r): r is string => Boolean(r && r.trim()));
+
+    for (const root of roots) {
+      try {
+        return assertInsideDirectory(root, target);
+      } catch {
+        // check next configured root
+      }
+    }
+    throw new Error('Path is outside configured download directories.');
+  }
+
   removeDownload(id: string, deleteFile: boolean): void {
     this.cancelDownload(id);
     const item = db.getDownload(id);
     if (item && deleteFile) {
       const target = path.join(item.destinationDir, item.filename);
       try {
-        const safe = assertInsideDirectory(DEFAULT_DOWNLOADS_DIR, target);
+        const safe = this.assertAllowedDownloadPath(target);
         if (fs.existsSync(safe)) fs.rmSync(safe, { force: true });
       } catch {
         // Ignore if outside root
@@ -1431,11 +1476,19 @@ export class DirectDownloadEngine {
     if (!item || item.status !== 'completed') return null;
     try {
       const target = path.join(item.destinationDir, item.filename);
-      const safe = assertInsideDirectory(DEFAULT_DOWNLOADS_DIR, target);
+      const safe = this.assertAllowedDownloadPath(target);
       return fs.existsSync(safe) ? safe : null;
     } catch {
       return null;
     }
+  }
+
+  async extractArchive(id: string): Promise<ExtractResult> {
+    const filePath = this.getFilePath(id);
+    if (!filePath) {
+      throw new Error('Completed archive file not found on disk.');
+    }
+    return extractArchiveFile(filePath);
   }
 
   pauseAll(): void {

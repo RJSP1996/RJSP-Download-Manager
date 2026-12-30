@@ -77,6 +77,12 @@ export const api = {
   getDownloadFileUrl: (id: string, inline = false) =>
     `/api/downloads/${encodeURIComponent(id)}/file${inline ? '?inline=1' : ''}`,
 
+  extractDownloadArchive: (id: string) =>
+    requestJson<{ ok: true; targetDir: string; extractedFiles: number; extractedBytes: number }>(
+      `/api/downloads/${encodeURIComponent(id)}/extract`,
+      { method: 'POST' },
+    ),
+
   reorderDownload: (id: string, target: 'up' | 'down' | number) =>
     requestJson<{ ok: true; changed: boolean }>(`/api/downloads/${encodeURIComponent(id)}/priority`, {
       method: 'POST',
@@ -156,6 +162,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ url }),
     }),
+  setTorrentSpeedLimit: (id: string, downLimitKbps: number, upLimitKbps: number) =>
+    requestJson<{ ok: true }>(`/api/torrents/${encodeURIComponent(id)}/speed-limit`, {
+      method: 'POST',
+      body: JSON.stringify({ downLimitKbps, upLimitKbps }),
+    }),
+  recheckTorrent: (id: string) =>
+    requestJson<{ ok: true; verifiedPieces: number; totalPieces: number; downloadedBytes: number }>(
+      `/api/torrents/${encodeURIComponent(id)}/recheck`,
+      { method: 'POST' },
+    ),
   removeTorrent: (id: string, deleteFiles: boolean) =>
     requestJson<{ ok: true }>(`/api/torrents/${encodeURIComponent(id)}?deleteFiles=${deleteFiles}`, { method: 'DELETE' }),
 

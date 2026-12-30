@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-set "APP_VERSION=1.8.1"
+set "APP_VERSION=1.9.0"
 if exist "package.json" (
     for /f "tokens=2 delims=:, " %%a in ('findstr /C:"\"version\"" package.json 2^>nul') do (
         set "APP_VERSION=%%~a"

@@ -29,4 +29,14 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
     ipcRenderer.on('external:torrent-opened', listener);
     return () => ipcRenderer.removeListener('external:torrent-opened', listener);
   },
+  onTrayOpenAddModal: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on('tray:open-add-modal', listener);
+    return () => ipcRenderer.removeListener('tray:open-add-modal', listener);
+  },
+  onMiniModeChanged: (cb: (enabled: boolean) => void) => {
+    const listener = (_evt: unknown, enabled: boolean) => cb(Boolean(enabled));
+    ipcRenderer.on('tray:mini-mode-changed', listener);
+    return () => ipcRenderer.removeListener('tray:mini-mode-changed', listener);
+  },
 });

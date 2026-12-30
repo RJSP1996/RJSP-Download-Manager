@@ -28,6 +28,8 @@ let isQuitting = false;
 let isMiniMode = false;
 let fullWindowBoundsBeforeMini: Electron.Rectangle | null = null;
 let fullWindowWasMaximized = false;
+let trayRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let lastTrayMenuKey = '';
 const queuedExternalArgs: string[] = [...process.argv];
 
 const getBoundsFile = () => path.join(app.getPath('userData'), 'window-bounds.json');
@@ -130,12 +132,142 @@ async function waitForServer(timeoutMs = 15000): Promise<void> {
   }
 }
 
-function createTray(iconPath: string): void {
-  const image = nativeImage.createFromPath(iconPath);
-  tray = new Tray(image);
-  tray.setToolTip('RJSP Download Manager');
+function formatTrayRate(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '0 B/s';
+  if (bps < 1024) return `${Math.round(bps)} B/s`;
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+function setMiniModeState(enabled: boolean, notifyRenderer = false): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (enabled && !isMiniMode) {
+    fullWindowWasMaximized = mainWindow.isMaximized();
+    if (fullWindowWasMaximized) mainWindow.unmaximize();
+    fullWindowBoundsBeforeMini = mainWindow.getBounds();
+    isMiniMode = true;
+    mainWindow.setMinimumSize(340, 180);
+    const wa = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
+    mainWindow.setBounds({
+      x: Math.max(wa.x, wa.x + wa.width - 420),
+      y: Math.max(wa.y, wa.y + wa.height - 230),
+      width: 400,
+      height: 210,
+    });
+    mainWindow.setAlwaysOnTop(true, 'floating');
+    mainWindow.show();
+    if (notifyRenderer) mainWindow.webContents.send('tray:mini-mode-changed', true);
+    void refreshTrayMenu(true);
+    return true;
+  }
+  if (!enabled && isMiniMode) {
+    isMiniMode = false;
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.setMinimumSize(920, 600);
+    if (fullWindowBoundsBeforeMini) {
+      mainWindow.setBounds(fullWindowBoundsBeforeMini);
+    }
+    if (fullWindowWasMaximized) {
+      mainWindow.maximize();
+    }
+    mainWindow.show();
+    if (notifyRenderer) mainWindow.webContents.send('tray:mini-mode-changed', false);
+    void refreshTrayMenu(true);
+    return false;
+  }
+  return isMiniMode;
+}
+
+async function postApiAction(endpoint: string, method = 'POST', body?: unknown): Promise<void> {
+  try {
+    await fetch(`http://127.0.0.1:${DEFAULT_PORT}${endpoint}`, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    void refreshTrayMenu(true);
+  } catch {
+    // Ignore transient API error from tray
+  }
+}
+
+function buildTrayMenu(stats?: {
+  activeCount: number;
+  downBps: number;
+  upBps: number;
+  limitKbps: number;
+}): void {
+  if (!tray) return;
+  const activeCount = stats?.activeCount ?? 0;
+  const downBps = stats?.downBps ?? 0;
+  const upBps = stats?.upBps ?? 0;
+  const limitKbps = stats?.limitKbps ?? 0;
+  const statusLabel =
+    activeCount > 0 || downBps > 0 || upBps > 0
+      ? `↓ ${formatTrayRate(downBps)} · ↑ ${formatTrayRate(upBps)} · ${activeCount} active`
+      : 'Idle · Ready for transfers';
+
+  tray.setToolTip(`RJSP Download Manager\n${statusLabel}`);
+
+  const speedPresets = [
+    { label: 'Unlimited', kbps: 0 },
+    { label: '1 MB/s (1024 KB/s)', kbps: 1024 },
+    { label: '2 MB/s (2048 KB/s)', kbps: 2048 },
+    { label: '5 MB/s (5120 KB/s)', kbps: 5120 },
+    { label: '10 MB/s (10240 KB/s)', kbps: 10240 },
+  ];
+
+  const menuKey = `${statusLabel}|${limitKbps}|${isMiniMode}|${mainWindow?.isVisible() ? 1 : 0}`;
+  if (menuKey === lastTrayMenuKey) return;
+  lastTrayMenuKey = menuKey;
+
   const menu = Menu.buildFromTemplate([
-    { label: 'Show RJSP Download Manager', click: () => showMainWindow() },
+    { label: statusLabel, enabled: false },
+    { type: 'separator' },
+    {
+      label: mainWindow && mainWindow.isVisible() ? 'Hide RJSP Download Manager' : 'Show RJSP Download Manager',
+      click: () => {
+        if (mainWindow && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+          mainWindow.hide();
+          void refreshTrayMenu(true);
+        } else {
+          showMainWindow();
+          void refreshTrayMenu(true);
+        }
+      },
+    },
+    {
+      label: 'New Download…',
+      click: () => {
+        if (isMiniMode) setMiniModeState(false, true);
+        showMainWindow();
+        mainWindow?.webContents.send('tray:open-add-modal');
+      },
+    },
+    {
+      label: isMiniMode ? 'Restore Full Window' : 'Mini Speed Overlay',
+      click: () => {
+        setMiniModeState(!isMiniMode, true);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Resume All',
+      click: () => void postApiAction('/api/downloads/resume-all'),
+    },
+    {
+      label: 'Pause All',
+      click: () => void postApiAction('/api/downloads/pause-all'),
+    },
+    {
+      label: limitKbps > 0 ? `Speed Cap (${limitKbps} KB/s)` : 'Speed Cap (Unlimited)',
+      submenu: speedPresets.map((preset) => ({
+        label: preset.label,
+        type: 'radio' as const,
+        checked: limitKbps === preset.kbps,
+        click: () => void postApiAction('/api/settings', 'PUT', { globalDownloadLimitKbps: preset.kbps }),
+      })),
+    },
     { type: 'separator' },
     {
       label: 'Quit RJSP Download Manager',
@@ -146,7 +278,50 @@ function createTray(iconPath: string): void {
     },
   ]);
   tray.setContextMenu(menu);
+}
+
+async function refreshTrayMenu(force = false): Promise<void> {
+  if (!tray) return;
+  if (force) lastTrayMenuKey = '';
+  try {
+    const res = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/snapshot`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return;
+    const snap = (await res.json()) as {
+      stats?: {
+        activeDownloads?: number;
+        activeTorrents?: number;
+        seedingTorrents?: number;
+        totalDownloadBps?: number;
+        totalUploadBps?: number;
+      };
+      settings?: { globalDownloadLimitKbps?: number };
+    };
+    const activeCount =
+      (snap.stats?.activeDownloads ?? 0) +
+      (snap.stats?.activeTorrents ?? 0) +
+      (snap.stats?.seedingTorrents ?? 0);
+    buildTrayMenu({
+      activeCount,
+      downBps: snap.stats?.totalDownloadBps ?? 0,
+      upBps: snap.stats?.totalUploadBps ?? 0,
+      limitKbps: snap.settings?.globalDownloadLimitKbps ?? 0,
+    });
+  } catch {
+    if (force) buildTrayMenu();
+  }
+}
+
+function createTray(iconPath: string): void {
+  const image = nativeImage.createFromPath(iconPath);
+  tray = new Tray(image);
+  buildTrayMenu();
   tray.on('double-click', () => showMainWindow());
+  if (trayRefreshTimer) clearInterval(trayRefreshTimer);
+  trayRefreshTimer = setInterval(() => {
+    void refreshTrayMenu();
+  }, 2500);
 }
 
 function showMainWindow(): void {
@@ -252,36 +427,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('window:set-mini-mode', (_evt, enabled: boolean) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    if (enabled && !isMiniMode) {
-      fullWindowWasMaximized = mainWindow.isMaximized();
-      if (fullWindowWasMaximized) mainWindow.unmaximize();
-      fullWindowBoundsBeforeMini = mainWindow.getBounds();
-      isMiniMode = true;
-      mainWindow.setMinimumSize(340, 180);
-      const wa = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
-      mainWindow.setBounds({
-        x: Math.max(wa.x, wa.x + wa.width - 420),
-        y: Math.max(wa.y, wa.y + wa.height - 230),
-        width: 400,
-        height: 210,
-      });
-      mainWindow.setAlwaysOnTop(true, 'floating');
-      return true;
-    }
-    if (!enabled && isMiniMode) {
-      isMiniMode = false;
-      mainWindow.setAlwaysOnTop(false);
-      mainWindow.setMinimumSize(920, 600);
-      if (fullWindowBoundsBeforeMini) {
-        mainWindow.setBounds(fullWindowBoundsBeforeMini);
-      }
-      if (fullWindowWasMaximized) {
-        mainWindow.maximize();
-      }
-      return false;
-    }
-    return isMiniMode;
+    return setMiniModeState(Boolean(enabled), false);
   });
 
   ipcMain.handle('dialog:select-torrent-source', async (_evt, mode: 'file' | 'folder') => {
@@ -551,6 +697,10 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    if (trayRefreshTimer) {
+      clearInterval(trayRefreshTimer);
+      trayRefreshTimer = null;
+    }
     saveWindowBounds();
     serverProcess?.kill();
   });

@@ -82,11 +82,26 @@ export function DashboardView({
     }
   };
 
-  const appVersion = snapshot.runtime.appVersion || '1.8.1';
+  const appVersion = snapshot.runtime.appVersion || '1.9.0';
   const kitSizeLabel = snapshot.runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
   const detected = detectLinkType(quickUrl);
   const { stats, storage } = snapshot;
+  const directDownBps = useMemo(
+    () =>
+      snapshot.downloads
+        .filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying')
+        .reduce((sum, d) => sum + (d.speedBps || 0), 0),
+    [snapshot.downloads],
+  );
+  const torrentDownBps = useMemo(
+    () => snapshot.torrents.reduce((sum, t) => sum + (t.downSpeedBps || 0), 0),
+    [snapshot.torrents],
+  );
+  const queuedTorrentsCount = useMemo(
+    () => snapshot.torrents.filter((t) => t.status === 'queued').length,
+    [snapshot.torrents],
+  );
 
   type UnifiedTransfer =
     | { kind: 'direct'; sortActive: number; updatedAt: number; item: DownloadItem }
@@ -480,25 +495,30 @@ export function DashboardView({
 
           <div className="border-t border-[var(--border-subtle)] pt-2.5 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Environment</div>
-              <div className="font-medium text-[var(--text-main)] mt-0.5">
-                {snapshot.runtime.mode === 'electron-native' ? 'Windows Desktop' : 'Web Preview'}
+              <div className="text-[11px] text-[var(--text-muted)]">Speed Split (Direct / P2P)</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5 truncate">
+                {formatSpeed(directDownBps)} / {formatSpeed(torrentDownBps)}
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Database</div>
-              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">SQLite WAL</div>
+              <div className="text-[11px] text-[var(--text-muted)]">Queue Slots</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                D: {stats.activeDownloads}/{snapshot.settings.maxSimultaneousDownloads} · T: {stats.activeTorrents}/{snapshot.settings.maxActiveTorrents}
+                {queuedTorrentsCount > 0 ? ` (+${queuedTorrentsCount}q)` : ''}
+              </div>
             </div>
             <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Memory (RSS)</div>
-              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+              <div className="text-[11px] text-[var(--text-muted)]">DHT &amp; Environment</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5 truncate">
+                {snapshot.runtime.dhtNodes ?? 0} nodes · {snapshot.runtime.mode === 'electron-native' ? 'Desktop' : 'Web'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-[var(--text-muted)]">Memory / Automation</div>
+              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5 truncate">
                 {formatBytes(snapshot.runtime.memoryRssBytes, 0)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] text-[var(--text-muted)]">Max Connections</div>
-              <div className="font-mono-tabular text-[var(--text-main)] mt-0.5">
-                {snapshot.settings.defaultConnectionsPerDownload} / file
+                {snapshot.settings.autoExtractArchives ? ' · Unpack' : ''}
+                {snapshot.settings.torrentWatchFolderEnabled ? ' · Watch' : ''}
               </div>
             </div>
           </div>

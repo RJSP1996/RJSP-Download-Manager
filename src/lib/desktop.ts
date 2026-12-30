@@ -120,3 +120,17 @@ export function desktopOnExternalTorrent(
   return () => {};
 }
 
+export function desktopOnTrayOpenAddModal(cb: () => void): () => void {
+  if (window.vektorDesktop?.onTrayOpenAddModal) {
+    return window.vektorDesktop.onTrayOpenAddModal(cb);
+  }
+  return () => {};
+}
+
+export function desktopOnMiniModeChanged(cb: (enabled: boolean) => void): () => void {
+  if (window.vektorDesktop?.onMiniModeChanged) {
+    return window.vektorDesktop.onMiniModeChanged(cb);
+  }
+  return () => {};
+}
+

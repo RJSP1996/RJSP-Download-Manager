@@ -13,6 +13,7 @@ export interface ParsedTorrentBuffer {
   name: string;
   announce: string | null;
   trackers: string[];
+  webSeeds: string[];
   pieceLength: number;
   pieceCount: number;
   totalBytes: number;
@@ -185,10 +186,23 @@ export function parseTorrentBuffer(data: Uint8Array): ParsedTorrentBuffer {
     totalBytes = sizeBytes;
   }
 
+  const webSeedSet = new Set<string>();
+  const urlList = root.get('url-list');
+  if (Array.isArray(urlList)) {
+    for (const item of urlList) {
+      const u = asString(item)?.trim();
+      if (u && /^https?:\/\//i.test(u)) webSeedSet.add(u);
+    }
+  } else {
+    const singleSeed = asString(urlList)?.trim();
+    if (singleSeed && /^https?:\/\//i.test(singleSeed)) webSeedSet.add(singleSeed);
+  }
+
   return {
     name,
     announce,
     trackers: Array.from(trackerSet),
+    webSeeds: Array.from(webSeedSet),
     pieceLength,
     pieceCount,
     totalBytes,

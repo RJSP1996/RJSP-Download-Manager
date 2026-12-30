@@ -34,7 +34,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.8.1';
+  return '1.9.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -630,6 +630,16 @@ async function startServer(): Promise<void> {
     res.download(filePath, path.basename(filePath));
   });
 
+  app.post('/api/downloads/:id/extract', async (req, res) => {
+    try {
+      const result = await directEngine.extractArchive(req.params.id);
+      scheduleBroadcast();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to extract archive.' });
+    }
+  });
+
   app.post('/api/downloads/pause-all', (_req, res) => {
     directEngine.pauseAll();
     torrentEngine.pauseAll();
@@ -767,6 +777,26 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/torrents/:id/speed-limit', (req, res) => {
+    const downLimitKbps = Number(req.body?.downLimitKbps ?? 0);
+    const upLimitKbps = Number(req.body?.upLimitKbps ?? 0);
+    torrentEngine.setTorrentSpeedLimits(
+      req.params.id,
+      Number.isFinite(downLimitKbps) ? downLimitKbps : 0,
+      Number.isFinite(upLimitKbps) ? upLimitKbps : 0,
+    );
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrents/:id/recheck', async (req, res) => {
+    try {
+      const summary = await torrentEngine.forceRecheck(req.params.id);
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to recheck torrent pieces.' });
+    }
+  });
+
   app.delete('/api/torrents/:id', (req, res) => {
     torrentEngine.removeTorrent(req.params.id, req.query.deleteFiles === 'true');
     res.json({ ok: true });
@@ -887,6 +917,10 @@ async function startServer(): Promise<void> {
     const patch = (req.body ?? {}) as Partial<AppSettings>;
     const saved = db.saveSettings(patch);
     directEngine.setEffectiveDownloadLimitKbps(saved.globalDownloadLimitKbps);
+    torrentEngine.enforceQueue();
+    if (saved.torrentWatchFolderEnabled) {
+      void torrentEngine.scanWatchFolder();
+    }
     scheduleBroadcast();
     res.json(saved);
   });

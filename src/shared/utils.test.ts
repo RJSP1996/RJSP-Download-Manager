@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   buildSitePresetHeaders,
   categorizeFile,
@@ -23,7 +27,8 @@ import {
   sanitizeFilename,
   validateDownloadUrl,
 } from './utils';
-import { bencode, parseCompactNodes, parseCompactPeers, parseInfoDict, parseTorrentBuffer } from './bencode';
+import { bencode, parseCompactNodes, parseCompactPeers, parseCompactPeers6, parseInfoDict, parseTorrentBuffer } from './bencode';
+import { extractArchiveFile, isSupportedArchive } from '../../server/archiveExtractor';
 import type { SitePreset } from './types';
 
 test('detectLinkType identifies supported protocols accurately', () => {
@@ -286,5 +291,144 @@ test('computePieceBuckets maps small and large torrents proportionally', () => {
   assert.equal(large.buckets[0].startPiece, 0);
   assert.equal(large.buckets[99].endPiece, 999);
 });
+
+test('BEP-19 web seeds and parseCompactPeers6 IPv6 peer parsing work accurately', () => {
+  const magnet = parseMagnetUri(
+    'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=WebSeedPack&ws=https%3A%2F%2Fmirror1.example.org%2F&ws=http%3A%2F%2Fmirror2.example.org%2Ffile.bin',
+  );
+  assert.ok(magnet);
+  assert.deepEqual(magnet.webSeeds, [
+    'https://mirror1.example.org/',
+    'http://mirror2.example.org/file.bin',
+  ]);
+
+  const torrentBytes = bencode({
+    announce: 'udp://tracker.opentrackr.org:1337/announce',
+    'url-list': ['https://cdn.example.org/releases/'],
+    info: {
+      name: 'pack.iso',
+      length: 1024,
+      'piece length': 512,
+      pieces: new Uint8Array(40),
+    },
+  });
+  const parsed = parseTorrentBuffer(torrentBytes);
+  assert.deepEqual(parsed.webSeeds, ['https://cdn.example.org/releases/']);
+
+  const peer6 = new Uint8Array(18);
+  peer6[0] = 0x20;
+  peer6[1] = 0x01;
+  peer6[15] = 0x01;
+  peer6[16] = 0x1a;
+  peer6[17] = 0xe1; // 6881
+  const v6Peers = parseCompactPeers6(peer6);
+  assert.equal(v6Peers.length, 1);
+  assert.equal(v6Peers[0].port, 6881);
+  assert.ok(v6Peers[0].address.includes(':'));
+});
+
+function buildMinimalZip(entries: Array<{ name: string; content: string; deflate?: boolean }>): Buffer {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const rawData = Buffer.from(entry.content, 'utf8');
+    const method = entry.deflate ? 8 : 0;
+    const payload = entry.deflate ? zlib.deflateRawSync(rawData) : rawData;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x800, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(rawData.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lfh, nameBuf, payload);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x800, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt32LE(payload.length, 20);
+    cdh.writeUInt32LE(rawData.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt32LE(offset, 42);
+    cdParts.push(cdh, nameBuf);
+
+    offset += 30 + nameBuf.length + payload.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function buildMinimalTar(entries: Array<{ name: string; content: string }>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const entry of entries) {
+    const contentBuf = Buffer.from(entry.content, 'utf8');
+    const hdr = Buffer.alloc(512, 0);
+    Buffer.from(entry.name, 'utf8').copy(hdr, 0, 0, 100);
+    Buffer.from('0000644\0', 'ascii').copy(hdr, 100);
+    Buffer.from(`${contentBuf.length.toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 124);
+    hdr[156] = '0'.charCodeAt(0);
+    blocks.push(hdr);
+    const padLen = Math.ceil(contentBuf.length / 512) * 512;
+    const dataBlock = Buffer.alloc(padLen, 0);
+    contentBuf.copy(dataBlock, 0);
+    blocks.push(dataBlock);
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(blocks);
+}
+
+test('extractArchiveFile safely unpacks ZIP (store & deflate) and TAR.GZ archives', async () => {
+  assert.equal(isSupportedArchive('release.zip'), true);
+  assert.equal(isSupportedArchive('source.tar.gz'), true);
+  assert.equal(isSupportedArchive('image.iso'), false);
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rjsp-archive-test-'));
+  try {
+    const zipPath = path.join(tmpDir, 'bundle.zip');
+    await fs.promises.writeFile(
+      zipPath,
+      buildMinimalZip([
+        { name: 'hello.txt', content: 'Hello Store', deflate: false },
+        { name: '../sub/compressed.txt', content: 'Hello Deflate Stream!', deflate: true },
+      ]),
+    );
+    const zipRes = await extractArchiveFile(zipPath);
+    assert.equal(zipRes.extractedFiles, 2);
+    assert.equal(await fs.promises.readFile(path.join(zipRes.targetDir, 'hello.txt'), 'utf8'), 'Hello Store');
+    assert.equal(
+      await fs.promises.readFile(path.join(zipRes.targetDir, 'sub', 'compressed.txt'), 'utf8'),
+      'Hello Deflate Stream!',
+    );
+
+    const tgzPath = path.join(tmpDir, 'archive.tar.gz');
+    const tarBuf = buildMinimalTar([{ name: 'docs/readme.md', content: '# Archive Test\n' }]);
+    await fs.promises.writeFile(tgzPath, zlib.gzipSync(tarBuf));
+    const tgzRes = await extractArchiveFile(tgzPath);
+    assert.equal(tgzRes.extractedFiles, 1);
+    assert.equal(
+      await fs.promises.readFile(path.join(tgzRes.targetDir, 'docs', 'readme.md'), 'utf8'),
+      '# Archive Test\n',
+    );
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 

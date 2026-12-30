@@ -6,6 +6,7 @@ export interface ParsedMagnet {
   infoHash: string;
   name: string;
   trackers: string[];
+  webSeeds: string[];
   exactLength: number | null;
 }
 
@@ -167,10 +168,19 @@ export function parseMagnetUri(rawUri: string): ParsedMagnet | null {
     }
   }
 
+  const webSeeds = Array.from(
+    new Set(
+      params
+        .getAll('ws')
+        .map((w) => w.trim())
+        .filter((w) => /^https?:\/\//i.test(w)),
+    ),
+  );
+
   const xlRaw = params.get('xl');
   const exactLength = xlRaw && /^\d+$/.test(xlRaw) ? Number(xlRaw) : null;
 
-  return { infoHash, name, trackers: Array.from(new Set(trackers)), exactLength };
+  return { infoHash, name, trackers: Array.from(new Set(trackers)), webSeeds, exactLength };
 }
 
 function base32ToHex(base32: string): string {

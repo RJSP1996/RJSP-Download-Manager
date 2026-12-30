@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowUpDown,
+  CheckCircle2,
   Copy,
   Download,
   FilePlus2,
   FolderOpen,
+  Gauge,
+  Globe,
   Info,
   Magnet,
   Pause,
@@ -12,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -64,6 +68,8 @@ interface TorrentsViewProps {
   onPause: (id: string) => Promise<void>;
   onResume: (id: string) => Promise<void>;
   onAnnounce: (id: string) => Promise<void>;
+  onRecheck?: (id: string) => Promise<void>;
+  onSetSpeedLimit?: (id: string, downLimitKbps: number, upLimitKbps: number) => Promise<void>;
   onSetSequential: (id: string, seq: boolean) => Promise<void>;
   onSetSeedingLimits: (id: string, ratio: number, minutes: number) => Promise<void>;
   onSetFilePriority: (id: string, fileIndex: number, priority: FilePriority) => Promise<void>;
@@ -94,6 +100,8 @@ export function TorrentsView({
   onPause,
   onResume,
   onAnnounce,
+  onRecheck,
+  onSetSpeedLimit,
   onSetSequential,
   onSetSeedingLimits,
   onSetFilePriority,
@@ -109,6 +117,9 @@ export function TorrentsView({
   const [error, setError] = useState<string | null>(null);
   const [ratioDraft, setRatioDraft] = useState<string>('');
   const [seedMinsDraft, setSeedMinsDraft] = useState<string>('');
+  const [downLimitDraft, setDownLimitDraft] = useState<string>('');
+  const [upLimitDraft, setUpLimitDraft] = useState<string>('');
+  const [recheckingId, setRecheckingId] = useState<string | null>(null);
 
   // Search, filter & sort
   const [filterQuery, setFilterQuery] = useState('');
@@ -185,6 +196,13 @@ export function TorrentsView({
   };
 
   const selected = filteredTorrents.find((t) => t.id === selectedId) ?? torrents.find((t) => t.id === selectedId) ?? filteredTorrents[0] ?? torrents[0] ?? null;
+
+  useEffect(() => {
+    if (selected) {
+      setDownLimitDraft(String(selected.downLimitKbps ?? 0));
+      setUpLimitDraft(String(selected.upLimitKbps ?? 0));
+    }
+  }, [selected?.id, selected?.downLimitKbps, selected?.upLimitKbps]);
 
   const getMagnetFor = (t: TorrentItem): string =>
     t.magnetUri?.trim() || buildMagnetUri(t.infoHash, t.name, t.trackers.map((tr) => tr.url));
@@ -282,6 +300,26 @@ export function TorrentsView({
     await onSetSeedingLimits(selected.id, Number.isFinite(ratio) ? ratio : 2, Number.isFinite(mins) ? mins : 1440);
     setRatioDraft('');
     setSeedMinsDraft('');
+  };
+
+  const handleSaveSpeedLimits = async () => {
+    if (!selected || !onSetSpeedLimit) return;
+    const down = Math.max(0, Math.round(Number(downLimitDraft) || 0));
+    const up = Math.max(0, Math.round(Number(upLimitDraft) || 0));
+    await onSetSpeedLimit(selected.id, down, up);
+  };
+
+  const handleRecheck = async (id: string) => {
+    if (!onRecheck || recheckingId === id) return;
+    setRecheckingId(id);
+    setError(null);
+    try {
+      await onRecheck(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to recheck torrent pieces.');
+    } finally {
+      setRecheckingId(null);
+    }
   };
 
   const inspectorTabs: Array<{ id: InspectorTab; label: string; color: string; border: string }> = [
@@ -387,6 +425,7 @@ export function TorrentsView({
         >
           <option value="all">All Statuses</option>
           <option value="active">Downloading / Checking</option>
+          <option value="queued">Queued</option>
           <option value="seeding">Seeding</option>
           <option value="paused">Paused</option>
           <option value="completed">Completed</option>
@@ -583,6 +622,18 @@ export function TorrentsView({
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
                           </button>
+                          {onRecheck && (
+                            <button
+                              type="button"
+                              disabled={recheckingId === t.id}
+                              onClick={() => void handleRecheck(t.id)}
+                              aria-label={`Force recheck ${t.name}`}
+                              title="Force recheck pieces on disk"
+                              className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] disabled:opacity-50"
+                            >
+                              <ShieldCheck className={`w-3.5 h-3.5 ${recheckingId === t.id ? 'animate-pulse text-[var(--accent)]' : ''}`} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onRemove(t)}
@@ -648,22 +699,58 @@ export function TorrentsView({
                     <dt className="text-[11px] text-[var(--text-muted)]">Save Location</dt>
                     <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{selected.savePath}</dd>
                   </div>
-                  <div className="flex gap-8 pt-1">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
                     <div>
-                      <dt className="text-[11px] text-[var(--text-muted)]">Total Size</dt>
-                      <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">{selected.totalBytes > 0 ? formatBytes(selected.totalBytes) : 'Pending metadata'}</dd>
+                      <dt className="text-[11px] text-[var(--text-muted)]">Downloaded</dt>
+                      <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                        {formatBytes(selected.downloadedBytes)} / {selected.totalBytes > 0 ? formatBytes(selected.totalBytes) : 'Pending'}
+                      </dd>
                     </div>
                     <div>
-                      <dt className="text-[11px] text-[var(--text-muted)]">Pieces</dt>
+                      <dt className="text-[11px] text-[var(--text-muted)]">Uploaded / Ratio</dt>
                       <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">
-                        {selected.pieceCount > 0 ? `${selected.pieceCount} × ${formatBytes(selected.pieceLength, 0)}` : '—'}
+                        {formatBytes(selected.uploadedBytes)} · {formatRatio(selected.uploadedBytes, selected.downloadedBytes)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">Remaining / ETA</dt>
+                      <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                        {selected.totalBytes > selected.downloadedBytes ? formatBytes(selected.totalBytes - selected.downloadedBytes) : '0 B'} · {formatEta(selected.etaSeconds)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">Verified Pieces</dt>
+                      <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                        {selected.pieceCount > 0
+                          ? `${pieceMap.verifiedCount}/${selected.pieceCount} × ${formatBytes(selected.pieceLength, 0)}`
+                          : '—'}
                       </dd>
                     </div>
                     <div>
                       <dt className="text-[11px] text-[var(--text-muted)]">Availability</dt>
                       <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">{selected.availability.toFixed(2)}</dd>
                     </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">Active Caps</dt>
+                      <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">
+                        {selected.downLimitKbps ? `${selected.downLimitKbps}K↓` : '∞↓'} / {selected.upLimitKbps ? `${selected.upLimitKbps}K↑` : '∞↑'}
+                      </dd>
+                    </div>
                   </div>
+                  {selected.webSeeds && selected.webSeeds.length > 0 && (
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
+                        <Globe className="w-3 h-3 text-[var(--accent)]" /> BEP-19 HTTP Web Seeds ({selected.webSeeds.length})
+                      </dt>
+                      <dd className="font-mono-tabular text-[11px] text-[var(--text-secondary)] space-y-0.5 mt-0.5 max-h-16 overflow-y-auto">
+                        {selected.webSeeds.map((ws) => (
+                          <div key={ws} className="truncate" title={ws}>
+                            {ws}
+                          </div>
+                        ))}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
                       type="button"
@@ -682,6 +769,17 @@ export function TorrentsView({
                         <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
                         <span>Download .torrent File</span>
                       </a>
+                    )}
+                    {onRecheck && (
+                      <button
+                        type="button"
+                        disabled={recheckingId === selected.id}
+                        onClick={() => void handleRecheck(selected.id)}
+                        className="vk-btn inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-main)] disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success)]" />
+                        <span>{recheckingId === selected.id ? 'Checking Pieces…' : 'Force Recheck'}</span>
+                      </button>
                     )}
                   </div>
                 </dl>
@@ -709,7 +807,45 @@ export function TorrentsView({
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3 pt-1">
+                  {onSetSpeedLimit && (
+                    <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                      <div className="font-medium text-[var(--text-main)] flex items-center gap-1.5">
+                        <Gauge className="w-3.5 h-3.5 text-[var(--accent)]" />
+                        <span>Per-Torrent Speed Caps (KB/s, 0 = unlimited)</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">Download Cap</span>
+                          <input
+                            type="number"
+                            min="0"
+                            value={downLimitDraft}
+                            onChange={(e) => setDownLimitDraft(e.target.value)}
+                            className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">Upload Cap</span>
+                          <input
+                            type="number"
+                            min="0"
+                            value={upLimitDraft}
+                            onChange={(e) => setUpLimitDraft(e.target.value)}
+                            className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                          />
+                        </label>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveSpeedLimits()}
+                        className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] font-medium"
+                      >
+                        Apply Speed Caps
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--border-subtle)]">
                     <label className="space-y-1">
                       <span className="text-[11px] text-[var(--text-muted)]">Seed Ratio Limit</span>
                       <input
@@ -801,6 +937,7 @@ export function TorrentsView({
                       <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
                         <th className="py-2 pr-3">IP : Port</th>
                         <th className="py-2 px-3">Client</th>
+                        <th className="py-2 px-3 w-24">Source</th>
                         <th className="py-2 px-3 w-20 text-right">Progress</th>
                         <th className="py-2 px-3 w-24 text-right">Down</th>
                         <th className="py-2 px-3 w-24 text-right">Up</th>
@@ -808,16 +945,30 @@ export function TorrentsView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border-subtle)] font-mono-tabular">
-                      {selected.peerList.map((peer) => (
-                        <tr key={`${peer.address}:${peer.port}`}>
-                          <td className="py-2 pr-3 text-[var(--text-main)]">{peer.address}:{peer.port}</td>
-                          <td className="py-2 px-3 text-[var(--text-secondary)]">{peer.client}</td>
-                          <td className="py-2 px-3 text-right text-[var(--text-secondary)]">{peer.progress.toFixed(0)}%</td>
-                          <td className="py-2 px-3 text-right text-[var(--accent)]">{peer.downSpeedBps > 0 ? formatSpeed(peer.downSpeedBps) : '—'}</td>
-                          <td className="py-2 px-3 text-right text-[var(--success)]">{peer.upSpeedBps > 0 ? formatSpeed(peer.upSpeedBps) : '—'}</td>
-                          <td className="py-2 pl-3 text-right text-[var(--text-muted)]">{peer.flags}</td>
-                        </tr>
-                      ))}
+                      {selected.peerList.map((peer) => {
+                        const isIpv6 = peer.address.includes(':');
+                        const formattedEndpoint = isIpv6 ? `[${peer.address}]:${peer.port}` : `${peer.address}:${peer.port}`;
+                        return (
+                          <tr key={formattedEndpoint}>
+                            <td className="py-2 pr-3 text-[var(--text-main)]">
+                              <span>{formattedEndpoint}</span>
+                              {isIpv6 && (
+                                <span className="ml-1.5 px-1 py-0.2 rounded text-[9px] bg-[var(--accent-soft)] text-[var(--accent)]">
+                                  IPv6
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-[var(--text-secondary)]">{peer.client}</td>
+                            <td className="py-2 px-3 text-[11px] text-[var(--text-muted)] uppercase">
+                              {peer.source ?? 'peer'}
+                            </td>
+                            <td className="py-2 px-3 text-right text-[var(--text-secondary)]">{peer.progress.toFixed(0)}%</td>
+                            <td className="py-2 px-3 text-right text-[var(--accent)]">{peer.downSpeedBps > 0 ? formatSpeed(peer.downSpeedBps) : '—'}</td>
+                            <td className="py-2 px-3 text-right text-[var(--success)]">{peer.upSpeedBps > 0 ? formatSpeed(peer.upSpeedBps) : '—'}</td>
+                            <td className="py-2 pl-3 text-right text-[var(--text-muted)]">{peer.flags}</td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

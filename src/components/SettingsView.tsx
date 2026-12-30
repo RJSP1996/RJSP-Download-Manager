@@ -73,7 +73,7 @@ export function SettingsView({
 
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.8.1';
+  const appVersion = runtime.appVersion || '1.9.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -182,11 +182,11 @@ export function SettingsView({
     { id: 'desktop', label: 'Desktop & Browser', color: 'text-indigo-400', border: 'border-indigo-400' },
   ];
 
-  const handleBrowseFolder = async (key: 'defaultDownloadDir' | 'defaultTorrentDir') => {
+  const handleBrowseFolder = async (key: 'defaultDownloadDir' | 'defaultTorrentDir' | 'torrentWatchFolderDir') => {
     const picked = await desktopSelectFolder(settings[key]);
     if (picked) {
       await onUpdate({ [key]: picked });
-      onNotify('Download folder updated.', 'success');
+      onNotify('Folder updated.', 'success');
     } else if (!native) {
       onNotify('Native folder picker is available in the installed Windows desktop app.', 'info');
     }
@@ -408,6 +408,18 @@ export function SettingsView({
                 onChange={(v) => void onUpdate({ categoryFoldersEnabled: v })}
               />
               <SwitchRow
+                label="Auto-extract completed ZIP / TAR archives"
+                desc="Automatically unpack .zip, .tar, .tar.gz, and .tgz archives into a folder beside the file"
+                checked={settings.autoExtractArchives}
+                onChange={(v) => void onUpdate({ autoExtractArchives: v })}
+              />
+              <SwitchRow
+                label="Delete original archive after extraction"
+                desc="Remove the compressed archive file once auto-extraction completes cleanly"
+                checked={settings.autoExtractDeleteArchive}
+                onChange={(v) => void onUpdate({ autoExtractDeleteArchive: v })}
+              />
+              <SwitchRow
                 label="Automatic retry on transient errors"
                 desc={`Retry failed HTTP segments with exponential backoff (max ${settings.maxRetries} attempts)`}
                 checked={settings.autoRetry}
@@ -610,7 +622,18 @@ export function SettingsView({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Max Active Queue</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={settings.maxActiveTorrents}
+                  onChange={(e) => void onUpdate({ maxActiveTorrents: Math.max(1, Math.min(25, Number(e.target.value) || 4)) })}
+                  className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                />
+              </label>
               <label className="space-y-1">
                 <span className="text-[11px] text-[var(--text-secondary)]">Incoming Port</span>
                 <input
@@ -673,6 +696,41 @@ export function SettingsView({
                 desc="Find peers on the same local area network"
                 checked={settings.lpdEnabled}
                 onChange={(v) => void onUpdate({ lpdEnabled: v })}
+              />
+            </div>
+
+            {/* .torrent Watch Folder */}
+            <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+              <SwitchRow
+                label=".torrent Watch Folder Auto-Import"
+                desc="Automatically monitor a folder and start any newly added .torrent files"
+                checked={settings.torrentWatchFolderEnabled}
+                onChange={(v) => void onUpdate({ torrentWatchFolderEnabled: v })}
+              />
+              <div className="space-y-1.5">
+                <label className="text-[11px] text-[var(--text-secondary)]">Watch Folder Path</label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={settings.torrentWatchFolderDir}
+                    onChange={(e) => void onUpdate({ torrentWatchFolderDir: e.target.value })}
+                    placeholder="Select or type folder path to watch for .torrent files"
+                    className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleBrowseFolder('torrentWatchFolderDir')}
+                    className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" /> Browse
+                  </button>
+                </div>
+              </div>
+              <SwitchRow
+                label="Delete imported .torrent files"
+                desc="When disabled, imported files are renamed to .torrent.added instead of deleted"
+                checked={settings.torrentWatchDeleteImported}
+                onChange={(v) => void onUpdate({ torrentWatchDeleteImported: v })}
               />
             </div>
           </div>

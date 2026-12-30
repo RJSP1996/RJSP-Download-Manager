@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Copy, ExternalLink, Eye, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import { Archive, Copy, ExternalLink, Eye, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
 import type { DownloadItem } from '../shared/types';
 import {
   computeOverallProgress,
@@ -17,6 +17,7 @@ interface DownloadDetailDrawerProps {
   onResume: (id: string) => Promise<void>;
   onRestart: (id: string) => Promise<void>;
   onSetSpeedLimit?: (id: string, kbps: number) => Promise<void>;
+  onExtractArchive?: (id: string) => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
   onCopy?: (text: string, label: string) => void;
   onPreview?: (item: DownloadItem) => void;
@@ -29,11 +30,13 @@ export function DownloadDetailDrawer({
   onResume,
   onRestart,
   onSetSpeedLimit,
+  onExtractArchive,
   onRevealFolder,
   onCopy,
   onPreview,
 }: DownloadDetailDrawerProps) {
   const [speedCapDraft, setSpeedCapDraft] = useState('0');
+  const [extracting, setExtracting] = useState(false);
 
   useEffect(() => {
     if (item) {
@@ -47,6 +50,7 @@ export function DownloadDetailDrawer({
   const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
   const segments = item.segments ?? [];
   const canPreview = item.status === 'completed' && getPreviewKind(item.filename, item.mimeType) !== 'none';
+  const canExtract = item.status === 'completed' && /(\.zip|\.tar\.gz|\.tgz|\.tar)$/i.test(item.filename);
 
   return (
     <div
@@ -268,6 +272,19 @@ export function DownloadDetailDrawer({
                 className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--accent)]/40 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] flex items-center gap-1.5"
               >
                 <Eye className="w-3.5 h-3.5" /> Preview
+              </button>
+            )}
+            {canExtract && onExtractArchive && (
+              <button
+                type="button"
+                disabled={extracting}
+                onClick={() => {
+                  setExtracting(true);
+                  void onExtractArchive(item.id).finally(() => setExtracting(false));
+                }}
+                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-amber-500/40 text-xs font-medium text-amber-400 hover:bg-amber-500/10 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Archive className="w-3.5 h-3.5" /> {extracting ? 'Extracting…' : 'Extract'}
               </button>
             )}
             <a

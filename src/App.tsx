@@ -15,6 +15,8 @@ import { api } from './lib/api';
 import {
   desktopNotify,
   desktopOnExternalTorrent,
+  desktopOnMiniModeChanged,
+  desktopOnTrayOpenAddModal,
   desktopReadClipboardText,
   desktopSetMiniMode,
   desktopSetProgressBar,
@@ -303,9 +305,9 @@ export default function App() {
     void desktopSetProgressBar(ratio);
   }, [snapshot]);
 
-  // Listen for external magnet:// or .torrent OS launches forwarded by Electron
+  // Listen for external magnet:// or .torrent OS launches and tray actions forwarded by Electron
   useEffect(() => {
-    return desktopOnExternalTorrent((payload) => {
+    const offExt = desktopOnExternalTorrent((payload) => {
       setActiveNav('torrents');
       notify(
         payload.type === 'magnet'
@@ -315,6 +317,18 @@ export default function App() {
       );
       void refreshSnapshot();
     });
+    const offTrayAdd = desktopOnTrayOpenAddModal(() => {
+      setModalInitialUrl(undefined);
+      setAddModalOpen(true);
+    });
+    const offMini = desktopOnMiniModeChanged((enabled) => {
+      setMiniOverlayOpen(enabled);
+    });
+    return () => {
+      offExt();
+      offTrayAdd();
+      offMini();
+    };
   }, [notify, refreshSnapshot]);
 
   const handleQuickAdd = async (url: string) => {
@@ -719,6 +733,10 @@ export default function App() {
             onPause={(id) => api.pauseTorrent(id).then(() => {})}
             onResume={(id) => api.resumeTorrent(id).then(() => {})}
             onAnnounce={(id) => api.announceTorrent(id).then(() => notify('Re-announcing trackers & DHT…', 'info'))}
+            onRecheck={(id) => api.recheckTorrent(id).then(() => notify('Verified torrent pieces on disk.', 'success'))}
+            onSetSpeedLimit={(id, downKbps, upKbps) =>
+              api.setTorrentSpeedLimit(id, downKbps, upKbps).then(() => notify('Torrent speed limits updated.', 'success'))
+            }
             onSetSequential={(id, seq) => api.setTorrentSequential(id, seq).then(() => {})}
             onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => notify('Seeding policy updated.', 'success'))}
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
@@ -746,6 +764,10 @@ export default function App() {
             onPause={(id) => api.pauseTorrent(id).then(() => {})}
             onResume={(id) => api.resumeTorrent(id).then(() => {})}
             onAnnounce={(id) => api.announceTorrent(id).then(() => {})}
+            onRecheck={(id) => api.recheckTorrent(id).then(() => notify('Verified torrent pieces on disk.', 'success'))}
+            onSetSpeedLimit={(id, downKbps, upKbps) =>
+              api.setTorrentSpeedLimit(id, downKbps, upKbps).then(() => notify('Torrent speed limits updated.', 'success'))
+            }
             onSetSequential={(id, seq) => api.setTorrentSequential(id, seq).then(() => {})}
             onSetSeedingLimits={(id, ratio, mins) => api.setTorrentSeeding(id, ratio, mins).then(() => {})}
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
@@ -773,6 +795,20 @@ export default function App() {
             torrents={snapshot.torrents}
             baseDir={snapshot.settings.defaultDownloadDir}
             categoryFoldersEnabled={snapshot.settings.categoryFoldersEnabled}
+            categoryFolderMap={snapshot.settings.categoryFolderMap}
+            onUpdateCategoryFolder={async (cat, dir) => {
+              const nextMap = { ...(snapshot.settings.categoryFolderMap ?? {}) };
+              if (dir && dir.trim()) {
+                nextMap[cat] = dir.trim();
+              } else {
+                delete nextMap[cat];
+              }
+              await handleUpdateSettings({ categoryFolderMap: nextMap });
+              notify(
+                dir && dir.trim() ? `${cat} folder routed to ${dir.trim()}` : `${cat} reset to default folder rule.`,
+                'success',
+              );
+            }}
             onSelectCategory={(cat) => {
               if (cat === 'Torrents') {
                 setCategoryFilter(null);
@@ -935,6 +971,16 @@ export default function App() {
               api.setDownloadSpeedLimit(id, kbps).then(() =>
                 notify(kbps > 0 ? `Per-item speed cap set to ${kbps} KB/s.` : 'Per-item speed cap removed.', 'info'),
               )
+            }
+            onExtractArchive={(id) =>
+              api
+                .extractDownloadArchive(id)
+                .then((res) =>
+                  notify(`Extracted ${res.extractedFiles} file(s) to ${res.targetDir}`, 'success'),
+                )
+                .catch((err) =>
+                  notify(err instanceof Error ? err.message : 'Archive extraction failed.', 'error'),
+                )
             }
             onRevealFolder={handleRevealFolder}
             onCopy={handleCopyText}

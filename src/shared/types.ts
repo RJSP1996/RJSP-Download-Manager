@@ -130,6 +130,7 @@ export interface TorrentPeer {
   downSpeedBps: number;
   upSpeedBps: number;
   flags: string;
+  source?: string;
 }
 
 export interface TorrentItem {
@@ -154,6 +155,10 @@ export interface TorrentItem {
   sequential: boolean;
   ratioLimit: number;
   seedTimeLimitMinutes: number;
+  downLimitKbps?: number;
+  upLimitKbps?: number;
+  queuePosition?: number;
+  webSeeds?: string[];
   pieceLength: number;
   pieceCount: number;
   piecesHex: string;
@@ -225,6 +230,7 @@ export interface AppSettings {
   // Downloads
   defaultDownloadDir: string;
   categoryFoldersEnabled: boolean;
+  categoryFolderMap?: Partial<Record<DownloadCategory, string>>;
   maxSimultaneousDownloads: number;
   defaultConnectionsPerDownload: number;
   autoRetry: boolean;
@@ -232,6 +238,8 @@ export interface AppSettings {
   resumeIncompleteOnStartup: boolean;
   globalDownloadLimitKbps: number; // 0 = unlimited
   fileConflictPolicy: FileConflictPolicy;
+  autoExtractArchives: boolean;
+  autoExtractDeleteArchive: boolean;
   // BitTorrent
   defaultTorrentDir: string;
   maxActiveTorrents: number;
@@ -244,6 +252,9 @@ export interface AppSettings {
   defaultSeedingTimeMinutes: number;
   globalUploadLimitKbps: number; // 0 = unlimited
   incomingPort: number;
+  torrentWatchFolderEnabled: boolean;
+  torrentWatchFolderDir: string;
+  torrentWatchDeleteImported: boolean;
   // Performance
   lowResourceMode: boolean;
   diskCacheMb: number;
@@ -347,6 +358,8 @@ export interface VektorDesktopAPI {
   setMiniMode: (enabled: boolean) => Promise<boolean>;
   selectTorrentSource: (mode: 'file' | 'folder') => Promise<string | null>;
   onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => () => void;
+  onTrayOpenAddModal?: (cb: () => void) => () => void;
+  onMiniModeChanged?: (cb: (enabled: boolean) => void) => () => void;
 }
 
 export interface BrowserHostStatus {

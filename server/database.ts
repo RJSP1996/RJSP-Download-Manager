@@ -45,6 +45,9 @@ export function getDefaultSettings(): AppSettings {
     language: 'en-US',
     defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
     categoryFoldersEnabled: true,
+    categoryFolderMap: {},
+    autoExtractArchives: false,
+    autoExtractDeleteArchive: false,
     maxSimultaneousDownloads: 4,
     defaultConnectionsPerDownload: 8,
     autoRetry: true,
@@ -53,6 +56,9 @@ export function getDefaultSettings(): AppSettings {
     globalDownloadLimitKbps: 0,
     fileConflictPolicy: 'auto-rename',
     defaultTorrentDir: path.join(DEFAULT_DOWNLOADS_DIR, 'Torrents'),
+    torrentWatchFolderEnabled: false,
+    torrentWatchFolderDir: path.join(DEFAULT_DOWNLOADS_DIR, 'Watch'),
+    torrentWatchDeleteImported: false,
     maxActiveTorrents: 4,
     maxGlobalConnections: 200,
     dhtEnabled: true,
@@ -275,6 +281,22 @@ class VektorDatabase {
     }
     if (!dlCols.has('conflict_policy')) {
       this.db.exec('ALTER TABLE downloads ADD COLUMN conflict_policy TEXT;');
+    }
+
+    const torCols = new Set(
+      (this.db.prepare('PRAGMA table_info(torrents)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!torCols.has('down_limit_kbps')) {
+      this.db.exec('ALTER TABLE torrents ADD COLUMN down_limit_kbps INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!torCols.has('up_limit_kbps')) {
+      this.db.exec('ALTER TABLE torrents ADD COLUMN up_limit_kbps INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!torCols.has('web_seeds_json')) {
+      this.db.exec('ALTER TABLE torrents ADD COLUMN web_seeds_json TEXT;');
+    }
+    if (!torCols.has('queue_position')) {
+      this.db.exec('ALTER TABLE torrents ADD COLUMN queue_position INTEGER NOT NULL DEFAULT 0;');
     }
   }
 
@@ -712,6 +734,17 @@ class VektorDatabase {
       pieceLength: Number(row.piece_length),
       pieceCount: Number(row.piece_count),
       piecesHex: String(row.pieces_hex),
+      downLimitKbps: row.down_limit_kbps !== undefined ? Number(row.down_limit_kbps) : 0,
+      upLimitKbps: row.up_limit_kbps !== undefined ? Number(row.up_limit_kbps) : 0,
+      queuePosition: row.queue_position !== undefined ? Number(row.queue_position) : 0,
+      webSeeds: (() => {
+        if (!row.web_seeds_json) return [];
+        try {
+          return JSON.parse(String(row.web_seeds_json)) as string[];
+        } catch {
+          return [];
+        }
+      })(),
       errorMessage: row.error_message ? String(row.error_message) : null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
@@ -732,14 +765,19 @@ class VektorDatabase {
           total_bytes, downloaded_bytes, uploaded_bytes, down_speed_bps, up_speed_bps,
           ratio, seeds, peers, availability, eta_seconds, status, tracker_status,
           sequential, ratio_limit, seed_time_limit_minutes, piece_length, piece_count,
-          pieces_hex, error_message, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          pieces_hex, error_message, created_at, updated_at, completed_at,
+          down_limit_kbps, up_limit_kbps, web_seeds_json, queue_position
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         item.id, item.infoHash.toLowerCase(), item.name, item.magnetUri, item.sourceType, item.savePath,
         item.totalBytes, item.downloadedBytes, item.uploadedBytes, item.downSpeedBps, item.upSpeedBps,
         item.ratio, item.seeds, item.peers, item.availability, item.etaSeconds, item.status, item.trackerStatus,
         item.sequential ? 1 : 0, item.ratioLimit, item.seedTimeLimitMinutes, item.pieceLength, item.pieceCount,
         item.piecesHex, item.errorMessage, item.createdAt, item.updatedAt, item.completedAt,
+        item.downLimitKbps ?? 0,
+        item.upLimitKbps ?? 0,
+        item.webSeeds && item.webSeeds.length > 0 ? JSON.stringify(item.webSeeds) : null,
+        item.queuePosition ?? 0,
       );
 
       const insFile = this.db.prepare(`
@@ -786,6 +824,9 @@ class VektorDatabase {
       errorMessage: 'error_message',
       completedAt: 'completed_at',
       piecesHex: 'pieces_hex',
+      downLimitKbps: 'down_limit_kbps',
+      upLimitKbps: 'up_limit_kbps',
+      queuePosition: 'queue_position',
     };
     for (const [k, col] of Object.entries(map)) {
       if (k in patch) {
@@ -794,6 +835,11 @@ class VektorDatabase {
         if (typeof raw === 'boolean') values.push(raw ? 1 : 0);
         else values.push((raw as string | number | null) ?? null);
       }
+    }
+    if ('webSeeds' in patch) {
+      fields.push('web_seeds_json = ?');
+      const ws = patch.webSeeds;
+      values.push(ws && ws.length > 0 ? JSON.stringify(ws) : null);
     }
     fields.push('updated_at = ?');
     values.push(Date.now());

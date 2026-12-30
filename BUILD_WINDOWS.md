@@ -2,7 +2,7 @@
 
 **Application**: RJSP Download Manager  
 **Author**: RJSP (Rodney Jan S. Parian)  
-**Version**: 1.8.1  
+**Version**: 1.9.0  
 
 ---
 
@@ -17,12 +17,12 @@ RJSP Download Manager uses **one shared React + Tailwind UI codebase** rendered 
 
 ## 2. Instant One-Click Windows Build
 
-The standalone Windows Build Kit is packaged as a `.zip` file (`rjsp-download-manager-v1.8.1-windows-buildkit.zip`) and can be downloaded directly from the application header, dashboard, or settings page.
+The standalone Windows Build Kit is packaged as a `.zip` file (`rjsp-download-manager-v1.9.0-windows-buildkit.zip`) and can be downloaded directly from the application header, dashboard, or settings page.
 
 ### Steps to build on Windows 10/11:
 
 1. **Download & Extract**:
-   Extract `rjsp-download-manager-v1.8.1-windows-buildkit.zip` to a folder on your Windows PC (e.g. `C:\RJSP-Download-Manager`).
+   Extract `rjsp-download-manager-v1.9.0-windows-buildkit.zip` to a folder on your Windows PC (e.g. `C:\RJSP-Download-Manager`).
 
 2. **One-Click Build**:
    Double-click `build.bat` in the extracted folder.
@@ -34,8 +34,8 @@ The standalone Windows Build Kit is packaged as a `.zip` file (`rjsp-download-ma
 
 3. **Output**:
    The automated script compiles the production UI, bundles Electron, and packages:
-   - `dist-electron\RJSP Download Manager-1.6.0-x64.exe` (NSIS setup installer with Start Menu & Desktop shortcuts)
-   - `dist-electron\RJSP-Download-Manager-Portable-1.6.0-x64.exe` (Standalone portable executable)
+   - `dist-electron\RJSP Download Manager-1.9.0-x64.exe` (NSIS setup installer with Start Menu & Desktop shortcuts)
+   - `dist-electron\RJSP-Download-Manager-Portable-1.9.0-x64.exe` (Standalone portable executable)
 
 ---
 
