@@ -84,7 +84,7 @@ export function getDefaultSettings(): AppSettings {
 }
 
 class VektorDatabase {
-  private db: DatabaseSync;
+  private db!: DatabaseSync;
   private stmtCache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
   private settingsCache: AppSettings | null = null;
   private schedulesCache: ScheduleRule[] | null = null;
@@ -93,12 +93,72 @@ class VektorDatabase {
 
   constructor() {
     ensureDirectories();
-    this.db = new DatabaseSync(DB_PATH);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.removeOrphanedWalFiles();
+    try {
+      this.db = this.openAndInit();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errCode = (err as { errcode?: number })?.errcode;
+      const isCorrupt =
+        errCode === 11 ||
+        errCode === 26 ||
+        /malformed|not a database|corrupt/i.test(msg);
+      if (!isCorrupt) throw err;
+      console.warn(`[database] Recovering from malformed SQLite database at ${DB_PATH}: ${msg}`);
+      try {
+        this.db?.close();
+      } catch {
+        // ignore close error
+      }
+      this.quarantineDatabaseFiles();
+      this.db = this.openAndInit();
+    }
+  }
+
+  private removeOrphanedWalFiles(): void {
+    const dbExists = fs.existsSync(DB_PATH);
+    const dbSize = dbExists ? fs.statSync(DB_PATH).size : 0;
+    if (dbExists && dbSize > 0) return;
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${DB_PATH}${suffix}`;
+      if (fs.existsSync(sidecar)) {
+        try {
+          fs.unlinkSync(sidecar);
+          console.warn(`[database] Removed orphaned SQLite sidecar file: ${sidecar}`);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private quarantineDatabaseFiles(): void {
+    const stamp = Date.now();
+    for (const suffix of ['', '-wal', '-shm']) {
+      const target = `${DB_PATH}${suffix}`;
+      if (!fs.existsSync(target)) continue;
+      try {
+        fs.renameSync(target, `${target}.corrupt-${stamp}`);
+      } catch {
+        try {
+          fs.unlinkSync(target);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private openAndInit(): DatabaseSync {
+    const db = new DatabaseSync(DB_PATH);
+    this.db = db;
+    this.stmtCache.clear();
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = NORMAL;');
+    db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
     this.seedDefaultsIfNeeded();
+    return db;
   }
 
   private prepareCached(sql: string): ReturnType<DatabaseSync['prepare']> {
