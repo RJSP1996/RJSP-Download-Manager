@@ -40,6 +40,7 @@ export class DhtDiscoveryClient {
   private routingNodes = new Map<string, DhtNodeEndpoint>();
   private pending = new Map<string, PendingQuery>();
   private bootstrapResolved = false;
+  private bootstrapInFlight: Promise<void> | null = null;
 
   constructor() {
     this.initSocket();
@@ -77,7 +78,11 @@ export class DhtDiscoveryClient {
 
   private async ensureBootstrapNodes(): Promise<void> {
     if (this.bootstrapResolved && this.routingNodes.size > 0) return;
-    await Promise.all(
+    if (this.bootstrapInFlight) {
+      await this.bootstrapInFlight;
+      return;
+    }
+    this.bootstrapInFlight = Promise.all(
       DHT_BOOTSTRAP_ROUTERS.map(
         (router) =>
           new Promise<void>((resolve) => {
@@ -89,8 +94,16 @@ export class DhtDiscoveryClient {
             });
           }),
       ),
-    );
-    this.bootstrapResolved = true;
+    )
+      .then(() => {
+        if (this.routingNodes.size > 0) {
+          this.bootstrapResolved = true;
+        }
+      })
+      .finally(() => {
+        this.bootstrapInFlight = null;
+      });
+    await this.bootstrapInFlight;
   }
 
   private nextTxId(): Buffer {

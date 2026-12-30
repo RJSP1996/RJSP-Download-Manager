@@ -100,8 +100,8 @@ export async function validateExternalFtpUrl(rawUrl: string): Promise<URL> {
     throw new Error('Malformed FTP URL.');
   }
 
-  if (parsed.protocol !== 'ftp:') {
-    throw new Error(`Unsupported protocol "${parsed.protocol}". Expected ftp:.`);
+  if (parsed.protocol !== 'ftp:' && parsed.protocol !== 'ftps:') {
+    throw new Error(`Unsupported protocol "${parsed.protocol}". Expected ftp: or ftps:.`);
   }
 
   const host = parsed.hostname.toLowerCase();

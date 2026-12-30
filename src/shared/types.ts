@@ -1,4 +1,4 @@
-export type LinkType = 'http' | 'https' | 'ftp' | 'magnet' | 'torrent' | 'internal-test' | 'unknown';
+export type LinkType = 'http' | 'https' | 'ftp' | 'ftps' | 'magnet' | 'torrent' | 'internal-test' | 'unknown';
 
 export type DownloadCategory =
   | 'Documents'
@@ -52,6 +52,8 @@ export type AccentPreset = 'sky' | 'emerald' | 'violet' | 'amber' | 'rose';
 
 export type LayoutDensity = 'comfortable' | 'compact';
 
+export type FileConflictPolicy = 'auto-rename' | 'overwrite' | 'skip';
+
 export interface DownloadSegment {
   id: number;
   downloadId: string;
@@ -93,6 +95,7 @@ export interface DownloadItem {
   speedLimitKbps?: number;
   customHeaders?: Record<string, string> | null;
   mirrorUrls?: string[];
+  conflictPolicy?: FileConflictPolicy | null;
   segments?: DownloadSegment[];
 }
 
@@ -228,6 +231,7 @@ export interface AppSettings {
   maxRetries: number;
   resumeIncompleteOnStartup: boolean;
   globalDownloadLimitKbps: number; // 0 = unlimited
+  fileConflictPolicy: FileConflictPolicy;
   // BitTorrent
   defaultTorrentDir: string;
   maxActiveTorrents: number;

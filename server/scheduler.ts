@@ -20,6 +20,7 @@ export class DownloadScheduler {
   private direct: DirectDownloadEngine;
   private torrent: TorrentEngine;
   private onTick: () => void;
+  private wasIdle = false;
 
   constructor(direct: DirectDownloadEngine, torrent: TorrentEngine, onTick: () => void) {
     this.direct = direct;
@@ -70,11 +71,13 @@ export class DownloadScheduler {
 
     this.direct.setEffectiveDownloadLimitKbps(effectiveDownKbps);
 
-    // 2. Launch due scheduled direct downloads
+    // 2. Launch due scheduled direct downloads (single DB fetch)
     const downloads = db.listDownloads();
     for (const dl of downloads) {
       if (dl.status === 'scheduled' && dl.scheduledAt && dl.scheduledAt <= nowTs) {
         db.updateDownload(dl.id, { status: 'queued', scheduledAt: null });
+        dl.status = 'queued';
+        dl.scheduledAt = null;
       }
     }
 
@@ -84,8 +87,7 @@ export class DownloadScheduler {
       : settings.maxSimultaneousDownloads;
 
     if (this.direct.getActiveCount() < maxSim) {
-      const queued = db
-        .listDownloads()
+      const queued = downloads
         .filter((d) => d.status === 'queued')
         .sort((a, b) => a.priority - b.priority || a.queuePosition - b.queuePosition);
 
@@ -95,10 +97,15 @@ export class DownloadScheduler {
       }
     }
 
-    // 4. Record real aggregate speed sample in SQLite
+    // 4. Record aggregate speed sample and avoid redundant SSE broadcasts when completely idle
     const downBps = this.direct.getTotalSpeedBps() + this.torrent.getTotalDownSpeedBps();
     const upBps = this.torrent.getTotalUpSpeedBps();
-    db.recordSpeedSample(downBps, upBps);
-    this.onTick();
+    const isIdle = this.direct.getActiveCount() === 0 && downBps === 0 && upBps === 0;
+
+    if (!isIdle || !this.wasIdle) {
+      db.recordSpeedSample(downBps, upBps);
+      this.onTick();
+    }
+    this.wasIdle = isIdle;
   }
 }

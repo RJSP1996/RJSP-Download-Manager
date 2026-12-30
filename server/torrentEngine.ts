@@ -35,22 +35,48 @@ export class TorrentEngine {
   private dht = new DhtDiscoveryClient();
   private lpd = new LpdDiscoveryClient();
   private dhtPeerCounts = new Map<string, number>();
+  private lastAnnounceAt = new Map<string, number>();
+  private reannounceTimer: NodeJS.Timeout | null = null;
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK1700-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1810-'), crypto.randomBytes(12)]);
     fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
     this.startIncomingListener();
     this.restoreActiveSessions();
+    this.reannounceTimer = setInterval(() => {
+      void this.tickPeriodicReannounce();
+    }, 30000);
   }
 
-  private getMetaCachePaths(infoHash: string): { infoPath: string; piecesPath: string; torrentPath: string } {
+  private getMetaCachePaths(infoHash: string): {
+    infoPath: string;
+    piecesPath: string;
+    torrentPath: string;
+    havePath: string;
+  } {
     const clean = infoHash.toLowerCase().replace(/[^a-f0-9]/g, '');
     return {
       infoPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.info`),
       piecesPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.pieces`),
       torrentPath: path.join(TORRENT_META_CACHE_DIR, `${clean}.torrent`),
+      havePath: path.join(TORRENT_META_CACHE_DIR, `${clean}.have`),
     };
+  }
+
+  private async tickPeriodicReannounce(): Promise<void> {
+    if (this.sessions.size === 0) return;
+    const now = Date.now();
+    for (const [id, session] of this.sessions.entries()) {
+      const t = db.getTorrent(id);
+      if (!t || t.status === 'paused' || t.status === 'completed' || t.status === 'error') continue;
+      const last = this.lastAnnounceAt.get(id) ?? 0;
+      const starved = t.status === 'metadata' || session.getHandshakedPeerCount() < 2;
+      const intervalMs = starved ? 45000 : 240000;
+      if (now - last >= intervalMs) {
+        void this.announceTrackers(id);
+      }
+    }
   }
 
   hasTorrentFile(idOrInfoHash: string): boolean {
@@ -157,6 +183,21 @@ export class TorrentEngine {
       piecesRaw = fs.readFileSync(cache.piecesPath);
     }
 
+    let havePieces: Buffer | null = null;
+    if (fs.existsSync(cache.havePath)) {
+      try {
+        havePieces = fs.readFileSync(cache.havePath);
+      } catch {
+        havePieces = null;
+      }
+    }
+
+    const lastFileBytes = new Map<number, number>();
+    for (const f of torrent.files) {
+      lastFileBytes.set(f.fileIndex, f.downloadedBytes);
+    }
+    let lastHavePersistAt = 0;
+
     const session = new TorrentSwarmSession({
       torrentId: torrent.id,
       infoHash: torrent.infoHash,
@@ -167,6 +208,7 @@ export class TorrentEngine {
       pieceCount: torrent.pieceCount,
       piecesRaw,
       infoBytes,
+      havePieces,
       files: torrent.files,
       sequential: torrent.sequential,
       ratioLimit: torrent.ratioLimit,
@@ -187,9 +229,30 @@ export class TorrentEngine {
           };
         },
         onMetadataResolved: (meta) => {
-          db.updateTorrentMetadata(torrent.id, meta);
+          try {
+            fs.writeFileSync(cache.infoPath, meta.infoBytes);
+            fs.writeFileSync(cache.piecesPath, meta.piecesRaw);
+          } catch {
+            // ignore metadata cache write failure
+          }
+          db.updateTorrentMetadata(torrent.id, {
+            name: meta.name,
+            totalBytes: meta.totalBytes,
+            pieceLength: meta.pieceLength,
+            pieceCount: meta.pieceCount,
+            piecesHex: meta.piecesHex,
+            files: meta.files,
+          });
           db.updateTorrent(torrent.id, { status: 'downloading' });
           this.onChange();
+        },
+        onSaveHavePieces: (buf) => {
+          const now = Date.now();
+          if (now - lastHavePersistAt < 1500) return;
+          lastHavePersistAt = now;
+          fs.promises.writeFile(cache.havePath, buf).catch(() => {
+            // ignore write error
+          });
         },
         onProgress: (patch) => {
           const cur = db.getTorrent(torrent.id);
@@ -209,8 +272,15 @@ export class TorrentEngine {
             status: patch.status ?? cur.status,
             completedAt: patch.completedAt ?? cur.completedAt,
           });
+          const fileUpdates = new Map<number, number>();
           for (const [fIdx, dlBytes] of patch.fileDownloadedBytes.entries()) {
-            db.updateTorrentFileDownloaded(torrent.id, fIdx, dlBytes);
+            if (lastFileBytes.get(fIdx) !== dlBytes) {
+              lastFileBytes.set(fIdx, dlBytes);
+              fileUpdates.set(fIdx, dlBytes);
+            }
+          }
+          if (fileUpdates.size > 0) {
+            db.updateTorrentFilesBatch(torrent.id, fileUpdates);
           }
           if (patch.status === 'completed') {
             this.sessions.delete(torrent.id);
@@ -221,6 +291,11 @@ export class TorrentEngine {
           this.onChange();
         },
         onCompletedHistory: () => {
+          try {
+            fs.writeFileSync(cache.havePath, session.getHavePiecesBuffer());
+          } catch {
+            // ignore
+          }
           const t = db.getTorrent(torrent.id);
           if (!t) return;
           db.addHistory({
@@ -262,11 +337,15 @@ export class TorrentEngine {
   }
 
   getTotalDownSpeedBps(): number {
-    return db.listTorrents().reduce((sum, t) => sum + t.downSpeedBps, 0);
+    let total = 0;
+    for (const s of this.sessions.values()) total += s.getDownSpeedBps();
+    return total;
   }
 
   getTotalUpSpeedBps(): number {
-    return db.listTorrents().reduce((sum, t) => sum + t.upSpeedBps, 0);
+    let total = 0;
+    for (const s of this.sessions.values()) total += s.getUpSpeedBps();
+    return total;
   }
 
   async addMagnet(magnetUri: string, options?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number }): Promise<TorrentItem> {
@@ -599,7 +678,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.7.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.8.1');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 
@@ -695,6 +774,7 @@ export class TorrentEngine {
     const torrent = db.getTorrent(torrentId);
     if (!torrent || torrent.status === 'paused') return;
 
+    this.lastAnnounceAt.set(torrentId, Date.now());
     const session = this.ensureSession(torrent);
     const settings = db.getSettings();
     const infoHashBytes = Buffer.from(torrent.infoHash, 'hex');
@@ -826,7 +906,7 @@ export class TorrentEngine {
     this.onChange();
   }
 
-  private async fetchHttpTracker(urlStr: string): Promise<{
+  private async fetchHttpTracker(urlStr: string, redirectDepth = 0): Promise<{
     seeds: number;
     leechers: number;
     peers: number;
@@ -836,11 +916,33 @@ export class TorrentEngine {
     return new Promise((resolve, reject) => {
       const client = urlStr.startsWith('https://') ? https : http;
       const req = client.get(urlStr, { timeout: 7000 }, (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location && redirectDepth < 3) {
+          res.resume();
+          const nextTarget = new URL(res.headers.location, urlStr).toString();
+          void validateExternalHttpUrl(nextTarget)
+            .then((checked) => this.fetchHttpTracker(checked.toString(), redirectDepth + 1))
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+
         const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
+        let totalLen = 0;
+        let overflowed = false;
+        res.on('data', (c: Buffer) => {
+          totalLen += c.length;
+          if (totalLen > 2 * 1024 * 1024) {
+            overflowed = true;
+            req.destroy(new Error('Tracker response too large'));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
-          if ((res.statusCode ?? 0) >= 400) {
-            reject(new Error(`HTTP ${res.statusCode}`));
+          if (overflowed) return;
+          if (status >= 400) {
+            reject(new Error(`HTTP ${status}`));
             return;
           }
           const raw = Buffer.concat(chunks);
@@ -960,12 +1062,14 @@ export class TorrentEngine {
       session.stop();
       this.sessions.delete(id);
     }
+    this.lastAnnounceAt.delete(id);
     const t = db.getTorrent(id);
     if (t) {
       const cache = this.getMetaCachePaths(t.infoHash);
       fs.rmSync(cache.infoPath, { force: true });
       fs.rmSync(cache.piecesPath, { force: true });
       fs.rmSync(cache.torrentPath, { force: true });
+      fs.rmSync(cache.havePath, { force: true });
       this.lpd.unregisterInfoHash(t.infoHash);
       this.dhtPeerCounts.delete(id);
       if (deleteFiles && t.savePath) {
@@ -988,6 +1092,10 @@ export class TorrentEngine {
   }
 
   shutdown(): void {
+    if (this.reannounceTimer) {
+      clearInterval(this.reannounceTimer);
+      this.reannounceTimer = null;
+    }
     for (const session of this.sessions.values()) {
       session.stop();
     }

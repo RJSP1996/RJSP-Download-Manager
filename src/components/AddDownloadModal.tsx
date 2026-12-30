@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ChevronDown, ChevronRight, Download, Globe, KeyRound, Layers, Search, Upload, X } from 'lucide-react';
-import type { ProbeResult, SitePreset } from '../shared/types';
+import type { FileConflictPolicy, ProbeResult, SitePreset } from '../shared/types';
 import {
   detectLinkType,
   extractDownloadLinksFromText,
@@ -36,6 +36,7 @@ interface AddDownloadModalProps {
     speedLimitKbps?: number;
     customHeaders?: Record<string, string> | null;
     mirrorUrls?: string[];
+    conflictPolicy?: FileConflictPolicy | null;
   }) => Promise<void>;
   onAddBatch: (payload: {
     urls: string[];
@@ -43,6 +44,7 @@ interface AddDownloadModalProps {
     startImmediately: boolean;
     speedLimitKbps?: number;
     customHeaders?: Record<string, string> | null;
+    conflictPolicy?: FileConflictPolicy | null;
   }) => Promise<void>;
   onAddMagnet: (magnetUri: string, sequential: boolean) => Promise<void>;
   onUploadTorrent: (file: File) => Promise<void>;
@@ -71,6 +73,7 @@ export function AddDownloadModal({
   const [speedLimitKbps, setSpeedLimitKbps] = useState(0);
   const [headersText, setHeadersText] = useState('');
   const [mirrorsText, setMirrorsText] = useState('');
+  const [conflictPolicy, setConflictPolicy] = useState<'default' | FileConflictPolicy>('default');
 
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
@@ -171,6 +174,7 @@ export function AddDownloadModal({
           startImmediately,
           speedLimitKbps,
           customHeaders: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null,
+          conflictPolicy: conflictPolicy === 'default' ? null : conflictPolicy,
         });
         setGrabPageUrl('');
         setBatchRawText('');
@@ -211,6 +215,7 @@ export function AddDownloadModal({
           speedLimitKbps,
           customHeaders: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : null,
           mirrorUrls: parsedMirrors,
+          conflictPolicy: conflictPolicy === 'default' ? null : conflictPolicy,
         });
       }
       setUrl('');
@@ -220,6 +225,7 @@ export function AddDownloadModal({
       setHeadersText('');
       setMirrorsText('');
       setSpeedLimitKbps(0);
+      setConflictPolicy('default');
       setProbe(null);
       onClose();
     } catch (err) {
@@ -287,7 +293,7 @@ export function AddDownloadModal({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label htmlFor="modal-url-input" className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    URL or Magnet Link (HTTP, HTTPS, FTP, Magnet)
+                    URL or Magnet Link (HTTP, HTTPS, FTP/FTPS, Magnet)
                   </label>
                   {url.trim() && (
                     <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
@@ -437,16 +443,31 @@ export function AddDownloadModal({
 
                     {showAdvanced && (
                       <div className="px-3 pb-3 pt-1 space-y-3 border-t border-[var(--border-subtle)]">
-                        <label className="space-y-1 block">
-                          <span className="text-[11px] text-[var(--text-secondary)]">Per-Item Speed Cap (KB/s, 0 = unlimited)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            value={speedLimitKbps}
-                            onChange={(e) => setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))}
-                            className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
-                          />
-                        </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-[var(--text-secondary)]">Per-Item Speed Cap (KB/s, 0 = unlimited)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={speedLimitKbps}
+                              onChange={(e) => setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))}
+                              className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+                            />
+                          </label>
+                          <label className="space-y-1 block">
+                            <span className="text-[11px] text-[var(--text-secondary)]">Duplicate File Handling</span>
+                            <select
+                              value={conflictPolicy}
+                              onChange={(e) => setConflictPolicy(e.target.value as 'default' | FileConflictPolicy)}
+                              className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-[var(--text-main)]"
+                            >
+                              <option value="default">Use Global Setting</option>
+                              <option value="auto-rename">Auto-rename</option>
+                              <option value="overwrite">Overwrite existing</option>
+                              <option value="skip">Skip if exists</option>
+                            </select>
+                          </label>
+                        </div>
                         <label className="space-y-1 block">
                           <span className="text-[11px] text-[var(--text-secondary)]">Custom HTTP Headers / Cookies (one per line: Key: Value)</span>
                           <textarea
@@ -463,7 +484,7 @@ export function AddDownloadModal({
                             rows={2}
                             value={mirrorsText}
                             onChange={(e) => setMirrorsText(e.target.value)}
-                            placeholder={'https://mirror1.example.org/file.zip\nftp://mirror2.example.org/file.zip'}
+                            placeholder={'https://mirror1.example.org/file.zip\nftps://mirror2.example.org/file.zip'}
                             className="w-full p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)]"
                           />
                         </label>

@@ -12,7 +12,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { AccentPreset, AppSettings, BrowserHostStatus, LayoutDensity, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
+import type { AccentPreset, AppSettings, BrowserHostStatus, FileConflictPolicy, LayoutDensity, RuntimeInfo, SitePreset, ThemeMode } from '../shared/types';
 import { formatBytes, formatCustomHeadersText, parseCustomHeadersText } from '../shared/utils';
 import {
   desktopGetBrowserHostStatus,
@@ -73,7 +73,7 @@ export function SettingsView({
 
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.7.0';
+  const appVersion = runtime.appVersion || '1.8.1';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -307,7 +307,7 @@ export function SettingsView({
             <div className="pt-4 flex flex-wrap items-center gap-2">
               <a
                 href={api.exportSettingsUrl}
-                download="vektor-settings-backup.json"
+                download="rjsp-settings-backup.json"
                 className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" /> Export Backup
@@ -382,6 +382,22 @@ export function SettingsView({
                   className="w-full h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
                 />
               </label>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="conflict-policy-select" className="text-[11px] text-[var(--text-secondary)] block">
+                Duplicate File Conflict Handling
+              </label>
+              <select
+                id="conflict-policy-select"
+                value={settings.fileConflictPolicy ?? 'auto-rename'}
+                onChange={(e) => void onUpdate({ fileConflictPolicy: e.target.value as FileConflictPolicy })}
+                className="w-full sm:w-80 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+              >
+                <option value="auto-rename">Auto-rename (save as file (1).ext)</option>
+                <option value="overwrite">Overwrite existing file</option>
+                <option value="skip">Skip if destination file already exists</option>
+              </select>
             </div>
 
             <div className="pt-1">

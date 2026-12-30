@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import { Copy, ExternalLink, Eye, FolderOpen, Gauge, Pause, Play, RotateCcw, ShieldCheck, X } from 'lucide-react';
 import type { DownloadItem } from '../shared/types';
 import {
   computeOverallProgress,
   formatBytes,
   formatEta,
   formatSpeed,
+  getPreviewKind,
   getProtocolLabel,
 } from '../shared/utils';
 
@@ -17,6 +18,8 @@ interface DownloadDetailDrawerProps {
   onRestart: (id: string) => Promise<void>;
   onSetSpeedLimit?: (id: string, kbps: number) => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
+  onCopy?: (text: string, label: string) => void;
+  onPreview?: (item: DownloadItem) => void;
 }
 
 export function DownloadDetailDrawer({
@@ -27,6 +30,8 @@ export function DownloadDetailDrawer({
   onRestart,
   onSetSpeedLimit,
   onRevealFolder,
+  onCopy,
+  onPreview,
 }: DownloadDetailDrawerProps) {
   const [speedCapDraft, setSpeedCapDraft] = useState('0');
 
@@ -41,6 +46,7 @@ export function DownloadDetailDrawer({
   const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
   const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
   const segments = item.segments ?? [];
+  const canPreview = item.status === 'completed' && getPreviewKind(item.filename, item.mimeType) !== 'none';
 
   return (
     <div
@@ -143,11 +149,33 @@ export function DownloadDetailDrawer({
           </h3>
           <dl className="space-y-2">
             <div>
-              <dt className="text-[var(--text-muted)] text-[11px]">Source URL</dt>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)] text-[11px]">Source URL</dt>
+                {onCopy && (
+                  <button
+                    type="button"
+                    onClick={() => onCopy(item.url, 'source URL')}
+                    className="vk-btn text-[10px] text-[var(--accent)] hover:underline inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3 h-3" /> Copy
+                  </button>
+                )}
+              </div>
               <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{item.url}</dd>
             </div>
             <div>
-              <dt className="text-[var(--text-muted)] text-[11px]">Destination Folder</dt>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)] text-[11px]">Destination Folder</dt>
+                {onCopy && (
+                  <button
+                    type="button"
+                    onClick={() => onCopy(`${item.destinationDir}/${item.filename}`, 'file path')}
+                    className="vk-btn text-[10px] text-[var(--accent)] hover:underline inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3 h-3" /> Copy Path
+                  </button>
+                )}
+              </div>
               <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{item.destinationDir}</dd>
             </div>
             {onSetSpeedLimit && item.status !== 'completed' && (
@@ -193,9 +221,20 @@ export function DownloadDetailDrawer({
             )}
             {item.checksumActual && (
               <div>
-                <dt className="text-[var(--text-muted)] text-[11px]">
-                  SHA-256 Checksum ({item.checksumVerified ? 'Verified' : 'Mismatch'})
-                </dt>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-[var(--text-muted)] text-[11px]">
+                    SHA-256 Checksum ({item.checksumVerified ? 'Verified' : 'Mismatch'})
+                  </dt>
+                  {onCopy && (
+                    <button
+                      type="button"
+                      onClick={() => onCopy(item.checksumActual!, 'SHA-256 checksum')}
+                      className="vk-btn text-[10px] text-[var(--accent)] hover:underline inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" /> Copy
+                    </button>
+                  )}
+                </div>
                 <dd className={`font-mono-tabular break-all mt-0.5 text-[11px] ${item.checksumVerified ? 'text-[var(--success)]' : 'text-[var(--error)]'}`}>
                   {item.checksumActual}
                 </dd>
@@ -222,6 +261,15 @@ export function DownloadDetailDrawer({
           </button>
         ) : item.status === 'completed' ? (
           <>
+            {canPreview && onPreview && (
+              <button
+                type="button"
+                onClick={() => onPreview(item)}
+                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--accent)]/40 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] flex items-center gap-1.5"
+              >
+                <Eye className="w-3.5 h-3.5" /> Preview
+              </button>
+            )}
             <a
               href={`/api/downloads/${encodeURIComponent(item.id)}/file`}
               download={item.filename}

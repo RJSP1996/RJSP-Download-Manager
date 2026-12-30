@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
-import type { DownloadItem, DownloadSegment, ProbeResult } from '../src/shared/types';
+import type { DownloadItem, DownloadSegment, FileConflictPolicy, ProbeResult } from '../src/shared/types';
 import {
   buildSitePresetHeaders,
   categorizeFile,
@@ -28,7 +28,10 @@ interface ActiveJob {
   bytesSinceLastTick: number;
   lastTickTs: number;
   smoothedSpeedBps: number;
+  speedLimitKbps: number;
+  totalBytes: number;
   segmentBytes: Map<number, number>;
+  segmentStatuses: Map<number, DownloadSegment['status']>;
   activeSegments: Set<number>;
 }
 
@@ -78,6 +81,7 @@ function resolveCategoryDir(baseDir: string, category: string, useCategoryFolder
 
 export class DirectDownloadEngine {
   private activeJobs = new Map<string, ActiveJob>();
+  private retryTimers = new Map<string, NodeJS.Timeout>();
   private onChange: () => void;
   private keepAliveHttp = new http.Agent({ keepAlive: true, maxSockets: 64 });
   private keepAliveHttps = new https.Agent({ keepAlive: true, maxSockets: 64 });
@@ -180,7 +184,7 @@ export class DirectDownloadEngine {
       };
     }
 
-    if (protocol === 'ftp') {
+    if (protocol === 'ftp' || protocol === 'ftps') {
       try {
         const validated = await validateExternalFtpUrl(url);
         const info = await probeFtp(validated);
@@ -223,7 +227,7 @@ export class DirectDownloadEngine {
         supportsResume: false,
         mimeType: null,
         category: 'Other',
-        error: 'Unsupported URL scheme. Use HTTP, HTTPS, FTP, magnet, or .torrent links.',
+        error: 'Unsupported URL scheme. Use HTTP, HTTPS, FTP, FTPS, magnet, or .torrent links.',
       };
     }
 
@@ -361,6 +365,12 @@ export class DirectDownloadEngine {
         url,
         { method: 'GET', agent, headers, timeout: 10000 },
         (res) => {
+          const status = res.statusCode ?? 0;
+          if (status >= 400) {
+            res.resume();
+            reject(new Error(`Server responded with HTTP ${status}.`));
+            return;
+          }
           const contentRange = String(res.headers['content-range'] ?? '');
           const match = contentRange.match(/\/(\d+)$/);
           const totalBytes = match ? Number(match[1]) : Number(res.headers['content-length'] ?? '0');
@@ -372,7 +382,7 @@ export class DirectDownloadEngine {
           resolve({
             filename,
             totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
-            supportsResume: res.statusCode === 206 && totalBytes > 0,
+            supportsResume: status === 206 && totalBytes > 0,
             mimeType,
           });
         },
@@ -394,18 +404,19 @@ export class DirectDownloadEngine {
     speedLimitKbps?: number;
     customHeaders?: Record<string, string> | null;
     mirrorUrls?: string[];
+    conflictPolicy?: FileConflictPolicy | null;
   }): Promise<DownloadItem> {
     const url = input.url.trim();
     const protocol = detectLinkType(url);
     const settings = db.getSettings();
 
-    if (protocol !== 'http' && protocol !== 'https' && protocol !== 'internal-test' && protocol !== 'ftp') {
-      throw new Error('Only HTTP, HTTPS, FTP, and local speed-test URLs can be sent to the Direct Engine.');
+    if (protocol !== 'http' && protocol !== 'https' && protocol !== 'internal-test' && protocol !== 'ftp' && protocol !== 'ftps') {
+      throw new Error('Only HTTP, HTTPS, FTP, FTPS, and local speed-test URLs can be sent to the Direct Engine.');
     }
 
     if (protocol === 'http' || protocol === 'https') {
       await validateExternalHttpUrl(url);
-    } else if (protocol === 'ftp') {
+    } else if (protocol === 'ftp' || protocol === 'ftps') {
       await validateExternalFtpUrl(url);
     }
 
@@ -417,7 +428,7 @@ export class DirectDownloadEngine {
       if (mProto === 'http' || mProto === 'https') {
         await validateExternalHttpUrl(m);
         validatedMirrors.push(m);
-      } else if (mProto === 'ftp') {
+      } else if (mProto === 'ftp' || mProto === 'ftps') {
         await validateExternalFtpUrl(m);
         validatedMirrors.push(m);
       }
@@ -429,6 +440,15 @@ export class DirectDownloadEngine {
     const filename = sanitizeFilename(rawName);
     const category = categorizeFile(filename);
     const destDir = resolveCategoryDir(settings.defaultDownloadDir, category, settings.categoryFoldersEnabled);
+    const effectivePolicy: FileConflictPolicy = input.conflictPolicy ?? settings.fileConflictPolicy ?? 'auto-rename';
+
+    if (effectivePolicy === 'skip') {
+      const targetPath = resolveSafeChildPath(destDir, filename);
+      if (fs.existsSync(targetPath)) {
+        throw new Error(`Skipped "${filename}": file already exists in destination folder.`);
+      }
+    }
+
     const maxConn = settings.lowResourceMode ? Math.min(4, input.connections ?? settings.defaultConnectionsPerDownload) : (input.connections ?? settings.defaultConnectionsPerDownload);
     const connections = Math.max(1, Math.min(16, maxConn));
     const existing = db.listDownloads();
@@ -468,6 +488,7 @@ export class DirectDownloadEngine {
       speedLimitKbps: Math.max(0, Math.round(input.speedLimitKbps ?? 0)),
       customHeaders: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : null,
       mirrorUrls: validatedMirrors,
+      conflictPolicy: input.conflictPolicy ?? null,
     };
 
     if (protocol === 'internal-test') {
@@ -491,6 +512,8 @@ export class DirectDownloadEngine {
 
   setSpeedLimit(id: string, speedLimitKbps: number): void {
     const clean = Math.max(0, Math.round(speedLimitKbps));
+    const active = this.activeJobs.get(id);
+    if (active) active.speedLimitKbps = clean;
     db.updateDownload(id, { speedLimitKbps: clean });
     this.onChange();
   }
@@ -501,9 +524,16 @@ export class DirectDownloadEngine {
     return changed;
   }
 
-  private getEffectivePerConnectionCapBps(itemId: string, job: ActiveJob): number {
-    const latest = db.getDownload(itemId);
-    const itemCapBps = latest?.speedLimitKbps && latest.speedLimitKbps > 0 ? latest.speedLimitKbps * 1024 : 0;
+  private clearRetryTimer(id: string): void {
+    const timer = this.retryTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.retryTimers.delete(id);
+    }
+  }
+
+  private getEffectivePerConnectionCapBps(job: ActiveJob): number {
+    const itemCapBps = job.speedLimitKbps > 0 ? job.speedLimitKbps * 1024 : 0;
     const globalCapBps = this.effectiveDownloadLimitBps;
 
     let combined = 0;
@@ -516,6 +546,7 @@ export class DirectDownloadEngine {
 
   async startDownload(id: string): Promise<void> {
     if (this.activeJobs.has(id)) return;
+    this.clearRetryTimer(id);
     const item = db.getDownload(id);
     if (!item || item.status === 'completed') return;
 
@@ -528,7 +559,10 @@ export class DirectDownloadEngine {
       bytesSinceLastTick: 0,
       lastTickTs: Date.now(),
       smoothedSpeedBps: 0,
+      speedLimitKbps: item.speedLimitKbps ?? 0,
+      totalBytes: item.totalBytes,
       segmentBytes: new Map(),
+      segmentStatuses: new Map(),
       activeSegments: new Set(),
     };
     this.activeJobs.set(id, job);
@@ -539,7 +573,7 @@ export class DirectDownloadEngine {
     try {
       if (item.protocol === 'internal-test') {
         await this.runInternalTestDownload(item, job);
-      } else if (item.protocol === 'ftp') {
+      } else if (item.protocol === 'ftp' || item.protocol === 'ftps') {
         await this.runFtpDownload(item, job);
       } else {
         await this.runHttpDownload(item, job);
@@ -562,12 +596,14 @@ export class DirectDownloadEngine {
           this.activeJobs.delete(id);
           this.onChange();
           const backoffMs = Math.min(8000, 1000 * Math.pow(2, retries - 1));
-          setTimeout(() => {
+          const retryTimer = setTimeout(() => {
+            this.retryTimers.delete(id);
             const latest = db.getDownload(id);
             if (latest && latest.status === 'connecting') {
               void this.startDownload(id);
             }
           }, backoffMs);
+          this.retryTimers.set(id, retryTimer);
           return;
         }
 
@@ -626,16 +662,18 @@ export class DirectDownloadEngine {
       job.lastTickTs = now;
 
       let totalDownloaded = 0;
+      const segUpdates: Array<{ segmentIndex: number; downloadedBytes: number; status: DownloadSegment['status'] }> = [];
       for (const [segIdx, bytes] of job.segmentBytes.entries()) {
         totalDownloaded += bytes;
-        const existingSeg = db.getSegments(item.id).find((s) => s.segmentIndex === segIdx);
-        if (existingSeg && existingSeg.status !== 'completed') {
-          db.updateSegment(item.id, segIdx, bytes, 'active');
+        if (job.segmentStatuses.get(segIdx) !== 'completed' && job.activeSegments.has(segIdx)) {
+          segUpdates.push({ segmentIndex: segIdx, downloadedBytes: bytes, status: 'active' });
         }
       }
+      if (segUpdates.length > 0) {
+        db.updateSegmentsBatch(item.id, segUpdates);
+      }
 
-      const current = db.getDownload(item.id);
-      const totalBytes = current?.totalBytes ?? item.totalBytes;
+      const totalBytes = job.totalBytes;
       const remaining = totalBytes > 0 ? Math.max(0, totalBytes - totalDownloaded) : 0;
       const eta = totalBytes > 0 ? computeEtaSeconds(remaining, job.smoothedSpeedBps) : null;
 
@@ -670,7 +708,9 @@ export class DirectDownloadEngine {
 
     for (const seg of segments) {
       job.segmentBytes.set(seg.segmentIndex, seg.downloadedBytes);
+      job.segmentStatuses.set(seg.segmentIndex, seg.status);
     }
+    job.totalBytes = spec.sizeBytes;
 
     db.updateDownload(item.id, {
       status: 'downloading',
@@ -682,7 +722,7 @@ export class DirectDownloadEngine {
     const timer = this.attachProgressTicker(item, job);
 
     const perConnLimit = () => {
-      const cap = this.getEffectivePerConnectionCapBps(item.id, job);
+      const cap = this.getEffectivePerConnectionCapBps(job);
       if (cap > 0) return Math.min(spec.rateCapBps, cap);
       const activeCount = Math.max(1, job.activeSegments.size);
       return Math.max(64 * 1024, spec.rateCapBps / activeCount);
@@ -694,12 +734,14 @@ export class DirectDownloadEngine {
       let offset = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
       if (offset >= segTotal) {
         job.segmentBytes.set(seg.segmentIndex, segTotal);
+        job.segmentStatuses.set(seg.segmentIndex, 'completed');
         db.updateSegment(item.id, seg.segmentIndex, segTotal, 'completed');
         return;
       }
 
       job.activeSegments.add(seg.segmentIndex);
       job.segmentBytes.set(seg.segmentIndex, offset);
+      job.segmentStatuses.set(seg.segmentIndex, 'active');
       db.updateSegment(item.id, seg.segmentIndex, offset, 'active');
 
       const fd = await fs.promises.open(partPath, offset > 0 ? 'a' : 'w');
@@ -730,6 +772,12 @@ export class DirectDownloadEngine {
             await new Promise((r) => setTimeout(r, Math.min(250, targetMs - elapsed)));
           }
         }
+        if (job.aborted || job.paused) {
+          job.segmentStatuses.set(seg.segmentIndex, 'paused');
+          db.updateSegment(item.id, seg.segmentIndex, offset, 'paused');
+          return;
+        }
+        job.segmentStatuses.set(seg.segmentIndex, 'completed');
         db.updateSegment(item.id, seg.segmentIndex, segTotal, 'completed');
       } finally {
         job.activeSegments.delete(seg.segmentIndex);
@@ -760,6 +808,7 @@ export class DirectDownloadEngine {
       if (!item.filename || item.filename === 'download.bin') {
         filename = probed.filename;
       }
+      job.totalBytes = totalBytes;
       db.updateDownload(item.id, { totalBytes, supportsResume, mimeType, filename });
     }
 
@@ -775,6 +824,7 @@ export class DirectDownloadEngine {
 
     for (const seg of segments) {
       job.segmentBytes.set(seg.segmentIndex, seg.downloadedBytes);
+      job.segmentStatuses.set(seg.segmentIndex, seg.status);
     }
 
     db.updateDownload(item.id, { status: 'downloading' });
@@ -788,6 +838,7 @@ export class DirectDownloadEngine {
 
       if (isRange && existingSize >= segTotal) {
         job.segmentBytes.set(seg.segmentIndex, segTotal);
+        job.segmentStatuses.set(seg.segmentIndex, 'completed');
         db.updateSegment(item.id, seg.segmentIndex, segTotal, 'completed');
         return;
       }
@@ -796,6 +847,7 @@ export class DirectDownloadEngine {
       let downloaded = isRange ? existingSize : 0;
       job.activeSegments.add(seg.segmentIndex);
       job.segmentBytes.set(seg.segmentIndex, downloaded);
+      job.segmentStatuses.set(seg.segmentIndex, 'active');
       db.updateSegment(item.id, seg.segmentIndex, downloaded, 'active');
 
       const controller = new AbortController();
@@ -814,15 +866,15 @@ export class DirectDownloadEngine {
             job.bytesSinceLastTick += len;
             job.segmentBytes.set(seg.segmentIndex, downloaded);
           },
-          getRateLimitBps: () => this.getEffectivePerConnectionCapBps(item.id, job),
+          getRateLimitBps: () => this.getEffectivePerConnectionCapBps(job),
         });
-        if (job.aborted || job.paused) {
-          db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
-        } else {
-          db.updateSegment(item.id, seg.segmentIndex, downloaded, 'completed');
-        }
+        const nextStatus = job.aborted || job.paused ? 'paused' : 'completed';
+        job.segmentStatuses.set(seg.segmentIndex, nextStatus);
+        db.updateSegment(item.id, seg.segmentIndex, downloaded, nextStatus);
       } catch (err) {
+        out.destroy();
         if (job.aborted || job.paused) {
+          job.segmentStatuses.set(seg.segmentIndex, 'paused');
           db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
         } else {
           throw err;
@@ -853,10 +905,19 @@ export class DirectDownloadEngine {
       totalBytes = probed.totalBytes;
       supportsResume = probed.supportsResume;
       mimeType = probed.mimeType;
+      const updates: Partial<DownloadItem> = { totalBytes, supportsResume, mimeType };
       if (!item.filename || item.filename === 'download.bin') {
         filename = probed.filename;
+        updates.filename = filename;
+        if (filename !== 'download.bin') {
+          const settings = db.getSettings();
+          const newCat = categorizeFile(filename);
+          updates.category = newCat;
+          updates.destinationDir = resolveCategoryDir(settings.defaultDownloadDir, newCat, settings.categoryFoldersEnabled);
+        }
       }
-      db.updateDownload(item.id, { totalBytes, supportsResume, mimeType, filename });
+      job.totalBytes = totalBytes;
+      db.updateDownload(item.id, updates);
     }
 
     let segments = db.getSegments(item.id);
@@ -871,12 +932,14 @@ export class DirectDownloadEngine {
 
     for (const seg of segments) {
       job.segmentBytes.set(seg.segmentIndex, seg.downloadedBytes);
+      job.segmentStatuses.set(seg.segmentIndex, seg.status);
     }
 
     db.updateDownload(item.id, { status: 'downloading' });
     const timer = this.attachProgressTicker(item, job);
 
     const candidateUrls = [item.url, ...(item.mirrorUrls ?? [])].filter(Boolean);
+    const totalSegCount = segments.length;
 
     const downloadHttpUrlRange = async (
       targetUrl: URL,
@@ -884,6 +947,7 @@ export class DirectDownloadEngine {
       startOffset: number,
       existingSize: number,
       isRange: boolean,
+      segTotal: number,
       controller: AbortController,
       partPath: string,
       onDownloaded: (bytes: number) => void,
@@ -914,56 +978,147 @@ export class DirectDownloadEngine {
                 }
                 return;
               }
-              if (status >= 400) {
+              if (status < 200 || status >= 400) {
                 res.resume();
                 reject(new Error(`HTTP ${status} while downloading segment ${seg.segmentIndex + 1}.`));
                 return;
               }
-              let downloaded = isRange && existingSize > 0 && status === 206 ? existingSize : 0;
-              const writeFlags = isRange && existingSize > 0 && status === 206 ? 'a' : 'w';
+
+              // Guard against servers returning 200 OK instead of 206 Partial Content for a Range request
+              let effectiveRange = isRange;
+              if (isRange && status !== 206) {
+                if (totalSegCount > 1 || seg.segmentIndex > 0) {
+                  res.resume();
+                  reject(new Error(`Server returned HTTP ${status} instead of 206 Partial Content for ranged segment ${seg.segmentIndex + 1}.`));
+                  return;
+                }
+                // Single-stream fallback: server ignored Range header, restart stream from byte 0
+                effectiveRange = false;
+              }
+
+              let downloaded = effectiveRange && existingSize > 0 && status === 206 ? existingSize : 0;
+              const writeFlags = effectiveRange && existingSize > 0 && status === 206 ? 'a' : 'w';
               onDownloaded(downloaded);
               const out = fs.createWriteStream(partPath, { flags: writeFlags });
               let throttleTimer: NodeJS.Timeout | null = null;
+              let outWaitingDrain = false;
+              let settled = false;
+
+              const cleanupTimers = () => {
+                if (throttleTimer) {
+                  clearTimeout(throttleTimer);
+                  throttleTimer = null;
+                }
+              };
+
+              const finishErr = (err: Error) => {
+                if (settled) return;
+                settled = true;
+                cleanupTimers();
+                out.destroy();
+                reject(err);
+              };
+
+              const maybeResume = () => {
+                if (!job.aborted && !job.paused && !outWaitingDrain && !throttleTimer) {
+                  res.resume();
+                }
+              };
 
               res.on('data', (chunk: Buffer) => {
+                if (settled) return;
                 if (job.aborted || job.paused) {
-                  if (throttleTimer) clearTimeout(throttleTimer);
+                  cleanupTimers();
                   req.destroy();
+                  out.end(() => {
+                    if (!settled) {
+                      settled = true;
+                      job.segmentStatuses.set(seg.segmentIndex, 'paused');
+                      db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
+                      resolve();
+                    }
+                  });
                   return;
                 }
-                downloaded += chunk.length;
-                job.bytesSinceLastTick += chunk.length;
+
+                let slice = chunk;
+                if (effectiveRange && segTotal > 0) {
+                  const remainingSeg = segTotal - downloaded;
+                  if (remainingSeg <= 0) {
+                    res.destroy();
+                    return;
+                  }
+                  if (slice.length > remainingSeg) {
+                    slice = slice.subarray(0, remainingSeg);
+                  }
+                }
+
+                downloaded += slice.length;
+                job.bytesSinceLastTick += slice.length;
                 onDownloaded(downloaded);
 
-                const capBps = this.getEffectivePerConnectionCapBps(item.id, job);
+                if (!out.write(slice) && !outWaitingDrain) {
+                  outWaitingDrain = true;
+                  res.pause();
+                  out.once('drain', () => {
+                    outWaitingDrain = false;
+                    maybeResume();
+                  });
+                }
+
+                const capBps = this.getEffectivePerConnectionCapBps(job);
                 if (capBps > 0 && !throttleTimer) {
-                  const delayMs = Math.min(250, Math.round((chunk.length / capBps) * 1000));
+                  const delayMs = Math.min(250, Math.round((slice.length / capBps) * 1000));
                   if (delayMs >= 8) {
                     res.pause();
                     throttleTimer = setTimeout(() => {
                       throttleTimer = null;
-                      if (!job.aborted && !job.paused) res.resume();
+                      maybeResume();
                     }, delayMs);
                   }
                 }
               });
-              res.pipe(out);
-              out.on('finish', () => {
-                if (throttleTimer) clearTimeout(throttleTimer);
+
+              res.on('end', () => {
+                cleanupTimers();
+                if (settled) return;
                 if (job.aborted || job.paused) {
-                  db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
-                } else {
-                  db.updateSegment(item.id, seg.segmentIndex, downloaded, 'completed');
+                  out.end(() => {
+                    if (!settled) {
+                      settled = true;
+                      job.segmentStatuses.set(seg.segmentIndex, 'paused');
+                      db.updateSegment(item.id, seg.segmentIndex, downloaded, 'paused');
+                      resolve();
+                    }
+                  });
+                  return;
                 }
-                resolve();
+                if (res.complete === false || (effectiveRange && segTotal > 0 && downloaded < segTotal)) {
+                  finishErr(new Error(`HTTP stream truncated on segment ${seg.segmentIndex + 1} (${downloaded}/${segTotal || '?'} bytes).`));
+                  return;
+                }
+                out.end(() => {
+                  if (!settled) {
+                    settled = true;
+                    job.segmentStatuses.set(seg.segmentIndex, 'completed');
+                    db.updateSegment(item.id, seg.segmentIndex, downloaded, 'completed');
+                    resolve();
+                  }
+                });
               });
-              out.on('error', (e) => {
-                if (throttleTimer) clearTimeout(throttleTimer);
-                reject(e);
-              });
+
+              out.on('error', (e) => finishErr(e));
               res.on('error', (e) => {
-                if (throttleTimer) clearTimeout(throttleTimer);
-                reject(e);
+                if (job.aborted || job.paused) {
+                  out.end(() => {
+                    if (!settled) {
+                      settled = true;
+                      resolve();
+                    }
+                  });
+                } else {
+                  finishErr(e);
+                }
               });
             },
           );
@@ -990,6 +1145,7 @@ export class DirectDownloadEngine {
 
       if (isRange && existingSize >= segTotal) {
         job.segmentBytes.set(seg.segmentIndex, segTotal);
+        job.segmentStatuses.set(seg.segmentIndex, 'completed');
         db.updateSegment(item.id, seg.segmentIndex, segTotal, 'completed');
         return;
       }
@@ -998,6 +1154,7 @@ export class DirectDownloadEngine {
       let downloaded = isRange ? existingSize : 0;
       job.activeSegments.add(seg.segmentIndex);
       job.segmentBytes.set(seg.segmentIndex, downloaded);
+      job.segmentStatuses.set(seg.segmentIndex, 'active');
       db.updateSegment(item.id, seg.segmentIndex, downloaded, 'active');
 
       const controller = new AbortController();
@@ -1015,23 +1172,30 @@ export class DirectDownloadEngine {
           if (job.aborted || job.paused) break;
           try {
             const proto = detectLinkType(candidate);
-            if (proto === 'ftp') {
+            if (proto === 'ftp' || proto === 'ftps') {
               const ftpUrl = await validateExternalFtpUrl(candidate);
               const out = fs.createWriteStream(partPath, { flags: isRange && existingSize > 0 ? 'a' : 'w' });
-              await downloadFtpRange({
-                url: ftpUrl,
-                startOffset,
-                endByte: isRange ? seg.endByte : -1,
-                outStream: out,
-                signal: controller.signal,
-                onData: (len) => {
-                  downloaded += len;
-                  job.bytesSinceLastTick += len;
-                  job.segmentBytes.set(seg.segmentIndex, downloaded);
-                },
-                getRateLimitBps: () => this.getEffectivePerConnectionCapBps(item.id, job),
-              });
-              db.updateSegment(item.id, seg.segmentIndex, downloaded, job.aborted || job.paused ? 'paused' : 'completed');
+              try {
+                await downloadFtpRange({
+                  url: ftpUrl,
+                  startOffset,
+                  endByte: isRange ? seg.endByte : -1,
+                  outStream: out,
+                  signal: controller.signal,
+                  onData: (len) => {
+                    downloaded += len;
+                    job.bytesSinceLastTick += len;
+                    job.segmentBytes.set(seg.segmentIndex, downloaded);
+                  },
+                  getRateLimitBps: () => this.getEffectivePerConnectionCapBps(job),
+                });
+              } catch (ftpErr) {
+                out.destroy();
+                throw ftpErr;
+              }
+              const st = job.aborted || job.paused ? 'paused' : 'completed';
+              job.segmentStatuses.set(seg.segmentIndex, st);
+              db.updateSegment(item.id, seg.segmentIndex, downloaded, st);
             } else {
               const httpUrl = await validateExternalHttpUrl(candidate);
               await downloadHttpUrlRange(
@@ -1040,6 +1204,7 @@ export class DirectDownloadEngine {
                 startOffset,
                 existingSize,
                 isRange,
+                segTotal,
                 controller,
                 partPath,
                 (val) => {
@@ -1072,10 +1237,28 @@ export class DirectDownloadEngine {
   }
 
   private async assembleAndVerify(item: DownloadItem, segments: DownloadSegment[], job: ActiveJob): Promise<void> {
-    db.updateDownload(item.id, { status: 'verifying', activeConnections: 0, speedBps: 0 });
+    const latest = db.getDownload(item.id) ?? item;
+    const settings = db.getSettings();
+    const policy: FileConflictPolicy = latest.conflictPolicy ?? settings.fileConflictPolicy ?? 'auto-rename';
+
+    db.updateDownload(latest.id, { status: 'verifying', activeConnections: 0, speedBps: 0 });
     this.onChange();
 
-    const destPath = this.getUniqueDestPath(item.destinationDir, item.filename);
+    const resolvedDest = this.resolveDestPathByPolicy(latest.destinationDir, latest.filename, policy);
+    if (!resolvedDest) {
+      fs.rmSync(this.getTmpDir(latest.id), { recursive: true, force: true });
+      db.updateDownload(latest.id, {
+        status: 'cancelled',
+        speedBps: 0,
+        activeConnections: 0,
+        etaSeconds: null,
+        errorMessage: `Skipped "${latest.filename}": file already exists in destination folder.`,
+      });
+      this.onChange();
+      return;
+    }
+
+    const destPath = resolvedDest;
     const hash = crypto.createHash('sha256');
     let totalWritten = 0;
 
@@ -1086,7 +1269,21 @@ export class DirectDownloadEngine {
         fs.rmSync(destPath, { force: true });
         return;
       }
-      const partPath = this.getSegmentPartPath(item.id, seg.segmentIndex);
+      const partPath = this.getSegmentPartPath(latest.id, seg.segmentIndex);
+      if (!fs.existsSync(partPath)) {
+        out.destroy();
+        fs.rmSync(destPath, { force: true });
+        throw new Error(`Missing temporary data for segment ${seg.segmentIndex + 1}.`);
+      }
+      if (seg.endByte >= 0) {
+        const expectedSegSize = seg.endByte - seg.startByte + 1;
+        const actualSegSize = fs.statSync(partPath).size;
+        if (actualSegSize < expectedSegSize) {
+          out.destroy();
+          fs.rmSync(destPath, { force: true });
+          throw new Error(`Incomplete segment ${seg.segmentIndex + 1} (${actualSegSize}/${expectedSegSize} bytes).`);
+        }
+      }
       await new Promise<void>((resolve, reject) => {
         const rs = fs.createReadStream(partPath);
         rs.on('data', (chunk) => {
@@ -1104,14 +1301,14 @@ export class DirectDownloadEngine {
     });
 
     const checksumActual = hash.digest('hex');
-    const expected = item.checksumExpected?.trim().toLowerCase() || null;
+    const expected = latest.checksumExpected?.trim().toLowerCase() || null;
     const verified = expected ? checksumActual === expected : true;
 
     // Clean up temporary part files after successful assembly
-    fs.rmSync(this.getTmpDir(item.id), { recursive: true, force: true });
+    fs.rmSync(this.getTmpDir(latest.id), { recursive: true, force: true });
 
     const completedAt = Date.now();
-    db.updateDownload(item.id, {
+    db.updateDownload(latest.id, {
       filename: path.basename(destPath),
       totalBytes: totalWritten,
       downloadedBytes: totalWritten,
@@ -1127,34 +1324,43 @@ export class DirectDownloadEngine {
 
     db.addHistory({
       id: `hist_${crypto.randomUUID().slice(0, 12)}`,
-      itemId: item.id,
+      itemId: latest.id,
       engine: 'direct',
       name: path.basename(destPath),
-      urlOrHash: item.url,
-      category: item.category,
+      urlOrHash: latest.url,
+      category: latest.category,
       sizeBytes: totalWritten,
       status: verified ? 'completed' : 'checksum-failed',
       destination: destPath,
       checksum: checksumActual,
       completedAt,
     });
+    this.onChange();
   }
 
-  private getUniqueDestPath(dir: string, filename: string): string {
+  private resolveDestPathByPolicy(dir: string, filename: string, policy: FileConflictPolicy): string | null {
     fs.mkdirSync(dir, { recursive: true });
-    let candidate = resolveSafeChildPath(dir, filename);
-    if (!fs.existsSync(candidate)) return candidate;
+    const exact = resolveSafeChildPath(dir, filename);
+    if (!fs.existsSync(exact)) return exact;
+
+    if (policy === 'overwrite') {
+      return exact;
+    }
+    if (policy === 'skip') {
+      return null;
+    }
 
     const ext = path.extname(filename);
     const stem = filename.slice(0, filename.length - ext.length);
     for (let i = 1; i < 1000; i++) {
-      candidate = resolveSafeChildPath(dir, `${stem} (${i})${ext}`);
+      const candidate = resolveSafeChildPath(dir, `${stem} (${i})${ext}`);
       if (!fs.existsSync(candidate)) return candidate;
     }
     return resolveSafeChildPath(dir, `${stem}-${Date.now()}${ext}`);
   }
 
   pauseDownload(id: string): void {
+    this.clearRetryTimer(id);
     const job = this.activeJobs.get(id);
     if (job) {
       job.paused = true;
@@ -1169,6 +1375,7 @@ export class DirectDownloadEngine {
   }
 
   cancelDownload(id: string): void {
+    this.clearRetryTimer(id);
     const job = this.activeJobs.get(id);
     if (job) {
       job.aborted = true;
@@ -1181,6 +1388,7 @@ export class DirectDownloadEngine {
   }
 
   restartDownload(id: string): void {
+    this.clearRetryTimer(id);
     const item = db.getDownload(id);
     if (!item) return;
     this.pauseDownload(id);
@@ -1247,6 +1455,8 @@ export class DirectDownloadEngine {
   }
 
   shutdown(): void {
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
     for (const id of Array.from(this.activeJobs.keys())) {
       this.pauseDownload(id);
     }

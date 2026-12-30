@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -27,6 +27,7 @@ interface TitleBarProps {
   appVersion: string;
   searchQuery: string;
   onSearchChange: (val: string) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
   totalDownBps: number;
   totalUpBps: number;
   speedLimitKbps: number;
@@ -42,6 +43,7 @@ export function TitleBar({
   appVersion,
   searchQuery,
   onSearchChange,
+  searchInputRef,
   totalDownBps,
   totalUpBps,
   speedLimitKbps,
@@ -128,10 +130,12 @@ export function TitleBar({
         <div className="relative w-full">
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref={searchInputRef}
+            id="global-search-input"
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filter downloads, torrents, or history…"
+            placeholder="Filter downloads, torrents, or history… (Ctrl+K)"
             aria-label="Search downloads and torrents"
             className="w-full h-7 pl-8 pr-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors"
           />
@@ -204,6 +208,7 @@ export function TitleBar({
         <button
           type="button"
           onClick={onOpenAddModal}
+          title="Add download (Ctrl+N)"
           className="vk-btn h-7 px-2.5 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold text-xs flex items-center gap-1 whitespace-nowrap shrink-0 hover:brightness-110"
         >
           <Plus className="w-3.5 h-3.5 stroke-[2.5]" />

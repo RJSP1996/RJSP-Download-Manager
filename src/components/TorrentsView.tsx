@@ -1,5 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  ArrowUpDown,
+  Copy,
   Download,
   FilePlus2,
   FolderOpen,
@@ -9,13 +11,16 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import type { FilePriority, SpeedSample, TorrentItem } from '../shared/types';
 import {
+  buildMagnetUri,
   computeOverallProgress,
+  computePieceBuckets,
   formatBytes,
   formatEta,
   formatRatio,
@@ -64,9 +69,12 @@ interface TorrentsViewProps {
   onSetFilePriority: (id: string, fileIndex: number, priority: FilePriority) => Promise<void>;
   onAddTracker: (id: string, url: string) => Promise<void>;
   onRemove: (item: TorrentItem) => void;
+  initialSelectedId?: string | null;
+  onCopy?: (text: string, label: string) => void;
 }
 
 type InspectorTab = 'general' | 'files' | 'peers' | 'trackers' | 'pieces' | 'speed';
+type TorrentSortKey = 'date' | 'name' | 'size' | 'progress' | 'down' | 'up' | 'ratio';
 
 const DEFAULT_CREATE_TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
@@ -91,14 +99,22 @@ export function TorrentsView({
   onSetFilePriority,
   onAddTracker,
   onRemove,
+  initialSelectedId,
+  onCopy,
 }: TorrentsViewProps) {
-  const [selectedId, setSelectedId] = useState<string | null>(torrents[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? torrents[0]?.id ?? null);
   const [tab, setTab] = useState<InspectorTab>('general');
   const [magnetInput, setMagnetInput] = useState('');
   const [trackerInput, setTrackerInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [ratioDraft, setRatioDraft] = useState<string>('');
   const [seedMinsDraft, setSeedMinsDraft] = useState<string>('');
+
+  // Search, filter & sort
+  const [filterQuery, setFilterQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<TorrentSortKey>('date');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
 
   // Create .torrent modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -113,7 +129,78 @@ export function TorrentsView({
   const [createPrivate, setCreatePrivate] = useState(false);
   const native = isNativeDesktop();
 
-  const selected = torrents.find((t) => t.id === selectedId) ?? torrents[0] ?? null;
+  useEffect(() => {
+    if (initialSelectedId) {
+      setSelectedId(initialSelectedId);
+    }
+  }, [initialSelectedId]);
+
+  const filteredTorrents = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const list = torrents.filter((t) => {
+      if (q && !t.name.toLowerCase().includes(q) && !t.infoHash.toLowerCase().includes(q) && !t.trackerStatus.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'active') {
+          if (t.status !== 'downloading' && t.status !== 'metadata' && t.status !== 'checking') return false;
+        } else if (t.status !== statusFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const mult = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      switch (sortBy) {
+        case 'name':
+          return a.name.localeCompare(b.name) * mult;
+        case 'size':
+          return (a.totalBytes - b.totalBytes) * mult;
+        case 'progress':
+          return (computeOverallProgress(a.downloadedBytes, a.totalBytes) - computeOverallProgress(b.downloadedBytes, b.totalBytes)) * mult;
+        case 'down':
+          return (a.downSpeedBps - b.downSpeedBps) * mult;
+        case 'up':
+          return (a.upSpeedBps - b.upSpeedBps) * mult;
+        case 'ratio': {
+          const ra = a.downloadedBytes > 0 ? a.uploadedBytes / a.downloadedBytes : 0;
+          const rb = b.downloadedBytes > 0 ? b.uploadedBytes / b.downloadedBytes : 0;
+          return (ra - rb) * mult;
+        }
+        case 'date':
+        default:
+          return (a.createdAt - b.createdAt) * mult;
+      }
+    });
+  }, [torrents, filterQuery, statusFilter, sortBy, sortDir]);
+
+  const toggleSort = (key: TorrentSortKey) => {
+    if (sortBy === key) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(key);
+      setSortDir(key === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const selected = filteredTorrents.find((t) => t.id === selectedId) ?? torrents.find((t) => t.id === selectedId) ?? filteredTorrents[0] ?? torrents[0] ?? null;
+
+  const getMagnetFor = (t: TorrentItem): string =>
+    t.magnetUri?.trim() || buildMagnetUri(t.infoHash, t.name, t.trackers.map((tr) => tr.url));
+
+  const copyText = (text: string, label: string) => {
+    if (onCopy) {
+      onCopy(text, label);
+    } else if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text);
+    }
+  };
+
+  const pieceMap = useMemo(
+    () => (selected ? computePieceBuckets(selected.piecesHex || '', selected.pieceCount || 0, 240) : { buckets: [], verifiedCount: 0 }),
+    [selected?.piecesHex, selected?.pieceCount],
+  );
 
   const handleMagnetSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -279,13 +366,76 @@ export function TorrentsView({
         </p>
       )}
 
+      {/* Search, Status Filter & Sort Bar */}
+      <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
+        <div className="relative flex-1 min-w-[180px]">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            placeholder="Filter torrents by name, info hash, or tracker…"
+            aria-label="Filter torrents"
+            className="w-full h-7 pl-8 pr-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+          />
+        </div>
+        <select
+          aria-label="Filter torrents by status"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+        >
+          <option value="all">All Statuses</option>
+          <option value="active">Downloading / Checking</option>
+          <option value="seeding">Seeding</option>
+          <option value="paused">Paused</option>
+          <option value="completed">Completed</option>
+          <option value="error">Error</option>
+        </select>
+        <select
+          aria-label="Sort torrents"
+          value={`${sortBy}:${sortDir}`}
+          onChange={(e) => {
+            const [k, d] = e.target.value.split(':') as [TorrentSortKey, 'asc' | 'desc'];
+            setSortBy(k);
+            setSortDir(d);
+          }}
+          className="h-7 px-2 rounded-md bg-[var(--bg-input)] border border-[var(--border)] text-xs text-[var(--text-main)]"
+        >
+          <option value="date:desc">Newest first</option>
+          <option value="name:asc">Name (A–Z)</option>
+          <option value="size:desc">Largest size</option>
+          <option value="progress:desc">Highest progress</option>
+          <option value="down:desc">Download speed</option>
+          <option value="up:desc">Upload speed</option>
+          <option value="ratio:desc">Highest ratio</option>
+        </select>
+        {(filterQuery.trim() !== '' || statusFilter !== 'all') && (
+          <button
+            type="button"
+            onClick={() => {
+              setFilterQuery('');
+              setStatusFilter('all');
+            }}
+            className="vk-btn h-7 px-2 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-main)] flex items-center gap-1"
+          >
+            <X className="w-3 h-3" />
+            <span>Clear</span>
+          </button>
+        )}
+      </div>
+
       {/* Torrents Table */}
       <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-        {torrents.length === 0 ? (
+        {filteredTorrents.length === 0 ? (
           <div className="px-6 py-12 text-center space-y-2">
-            <p className="text-sm font-medium text-[var(--text-main)]">No torrents added</p>
+            <p className="text-sm font-medium text-[var(--text-main)]">
+              {torrents.length === 0 ? 'No torrents added' : 'No matching torrents'}
+            </p>
             <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
-              Add a magnet link, upload a .torrent file, or create your own .torrent to seed files over DHT, LPD, and public trackers.
+              {torrents.length === 0
+                ? 'Add a magnet link, upload a .torrent file, or create your own .torrent to seed files over DHT, LPD, and public trackers.'
+                : 'Adjust or clear your torrent search or status filter.'}
             </p>
           </div>
         ) : (
@@ -293,19 +443,43 @@ export function TorrentsView({
             <table className="w-full text-left border-collapse min-w-[920px] text-xs">
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-secondary)] text-[11px] font-medium text-[var(--text-secondary)]">
-                  <th className="px-4 py-2.5">Name</th>
-                  <th className="px-2 py-2.5 w-24 whitespace-nowrap">Size</th>
-                  <th className="px-2 py-2.5 w-40 whitespace-nowrap">Progress</th>
-                  <th className="px-2 py-2.5 w-20 text-right whitespace-nowrap">Down</th>
-                  <th className="px-2 py-2.5 w-20 text-right whitespace-nowrap">Up</th>
+                  <th className="px-4 py-2.5">
+                    <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      Name <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-24 whitespace-nowrap">
+                    <button type="button" onClick={() => toggleSort('size')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      Size <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-40 whitespace-nowrap">
+                    <button type="button" onClick={() => toggleSort('progress')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)]">
+                      Progress <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-20 text-right whitespace-nowrap">
+                    <button type="button" onClick={() => toggleSort('down')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)] ml-auto">
+                      Down <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="px-2 py-2.5 w-20 text-right whitespace-nowrap">
+                    <button type="button" onClick={() => toggleSort('up')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)] ml-auto">
+                      Up <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
                   <th className="px-2 py-2.5 w-28 text-right whitespace-nowrap">Seeds / Peers</th>
-                  <th className="px-2 py-2.5 w-16 text-right whitespace-nowrap">Ratio</th>
+                  <th className="px-2 py-2.5 w-16 text-right whitespace-nowrap">
+                    <button type="button" onClick={() => toggleSort('ratio')} className="inline-flex items-center gap-1 hover:text-[var(--text-main)] ml-auto">
+                      Ratio <ArrowUpDown className="w-3 h-3" />
+                    </button>
+                  </th>
                   <th className="px-2 py-2.5 w-20 text-right whitespace-nowrap">ETA</th>
-                  <th className="px-4 py-2.5 w-36 text-right whitespace-nowrap">Actions</th>
+                  <th className="px-4 py-2.5 w-44 text-right whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {torrents.map((t) => {
+                {filteredTorrents.map((t) => {
                   const pct = computeOverallProgress(t.downloadedBytes, t.totalBytes);
                   const isSel = selected?.id === t.id;
                   return (
@@ -361,6 +535,15 @@ export function TorrentsView({
                       </td>
                       <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => copyText(getMagnetFor(t), 'Magnet link')}
+                            aria-label={`Copy magnet link for ${t.name}`}
+                            title="Copy magnet link"
+                            className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
                           {t.hasTorrentFile && (
                             <a
                               href={api.getTorrentFileUrl(t.id)}
@@ -449,7 +632,16 @@ export function TorrentsView({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <dl className="space-y-2.5">
                   <div>
-                    <dt className="text-[11px] text-[var(--text-muted)]">Info Hash (SHA-1)</dt>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-[11px] text-[var(--text-muted)]">Info Hash (SHA-1)</dt>
+                      <button
+                        type="button"
+                        onClick={() => copyText(selected.infoHash, 'Info hash')}
+                        className="vk-btn inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline"
+                      >
+                        <Copy className="w-3 h-3" /> Copy Hash
+                      </button>
+                    </div>
                     <dd className="font-mono-tabular text-[var(--text-main)] break-all mt-0.5">{selected.infoHash}</dd>
                   </div>
                   <div>
@@ -472,8 +664,16 @@ export function TorrentsView({
                       <dd className="font-mono-tabular text-[var(--text-main)] mt-0.5">{selected.availability.toFixed(2)}</dd>
                     </div>
                   </div>
-                  {selected.hasTorrentFile && (
-                    <div className="pt-1">
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => copyText(getMagnetFor(selected), 'Magnet link')}
+                      className="vk-btn inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-main)]"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      <span>Copy Magnet Link</span>
+                    </button>
+                    {selected.hasTorrentFile && (
                       <a
                         href={api.getTorrentFileUrl(selected.id)}
                         download={`${selected.name}.torrent`}
@@ -482,8 +682,8 @@ export function TorrentsView({
                         <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
                         <span>Download .torrent File</span>
                       </a>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </dl>
 
                 <div className="space-y-3 border-t md:border-t-0 md:border-l border-[var(--border-subtle)] pt-4 md:pt-0 md:pl-6">
@@ -675,32 +875,56 @@ export function TorrentsView({
 
             {tab === 'pieces' && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono-tabular">
-                  <span>Total pieces: {selected.pieceCount || 0}</span>
-                  <span>Piece length: {selected.pieceLength > 0 ? formatBytes(selected.pieceLength, 0) : '—'}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] font-mono-tabular">
+                  <span>
+                    Verified: <strong className="text-[var(--text-main)]">{pieceMap.verifiedCount}</strong> / {selected.pieceCount || 0} pieces
+                    {selected.pieceCount > 0 ? ` (${((pieceMap.verifiedCount / selected.pieceCount) * 100).toFixed(1)}%)` : ''}
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <span>Piece length: {selected.pieceLength > 0 ? formatBytes(selected.pieceLength, 0) : '—'}</span>
+                    {selected.pieceCount > pieceMap.buckets.length && (
+                      <span>{pieceMap.buckets.length} proportional blocks</span>
+                    )}
+                  </div>
                 </div>
                 {selected.pieceCount > 0 ? (
-                  <div className="grid grid-cols-16 sm:grid-cols-32 gap-1">
-                    {Array.from({ length: Math.min(selected.pieceCount, 96) }).map((_, i) => {
-                      const hex = selected.piecesHex || '';
-                      const byteIndex = Math.floor(i / 8);
-                      const byteVal = hex.length >= (byteIndex + 1) * 2
-                        ? parseInt(hex.slice(byteIndex * 2, byteIndex * 2 + 2), 16)
-                        : 0;
-                      const isHave = (byteVal & (1 << (7 - (i % 8)))) !== 0;
-                      return (
-                        <div
-                          key={i}
-                          title={`Piece #${i} · ${isHave ? 'Verified' : 'Pending'}`}
-                          className={`h-3 rounded-[2px] border ${
-                            isHave
-                              ? 'bg-[var(--accent)] border-[var(--accent)]'
-                              : 'bg-[var(--bg-secondary)] border-[var(--border-subtle)]'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
+                  <>
+                    <div
+                      className="grid gap-1"
+                      style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(12px, 1fr))' }}
+                    >
+                      {pieceMap.buckets.map((bucket) => {
+                        const rangeLabel =
+                          bucket.startPiece === bucket.endPiece
+                            ? `Piece #${bucket.startPiece}`
+                            : `Pieces #${bucket.startPiece}–#${bucket.endPiece}`;
+                        const statusClass =
+                          bucket.ratio >= 1
+                            ? 'bg-[var(--accent)] border-[var(--accent)]'
+                            : bucket.ratio > 0
+                            ? 'bg-[var(--accent)]/45 border-[var(--accent)]/60'
+                            : 'bg-[var(--bg-secondary)] border-[var(--border-subtle)]';
+                        return (
+                          <div
+                            key={bucket.index}
+                            title={`${rangeLabel} · ${bucket.havePieces}/${bucket.totalPieces} verified`}
+                            className={`h-3 rounded-[2px] border ${statusClass}`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--text-muted)] pt-1">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-[2px] bg-[var(--accent)] inline-block" /> Complete
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-[2px] bg-[var(--accent)]/45 border border-[var(--accent)]/60 inline-block" /> Partial
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-[2px] bg-[var(--bg-secondary)] border border-[var(--border-subtle)] inline-block" /> Pending
+                      </span>
+                    </div>
+                  </>
                 ) : (
                   <p className="text-[var(--text-muted)]">Piece bitfield appears once .torrent metadata is loaded.</p>
                 )}

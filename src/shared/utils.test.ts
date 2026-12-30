@@ -5,6 +5,7 @@ import {
   categorizeFile,
   computeEtaSeconds,
   computeOverallProgress,
+  computePieceBuckets,
   detectLinkType,
   extractDownloadLinksFromText,
   extractFilenameFromUrl,
@@ -13,6 +14,8 @@ import {
   formatEta,
   formatRatio,
   formatSpeed,
+  getPreviewKind,
+  getProtocolLabel,
   matchSitePresetDomain,
   parseCustomHeadersText,
   parseMagnetUri,
@@ -27,6 +30,8 @@ test('detectLinkType identifies supported protocols accurately', () => {
   assert.equal(detectLinkType('https://example.com/archive.zip'), 'https');
   assert.equal(detectLinkType('http://example.com/file.bin'), 'http');
   assert.equal(detectLinkType('ftp://files.example.org/pub/data.tar.gz'), 'ftp');
+  assert.equal(detectLinkType('ftps://secure.example.org/pub/data.tar.gz'), 'ftps');
+  assert.equal(getProtocolLabel('ftps'), 'FTPS');
   assert.equal(detectLinkType('https://example.com/linux.iso.torrent'), 'torrent');
   assert.equal(
     detectLinkType('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu'),
@@ -39,6 +44,7 @@ test('detectLinkType identifies supported protocols accurately', () => {
 
 test('validateDownloadUrl rejects invalid schemes and accepts valid ones', () => {
   assert.equal(validateDownloadUrl('https://cdn.example.com/app.exe').valid, true);
+  assert.equal(validateDownloadUrl('ftps://secure.example.com/pack.zip').valid, true);
   assert.equal(validateDownloadUrl('javascript:void(0)').valid, false);
   assert.equal(validateDownloadUrl('').valid, false);
   assert.equal(validateDownloadUrl('magnet:?xt=urn:btih:invalid').valid, false);
@@ -163,15 +169,18 @@ test('extractDownloadLinksFromText extracts plain URLs, magnets, and relative HT
     <a href="/files/setup.exe">Setup</a>
     <a href="https://cdn.example.org/pack.zip">Pack</a>
     <a href="ftp://mirror.example.org/archive.tar.gz">FTP</a>
+    <a href="ftps://secure.example.org/release.bin">FTPS</a>
     <a href="javascript:void(0)">Ignore</a>
     <p>Also grab magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test</p>
   `;
   const links = extractDownloadLinksFromText(html, 'https://example.org/downloads/index.html');
-  assert.equal(links.length, 4);
+  assert.equal(links.length, 5);
   assert.equal(links[0].url, 'https://example.org/files/setup.exe');
   assert.equal(links[1].url, 'https://cdn.example.org/pack.zip');
   assert.equal(links[2].url, 'ftp://mirror.example.org/archive.tar.gz');
-  assert.equal(links[3].protocol, 'magnet');
+  assert.equal(links[3].url, 'ftps://secure.example.org/release.bin');
+  assert.equal(links[3].protocol, 'ftps');
+  assert.equal(links[4].protocol, 'magnet');
 });
 
 test('parseCustomHeadersText and parseMirrorUrlsText sanitize and parse inputs', () => {
@@ -180,8 +189,12 @@ test('parseCustomHeadersText and parseMirrorUrlsText sanitize and parse inputs',
   assert.equal(headers.Referer, 'https://example.com/');
   assert.equal(Object.keys(headers).length, 2);
 
-  const mirrors = parseMirrorUrlsText('https://m1.example.com/a.zip\nftp://m2.example.com/a.zip, bad://foo');
-  assert.deepEqual(mirrors, ['https://m1.example.com/a.zip', 'ftp://m2.example.com/a.zip']);
+  const mirrors = parseMirrorUrlsText('https://m1.example.com/a.zip\nftp://m2.example.com/a.zip, ftps://m3.example.com/a.zip, bad://foo');
+  assert.deepEqual(mirrors, [
+    'https://m1.example.com/a.zip',
+    'ftp://m2.example.com/a.zip',
+    'ftps://m3.example.com/a.zip',
+  ]);
 });
 
 test('parseCompactPeers and parseInfoDict parse BEncode peer & metadata buffers', () => {
@@ -247,4 +260,31 @@ test('parseCompactNodes parses BEP-5 26-byte compact DHT nodes', () => {
   assert.equal(nodes[0].port, 6881);
   assert.equal(nodes[0].idHex.length, 40);
 });
+
+test('getPreviewKind classifies image, video, audio, text, and unsupported files', () => {
+  assert.equal(getPreviewKind('screenshot.png'), 'image');
+  assert.equal(getPreviewKind('clip.mp4'), 'video');
+  assert.equal(getPreviewKind('song.flac'), 'audio');
+  assert.equal(getPreviewKind('release-notes.md'), 'text');
+  assert.equal(getPreviewKind('archive.zip'), 'none');
+  assert.equal(getPreviewKind('payload.bin', 'application/json'), 'text');
+});
+
+test('computePieceBuckets maps small and large torrents proportionally', () => {
+  // 8 pieces, bitmask 11110000 => 0xf0 => first 4 pieces have, last 4 missing
+  const exact = computePieceBuckets('f0', 8, 240);
+  assert.equal(exact.verifiedCount, 4);
+  assert.equal(exact.buckets.length, 8);
+  assert.equal(exact.buckets[0].ratio, 1);
+  assert.equal(exact.buckets[4].ratio, 0);
+
+  // 1000 pieces bucketed down to 100 buckets, all present (250 hex chars of 'f')
+  const fullHex = 'ff'.repeat(125);
+  const large = computePieceBuckets(fullHex, 1000, 100);
+  assert.equal(large.verifiedCount, 1000);
+  assert.equal(large.buckets.length, 100);
+  assert.equal(large.buckets[0].startPiece, 0);
+  assert.equal(large.buckets[99].endPiece, 999);
+});
+
 

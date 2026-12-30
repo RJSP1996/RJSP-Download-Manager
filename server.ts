@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
-import type { AppSettings, AppSnapshot, BuildKitInfo, FilePriority, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
+import type { AppSettings, AppSnapshot, BuildKitInfo, FileConflictPolicy, FilePriority, ScheduleRule, SitePreset, StorageInfo } from './src/shared/types';
 import { extractDownloadLinksFromText } from './src/shared/utils';
 import { db, DB_PATH, DEFAULT_DOWNLOADS_DIR } from './server/database';
 import { DirectDownloadEngine } from './server/directEngine';
@@ -34,7 +34,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.7.0';
+  return '1.8.1';
 }
 
 const APP_VERSION = readAppVersion();
@@ -168,21 +168,35 @@ const sseClients = new Set<express.Response>();
 let broadcastTimer: NodeJS.Timeout | null = null;
 let lastBroadcastTs = 0;
 
+let storageCache: { dir: string; expiresAt: number; info: StorageInfo } | null = null;
+let browserHostCache: {
+  expiresAt: number;
+  browserIntegrationInstalled: boolean;
+  detectedBrowsers: string[];
+  hostCmdPath: string;
+} | null = null;
+
 function readStorageInfo(): StorageInfo {
   const settings = db.getSettings();
   const targetDir = settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR;
+  const now = Date.now();
+  if (storageCache && storageCache.dir === targetDir && now < storageCache.expiresAt) {
+    return storageCache.info;
+  }
   try {
     fs.mkdirSync(targetDir, { recursive: true });
     const stat = fs.statfsSync(targetDir);
     const totalBytes = stat.blocks * stat.bsize;
     const freeBytes = stat.bfree * stat.bsize;
-    return {
+    const info: StorageInfo = {
       downloadDir: targetDir,
       totalBytes,
       freeBytes,
       usedBytes: Math.max(0, totalBytes - freeBytes),
       available: true,
     };
+    storageCache = { dir: targetDir, expiresAt: now + 10_000, info };
+    return info;
   } catch {
     return {
       downloadDir: targetDir,
@@ -192,6 +206,47 @@ function readStorageInfo(): StorageInfo {
       available: false,
     };
   }
+}
+
+function getBrowserHostIntegrationStatus(): {
+  browserIntegrationInstalled: boolean;
+  detectedBrowsers: string[];
+  hostCmdPath: string;
+} {
+  const now = Date.now();
+  if (browserHostCache && now < browserHostCache.expiresAt) {
+    return browserHostCache;
+  }
+  if (process.platform !== 'win32') {
+    browserHostCache = {
+      expiresAt: now + 60_000,
+      browserIntegrationInstalled: false,
+      detectedBrowsers: [],
+      hostCmdPath: '',
+    };
+    return browserHostCache;
+  }
+  const appDataDir = process.env.APPDATA || '';
+  const nativeHostDir = appDataDir ? path.join(appDataDir, 'RJSP-Download-Manager', 'native-host') : '';
+  const chromeManifestExists = Boolean(
+    nativeHostDir && fs.existsSync(path.join(nativeHostDir, 'com.vektor.downloadmanager.chrome.json')),
+  );
+  const firefoxManifestExists = Boolean(
+    nativeHostDir && fs.existsSync(path.join(nativeHostDir, 'com.vektor.downloadmanager.firefox.json')),
+  );
+  const hostCmdPath = nativeHostDir ? path.join(nativeHostDir, 'vektor-host.cmd') : '';
+  const hostCmdExists = Boolean(hostCmdPath && fs.existsSync(hostCmdPath));
+  const detectedBrowsers: string[] = [];
+  if (chromeManifestExists) detectedBrowsers.push('Chrome', 'Edge', 'Brave');
+  if (firefoxManifestExists) detectedBrowsers.push('Firefox');
+  const browserIntegrationInstalled = hostCmdExists && detectedBrowsers.length > 0;
+  browserHostCache = {
+    expiresAt: now + 10_000,
+    browserIntegrationInstalled,
+    detectedBrowsers,
+    hostCmdPath,
+  };
+  return browserHostCache;
 }
 
 function buildSnapshot(): AppSnapshot {
@@ -224,20 +279,7 @@ function buildSnapshot(): AppSnapshot {
     totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
   };
 
-  const appDataDir = process.env.APPDATA || '';
-  const nativeHostDir = appDataDir ? path.join(appDataDir, 'RJSP-Download-Manager', 'native-host') : '';
-  const chromeManifestExists = Boolean(
-    nativeHostDir && fs.existsSync(path.join(nativeHostDir, 'com.vektor.downloadmanager.chrome.json')),
-  );
-  const firefoxManifestExists = Boolean(
-    nativeHostDir && fs.existsSync(path.join(nativeHostDir, 'com.vektor.downloadmanager.firefox.json')),
-  );
-  const hostCmdPath = nativeHostDir ? path.join(nativeHostDir, 'vektor-host.cmd') : '';
-  const hostCmdExists = Boolean(hostCmdPath && fs.existsSync(hostCmdPath));
-  const detectedBrowsers: string[] = [];
-  if (chromeManifestExists) detectedBrowsers.push('Chrome', 'Edge', 'Brave');
-  if (firefoxManifestExists) detectedBrowsers.push('Firefox');
-  const browserIntegrationInstalled = process.platform === 'win32' && hostCmdExists && detectedBrowsers.length > 0;
+  const { browserIntegrationInstalled, detectedBrowsers, hostCmdPath } = getBrowserHostIntegrationStatus();
 
   return {
     downloads,
@@ -446,6 +488,9 @@ async function startServer(): Promise<void> {
     const customHeaders = req.body?.customHeaders && typeof req.body.customHeaders === 'object'
       ? (req.body.customHeaders as Record<string, string>)
       : null;
+    const rawPolicy = req.body?.conflictPolicy;
+    const conflictPolicy: FileConflictPolicy | null =
+      rawPolicy === 'auto-rename' || rawPolicy === 'overwrite' || rawPolicy === 'skip' ? rawPolicy : null;
 
     let addedCount = 0;
     const errors: string[] = [];
@@ -461,6 +506,7 @@ async function startServer(): Promise<void> {
             startImmediately,
             speedLimitKbps,
             customHeaders,
+            conflictPolicy,
           });
         }
         addedCount++;
@@ -478,6 +524,9 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'URL is required.' });
         return;
       }
+      const rawPolicy = req.body?.conflictPolicy;
+      const conflictPolicy: FileConflictPolicy | null =
+        rawPolicy === 'auto-rename' || rawPolicy === 'overwrite' || rawPolicy === 'skip' ? rawPolicy : null;
       const item = await directEngine.addDownload({
         url,
         filename: typeof req.body?.filename === 'string' ? req.body.filename : undefined,
@@ -493,6 +542,7 @@ async function startServer(): Promise<void> {
         mirrorUrls: Array.isArray(req.body?.mirrorUrls)
           ? req.body.mirrorUrls.filter((x: unknown): x is string => typeof x === 'string')
           : [],
+        conflictPolicy,
       });
       res.status(201).json(item);
     } catch (err) {
@@ -562,6 +612,19 @@ async function startServer(): Promise<void> {
     const filePath = directEngine.getFilePath(req.params.id);
     if (!filePath) {
       res.status(404).json({ error: 'Completed file not found on disk.' });
+      return;
+    }
+    if (req.query.inline === '1') {
+      const ext = path.extname(filePath).toLowerCase();
+      const textLike = new Set(['.txt', '.log', '.md', '.csv', '.ini', '.conf', '.cfg', '.ts', '.tsx', '.js', '.jsx', '.py', '.sh', '.bat', '.ps1', '.sql', '.yaml', '.yml', '.env']);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'");
+      if (textLike.has(ext)) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      } else if (ext === '.html' || ext === '.htm') {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      }
+      res.sendFile(filePath);
       return;
     }
     res.download(filePath, path.basename(filePath));
@@ -788,6 +851,12 @@ async function startServer(): Promise<void> {
   });
 
   // --- History & Maintenance API ---
+  app.delete('/api/history/:id', (req, res) => {
+    db.deleteHistoryEntry(req.params.id);
+    scheduleBroadcast();
+    res.json({ ok: true });
+  });
+
   app.delete('/api/history', (_req, res) => {
     db.clearHistory();
     scheduleBroadcast();

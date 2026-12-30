@@ -2,6 +2,7 @@ import type {
   AppSettings,
   AppSnapshot,
   DownloadItem,
+  FileConflictPolicy,
   FilePriority,
   ProbeResult,
   ScheduleRule,
@@ -48,6 +49,7 @@ export const api = {
     startImmediately?: boolean;
     speedLimitKbps?: number;
     customHeaders?: Record<string, string> | null;
+    conflictPolicy?: FileConflictPolicy | null;
   }) =>
     requestJson<{ ok: boolean; addedCount: number; errors: string[] }>('/api/downloads/batch', {
       method: 'POST',
@@ -65,11 +67,15 @@ export const api = {
     speedLimitKbps?: number;
     customHeaders?: Record<string, string> | null;
     mirrorUrls?: string[];
+    conflictPolicy?: FileConflictPolicy | null;
   }) =>
     requestJson<DownloadItem>('/api/downloads', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getDownloadFileUrl: (id: string, inline = false) =>
+    `/api/downloads/${encodeURIComponent(id)}/file${inline ? '?inline=1' : ''}`,
 
   reorderDownload: (id: string, target: 'up' | 'down' | number) =>
     requestJson<{ ok: true; changed: boolean }>(`/api/downloads/${encodeURIComponent(id)}/priority`, {
@@ -170,6 +176,8 @@ export const api = {
   deleteSitePreset: (id: string) =>
     requestJson<{ ok: true }>(`/api/site-presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
+  deleteHistoryEntry: (id: string) =>
+    requestJson<{ ok: true }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   clearHistory: () => requestJson<{ ok: true }>('/api/history', { method: 'DELETE' }),
   cleanupTemp: () => requestJson<{ ok: true; removedFolders: number }>('/api/storage/cleanup-temp', { method: 'POST' }),
 

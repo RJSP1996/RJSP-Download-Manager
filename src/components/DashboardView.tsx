@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -12,12 +12,13 @@ import {
   RotateCcw,
   Upload,
 } from 'lucide-react';
-import type { AppSnapshot, DownloadItem, NavSection } from '../shared/types';
+import type { AppSnapshot, DownloadItem, NavSection, TorrentItem } from '../shared/types';
 import {
   computeOverallProgress,
   detectLinkType,
   formatBytes,
   formatEta,
+  formatRatio,
   formatSpeed,
   getProtocolLabel,
   INTERNAL_TEST_SCHEME,
@@ -34,10 +35,13 @@ interface DashboardViewProps {
   onPauseDownload: (id: string) => Promise<void>;
   onResumeDownload: (id: string) => Promise<void>;
   onRestartDownload: (id: string) => Promise<void>;
+  onPauseTorrent: (id: string) => Promise<void>;
+  onResumeTorrent: (id: string) => Promise<void>;
   onPauseAll: () => Promise<void>;
   onResumeAll: () => Promise<void>;
   onNavigate: (section: NavSection) => void;
   onSelectDownload: (item: DownloadItem) => void;
+  onSelectTorrent: (torrent: TorrentItem) => void;
 }
 
 export function DashboardView({
@@ -48,10 +52,13 @@ export function DashboardView({
   onPauseDownload,
   onResumeDownload,
   onRestartDownload,
+  onPauseTorrent,
+  onResumeTorrent,
   onPauseAll,
   onResumeAll,
   onNavigate,
   onSelectDownload,
+  onSelectTorrent,
 }: DashboardViewProps) {
   const [quickUrl, setQuickUrl] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -59,6 +66,7 @@ export function DashboardView({
   const [error, setError] = useState<string | null>(null);
   const [downloadingKit, setDownloadingKit] = useState(false);
   const [kitProgress, setKitProgress] = useState(0);
+  const [transferFilter, setTransferFilter] = useState<'all' | 'direct' | 'torrents'>('all');
 
   const handleDownloadBuildKit = async () => {
     if (downloadingKit) return;
@@ -74,13 +82,43 @@ export function DashboardView({
     }
   };
 
-  const appVersion = snapshot.runtime.appVersion || '1.7.0';
+  const appVersion = snapshot.runtime.appVersion || '1.8.1';
   const kitSizeLabel = snapshot.runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
   const detected = detectLinkType(quickUrl);
   const { stats, storage } = snapshot;
 
-  const recentItems = snapshot.downloads.slice(0, 6);
+  type UnifiedTransfer =
+    | { kind: 'direct'; sortActive: number; updatedAt: number; item: DownloadItem }
+    | { kind: 'torrent'; sortActive: number; updatedAt: number; item: TorrentItem };
+
+  const unifiedTransfers: UnifiedTransfer[] = useMemo(() => {
+    const items: UnifiedTransfer[] = [];
+    if (transferFilter !== 'torrents') {
+      for (const d of snapshot.downloads) {
+        items.push({
+          kind: 'direct',
+          sortActive: d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying' ? 2 : d.status === 'queued' ? 1 : 0,
+          updatedAt: d.updatedAt || d.createdAt,
+          item: d,
+        });
+      }
+    }
+    if (transferFilter !== 'direct') {
+      for (const t of snapshot.torrents) {
+        items.push({
+          kind: 'torrent',
+          sortActive: t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking' ? 2 : t.status === 'seeding' ? 1 : 0,
+          updatedAt: t.updatedAt || t.createdAt,
+          item: t,
+        });
+      }
+    }
+    items.sort((a, b) => (b.sortActive - a.sortActive) || (b.updatedAt - a.updatedAt));
+    return items.slice(0, 8);
+  }, [snapshot.downloads, snapshot.torrents, transferFilter]);
+
+  const totalTransferCount = snapshot.downloads.length + snapshot.torrents.length;
   const storageUsedPct =
     storage.totalBytes > 0 ? Math.min(100, Math.round((storage.usedBytes / storage.totalBytes) * 100)) : 0;
 
@@ -88,11 +126,11 @@ export function DashboardView({
     e.preventDefault();
     const trimmed = quickUrl.trim();
     if (!trimmed) {
-      setError('Paste an HTTP, HTTPS, FTP, magnet, or .torrent link.');
+      setError('Paste an HTTP, HTTPS, FTP, FTPS, magnet, or .torrent link.');
       return;
     }
     if (detected === 'unknown') {
-      setError('Unsupported link format. Use HTTP, HTTPS, FTP, magnet, or .torrent URLs.');
+      setError('Unsupported link format. Use HTTP, HTTPS, FTP, FTPS, magnet, or .torrent URLs.');
       return;
     }
     setSubmitting(true);
@@ -121,58 +159,76 @@ export function DashboardView({
     }
   };
 
-  const kpiCards = [
-    {
-      label: 'Active Downloads',
-      value: String(stats.activeDownloads),
-      sub: `${stats.queuedDownloads} queued`,
-      icon: Download,
-      accent: 'text-[var(--accent)]',
-      onClick: () => onNavigate('downloading'),
-    },
-    {
-      label: 'Download Speed',
-      value: formatSpeed(stats.totalDownloadBps),
-      sub: snapshot.settings.globalDownloadLimitKbps > 0
-        ? `Cap ${snapshot.settings.globalDownloadLimitKbps} KB/s`
-        : 'Uncapped',
-      icon: ArrowDown,
-      accent: 'text-[var(--accent)]',
-      onClick: () => onNavigate('downloading'),
-    },
-    {
-      label: 'Upload Speed',
-      value: formatSpeed(stats.totalUploadBps),
-      sub: `${stats.seedingTorrents} seeding`,
-      icon: ArrowUp,
-      accent: 'text-[var(--success)]',
-      onClick: () => onNavigate('seeding'),
-    },
-    {
-      label: 'Active Torrents',
-      value: String(stats.activeTorrents),
-      sub: `${snapshot.torrents.length} total`,
-      icon: Magnet,
-      accent: 'text-[var(--text-secondary)]',
-      onClick: () => onNavigate('torrents'),
-    },
-    {
-      label: 'Completed',
-      value: String(stats.completedDownloads),
-      sub: `${snapshot.history.length} in history`,
-      icon: CheckCircle2,
-      accent: 'text-[var(--success)]',
-      onClick: () => onNavigate('completed'),
-    },
-    {
-      label: 'Available Storage',
-      value: storage.available ? formatBytes(storage.freeBytes, 1) : '—',
-      sub: storage.available ? `${storageUsedPct}% used` : 'Unavailable',
-      icon: HardDrive,
-      accent: 'text-[var(--text-secondary)]',
-      onClick: () => onNavigate('settings'),
-    },
-  ];
+  const kpiCards = useMemo(
+    () => [
+      {
+        label: 'Active Downloads',
+        value: String(stats.activeDownloads),
+        sub: `${stats.queuedDownloads} queued`,
+        icon: Download,
+        accent: 'text-[var(--accent)]',
+        onClick: () => onNavigate('downloading'),
+      },
+      {
+        label: 'Download Speed',
+        value: formatSpeed(stats.totalDownloadBps),
+        sub: snapshot.settings.globalDownloadLimitKbps > 0
+          ? `Cap ${snapshot.settings.globalDownloadLimitKbps} KB/s`
+          : 'Uncapped',
+        icon: ArrowDown,
+        accent: 'text-[var(--accent)]',
+        onClick: () => onNavigate('downloading'),
+      },
+      {
+        label: 'Upload Speed',
+        value: formatSpeed(stats.totalUploadBps),
+        sub: `${stats.seedingTorrents} seeding`,
+        icon: ArrowUp,
+        accent: 'text-[var(--success)]',
+        onClick: () => onNavigate('seeding'),
+      },
+      {
+        label: 'Active Torrents',
+        value: String(stats.activeTorrents),
+        sub: `${snapshot.torrents.length} total`,
+        icon: Magnet,
+        accent: 'text-[var(--text-secondary)]',
+        onClick: () => onNavigate('torrents'),
+      },
+      {
+        label: 'Completed',
+        value: String(stats.completedDownloads),
+        sub: `${snapshot.history.length} in history`,
+        icon: CheckCircle2,
+        accent: 'text-[var(--success)]',
+        onClick: () => onNavigate('completed'),
+      },
+      {
+        label: 'Available Storage',
+        value: storage.available ? formatBytes(storage.freeBytes, 1) : '—',
+        sub: storage.available ? `${storageUsedPct}% used` : 'Unavailable',
+        icon: HardDrive,
+        accent: 'text-[var(--text-secondary)]',
+        onClick: () => onNavigate('settings'),
+      },
+    ],
+    [
+      stats.activeDownloads,
+      stats.queuedDownloads,
+      stats.totalDownloadBps,
+      stats.totalUploadBps,
+      stats.seedingTorrents,
+      stats.activeTorrents,
+      stats.completedDownloads,
+      snapshot.settings.globalDownloadLimitKbps,
+      snapshot.torrents.length,
+      snapshot.history.length,
+      storage.available,
+      storage.freeBytes,
+      storageUsedPct,
+      onNavigate,
+    ],
+  );
 
   return (
     <div className="space-y-4 pb-5">
@@ -276,7 +332,7 @@ export function DashboardView({
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="quick-download-input" className="text-xs font-medium text-[var(--text-secondary)]">
-              Quick Download · Paste HTTP, HTTPS, FTP, Magnet link, or drop a .torrent file
+              Quick Download · Paste HTTP, HTTPS, FTP, FTPS, Magnet link, or drop a .torrent file
             </label>
             {quickUrl.trim() && (
               <span className="text-[11px] font-mono-tabular text-[var(--accent)]">
@@ -449,24 +505,63 @@ export function DashboardView({
         </section>
       </div>
 
-      {/* Recent Transfers */}
+      {/* Unified Active & Recent Transfers (Direct + BitTorrent) */}
       <section className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
-          <h2 className="text-sm font-semibold text-[var(--text-main)]">Recent Direct Transfers</h2>
-          <button
-            type="button"
-            onClick={() => onNavigate('all')}
-            className="vk-btn text-xs text-[var(--accent)] hover:underline font-medium"
-          >
-            View All ({snapshot.downloads.length})
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-3">
+            <h2 className="text-sm font-semibold text-[var(--text-main)]">Active &amp; Recent Transfers</h2>
+            <div className="inline-flex rounded-lg bg-[var(--bg-secondary)] p-0.5 border border-[var(--border-subtle)] text-[11px]">
+              {(
+                [
+                  { id: 'all', label: `All (${totalTransferCount})` },
+                  { id: 'direct', label: `Direct (${snapshot.downloads.length})` },
+                  { id: 'torrents', label: `Torrents (${snapshot.torrents.length})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTransferFilter(opt.id)}
+                  className={`vk-btn px-2 py-0.5 rounded-md font-medium ${
+                    transferFilter === opt.id
+                      ? 'bg-[var(--accent)] text-[var(--accent-contrast)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('torrents')}
+              className="vk-btn text-xs text-[var(--text-secondary)] hover:text-[var(--text-main)] hover:underline font-medium"
+            >
+              Torrents ({snapshot.torrents.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('all')}
+              className="vk-btn text-xs text-[var(--accent)] hover:underline font-medium"
+            >
+              All Downloads ({snapshot.downloads.length})
+            </button>
+          </div>
         </div>
 
-        {recentItems.length === 0 ? (
+        {unifiedTransfers.length === 0 ? (
           <div className="px-6 py-6 text-center space-y-2.5">
-            <p className="text-sm font-medium text-[var(--text-main)]">No downloads yet</p>
+            <p className="text-sm font-medium text-[var(--text-main)]">
+              {transferFilter === 'torrents'
+                ? 'No torrents active yet'
+                : transferFilter === 'direct'
+                ? 'No direct downloads yet'
+                : 'No transfers yet'}
+            </p>
             <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
-              Paste any HTTP/HTTPS URL or magnet link above, drop a .torrent file, or launch a local segmented test to verify parallel disk writes and SHA-256 integrity checking.
+              Paste any HTTP/HTTPS/FTP URL or magnet link above, drop a .torrent file, or launch a local segmented test to verify parallel disk writes and SHA-256 integrity checking.
             </p>
             <div className="flex items-center justify-center gap-2 pt-1">
               <button
@@ -487,20 +582,115 @@ export function DashboardView({
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-subtle)]">
-            {recentItems.map((item) => {
-              const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
-              const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
+            {unifiedTransfers.map((entry) => {
+              if (entry.kind === 'direct') {
+                const item = entry.item;
+                const pct = computeOverallProgress(item.downloadedBytes, item.totalBytes);
+                const isActive = item.status === 'downloading' || item.status === 'connecting' || item.status === 'verifying';
+                return (
+                  <div
+                    key={`d_${item.id}`}
+                    onClick={() => onSelectDownload(item)}
+                    className="px-4 py-3 flex items-center gap-4 hover:bg-[var(--bg-hover)]/45 transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-[var(--accent)] shrink-0">
+                            {getProtocolLabel(item.protocol)}
+                          </span>
+                          <span className="text-[13px] font-medium text-[var(--text-main)] truncate">
+                            {item.filename}
+                          </span>
+                        </div>
+                        <span className="text-xs font-mono-tabular text-[var(--text-secondary)] shrink-0">
+                          {pct.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[var(--bg-secondary)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-200"
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor:
+                              item.status === 'completed'
+                                ? 'var(--success)'
+                                : item.status === 'failed' || item.status === 'cancelled'
+                                ? 'var(--error)'
+                                : item.status === 'paused'
+                                ? 'var(--warning)'
+                                : 'var(--accent)',
+                          }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)] font-mono-tabular">
+                        <span className="capitalize text-[var(--text-secondary)]">{item.status}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatBytes(item.downloadedBytes)} / {item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{isActive ? formatSpeed(item.speedBps) : formatEta(item.etaSeconds)}</span>
+                        {item.activeConnections > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.activeConnections}/{item.connections} conns</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {isActive ? (
+                        <button
+                          type="button"
+                          onClick={() => void onPauseDownload(item.id)}
+                          aria-label={`Pause ${item.filename}`}
+                          className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
+                        >
+                          <Pause className="w-3.5 h-3.5" />
+                        </button>
+                      ) : item.status === 'paused' || item.status === 'queued' || item.status === 'failed' ? (
+                        <button
+                          type="button"
+                          onClick={() => void onResumeDownload(item.id)}
+                          aria-label={`Resume ${item.filename}`}
+                          className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void onRestartDownload(item.id)}
+                          aria-label={`Restart ${item.filename}`}
+                          className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              const t = entry.item;
+              const pct = computeOverallProgress(t.downloadedBytes, t.totalBytes);
+              const isPaused = t.status === 'paused';
               return (
                 <div
-                  key={item.id}
-                  onClick={() => onSelectDownload(item)}
+                  key={`t_${t.id}`}
+                  onClick={() => onSelectTorrent(t)}
                   className="px-4 py-3 flex items-center gap-4 hover:bg-[var(--bg-hover)]/45 transition-colors cursor-pointer"
                 >
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex items-center justify-between gap-3">
-                      <span className="text-[13px] font-medium text-[var(--text-main)] truncate">
-                        {item.filename}
-                      </span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] border border-[var(--border-subtle)] text-purple-400 shrink-0 inline-flex items-center gap-1">
+                          <Magnet className="w-2.5 h-2.5" />
+                          Torrent
+                        </span>
+                        <span className="text-[13px] font-medium text-[var(--text-main)] truncate">
+                          {t.name}
+                        </span>
+                      </div>
                       <span className="text-xs font-mono-tabular text-[var(--text-secondary)] shrink-0">
                         {pct.toFixed(1)}%
                       </span>
@@ -511,47 +701,32 @@ export function DashboardView({
                         style={{
                           width: `${pct}%`,
                           backgroundColor:
-                            item.status === 'completed'
+                            t.status === 'seeding' || t.status === 'completed'
                               ? 'var(--success)'
-                              : item.status === 'failed' || item.status === 'cancelled'
+                              : t.status === 'error'
                               ? 'var(--error)'
-                              : item.status === 'paused'
+                              : t.status === 'paused'
                               ? 'var(--warning)'
                               : 'var(--accent)',
                         }}
                       />
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)] font-mono-tabular">
-                      <span className="capitalize text-[var(--text-secondary)]">{item.status}</span>
+                      <span className="capitalize text-[var(--text-secondary)]">{t.status}</span>
                       <span aria-hidden="true">·</span>
-                      <span>{getProtocolLabel(item.protocol)}</span>
+                      <span>{formatBytes(t.downloadedBytes)} / {t.totalBytes > 0 ? formatBytes(t.totalBytes) : 'Metadata…'}</span>
                       <span aria-hidden="true">·</span>
-                      <span>{formatBytes(item.downloadedBytes)} / {item.totalBytes > 0 ? formatBytes(item.totalBytes) : '—'}</span>
+                      <span>↓ {formatSpeed(t.downSpeedBps)} · ↑ {formatSpeed(t.upSpeedBps)}</span>
                       <span aria-hidden="true">·</span>
-                      <span>{isActive ? formatSpeed(item.speedBps) : formatEta(item.etaSeconds)}</span>
-                      {item.activeConnections > 0 && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{item.activeConnections}/{item.connections} conns</span>
-                        </>
-                      )}
+                      <span>{t.seeds}S / {t.peers}P · Ratio {formatRatio(t.uploadedBytes, t.downloadedBytes)}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
-                    {isActive ? (
+                    {isPaused ? (
                       <button
                         type="button"
-                        onClick={() => void onPauseDownload(item.id)}
-                        aria-label={`Pause ${item.filename}`}
-                        className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
-                      >
-                        <Pause className="w-3.5 h-3.5" />
-                      </button>
-                    ) : item.status === 'paused' || item.status === 'queued' || item.status === 'failed' ? (
-                      <button
-                        type="button"
-                        onClick={() => void onResumeDownload(item.id)}
-                        aria-label={`Resume ${item.filename}`}
+                        onClick={() => void onResumeTorrent(t.id)}
+                        aria-label={`Resume ${t.name}`}
                         className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
                       >
                         <Play className="w-3.5 h-3.5" />
@@ -559,11 +734,11 @@ export function DashboardView({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => void onRestartDownload(item.id)}
-                        aria-label={`Restart ${item.filename}`}
-                        className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                        onClick={() => void onPauseTorrent(t.id)}
+                        aria-label={`Pause ${t.name}`}
+                        className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--warning)]"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
+                        <Pause className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>

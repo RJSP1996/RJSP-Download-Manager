@@ -5,11 +5,12 @@ import type {
   DownloadCategory,
   DownloadItem,
   FilePriority,
+  HistoryEntry,
   NavSection,
   ScheduleRule,
   TorrentItem,
 } from './shared/types';
-import { detectLinkType, extractFilenameFromUrl, validateDownloadUrl } from './shared/utils';
+import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
 import {
   desktopNotify,
@@ -39,6 +40,9 @@ const SettingsView = lazy(() => import('./components/SettingsView').then((m) => 
 const AddDownloadModal = lazy(() =>
   import('./components/AddDownloadModal').then((m) => ({ default: m.AddDownloadModal })),
 );
+const FilePreviewModal = lazy(() =>
+  import('./components/FilePreviewModal').then((m) => ({ default: m.FilePreviewModal })),
+);
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -60,6 +64,8 @@ export default function App() {
   const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDownloadId, setSelectedDownloadId] = useState<string | null>(null);
+  const [selectedTorrentId, setSelectedTorrentId] = useState<string | null>(null);
+  const [previewDownloadId, setPreviewDownloadId] = useState<string | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [modalInitialUrl, setModalInitialUrl] = useState<string | undefined>(undefined);
   const [clipboardOffer, setClipboardOffer] = useState<{ url: string; label: string } | null>(null);
@@ -85,6 +91,7 @@ export default function App() {
   const completedIdsRef = useRef<Set<string>>(new Set());
   const firstSnapshotRef = useRef(true);
   const seenClipboardRef = useRef<Set<string>>(new Set());
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const notify = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -94,13 +101,25 @@ export default function App() {
     }, 4000);
   }, []);
 
+  const handleCopyText = useCallback(
+    async (text: string, label = 'text') => {
+      try {
+        await navigator.clipboard.writeText(text);
+        notify(`Copied ${label} to clipboard.`, 'success');
+      } catch {
+        notify('Could not write to clipboard.', 'error');
+      }
+    },
+    [notify],
+  );
+
   const refreshSnapshot = useCallback(async () => {
     try {
       const next = await api.getSnapshot();
       setSnapshot(next);
       setLoadError(null);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to Vektor engine.');
+      setLoadError(err instanceof Error ? err.message : 'Unable to connect to RJSP Download Manager engine.');
     }
   }, []);
 
@@ -221,19 +240,43 @@ export default function App() {
 
   // Global keyboard shortcuts
   useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && key === 'n') {
         e.preventDefault();
         setModalInitialUrl(undefined);
         setAddModalOpen(true);
+      } else if ((mod && key === 'k') || (e.key === '/' && !mod && !e.altKey && !isEditableTarget(e.target))) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (mod && e.key === ',') {
+        e.preventDefault();
+        setCategoryFilter(null);
+        setActiveNav('settings');
       } else if (e.key === 'Escape') {
-        setAddModalOpen(false);
-        setSelectedDownloadId(null);
+        if (previewDownloadId) {
+          setPreviewDownloadId(null);
+        } else if (addModalOpen) {
+          setAddModalOpen(false);
+        } else if (selectedDownloadId) {
+          setSelectedDownloadId(null);
+        } else if (document.activeElement === searchInputRef.current) {
+          searchInputRef.current?.blur();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [previewDownloadId, addModalOpen, selectedDownloadId]);
 
   // Windows taskbar progress bar synchronization
   useEffect(() => {
@@ -369,6 +412,26 @@ export default function App() {
     });
   };
 
+  const handleDeleteHistoryEntry = async (id: string) => {
+    await api.deleteHistoryEntry(id);
+    notify('Removed history entry.', 'info');
+  };
+
+  const handleRedownloadHistory = async (entry: HistoryEntry) => {
+    if (entry.engine === 'torrent') {
+      const uri = entry.urlOrHash.toLowerCase().startsWith('magnet:')
+        ? entry.urlOrHash
+        : buildMagnetUri(entry.urlOrHash, entry.name, []);
+      await api.addMagnet(uri);
+      notify(`Added torrent: ${entry.name}`, 'success');
+      setActiveNav('torrents');
+    } else {
+      const added = await api.addDownload({ url: entry.urlOrHash, filename: entry.name });
+      notify(`Re-downloading: ${added.filename}`, 'success');
+      setActiveNav('downloading');
+    }
+  };
+
   const handleRevealFolder = async (item: DownloadItem) => {
     const res = await desktopShowInFolder(`${item.destinationDir}/${item.filename}`);
     if (!res.ok) notify(res.error ?? 'Folder reveal is available in the Windows desktop build.', 'info');
@@ -408,12 +471,17 @@ export default function App() {
     [snapshot?.downloads, selectedDownloadId],
   );
 
+  const previewDownload = useMemo(
+    () => snapshot?.downloads.find((d) => d.id === previewDownloadId) ?? null,
+    [snapshot?.downloads, previewDownloadId],
+  );
+
   // Loading & Error Shell
   if (!snapshot) {
     return (
       <div className="h-screen w-screen bg-[var(--bg-main)] text-[var(--text-main)] flex flex-col items-center justify-center gap-3 p-6 text-center">
-        <img src="/app-icon.png" alt="Vektor" className="w-12 h-12 rounded-xl" />
-        <h1 className="text-sm font-semibold">Vektor Download Manager</h1>
+        <img src="/app-icon.png" alt="RJSP Download Manager" className="w-12 h-12 rounded-xl" />
+        <h1 className="text-sm font-semibold">RJSP Download Manager</h1>
         {loadError ? (
           <div className="space-y-2 max-w-sm">
             <p className="text-xs text-[var(--error)]">{loadError}</p>
@@ -469,6 +537,8 @@ export default function App() {
             onPauseDownload={(id) => api.pauseDownload(id).then(() => {})}
             onResumeDownload={(id) => api.resumeDownload(id).then(() => {})}
             onRestartDownload={(id) => api.restartDownload(id).then(() => {})}
+            onPauseTorrent={(id) => api.pauseTorrent(id).then(() => {})}
+            onResumeTorrent={(id) => api.resumeTorrent(id).then(() => {})}
             onPauseAll={() => api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
             onResumeAll={() => api.resumeAll().then(() => notify('Resumed queued & paused transfers.', 'info'))}
             onNavigate={(sec) => {
@@ -476,6 +546,10 @@ export default function App() {
               setActiveNav(sec);
             }}
             onSelectDownload={(item) => setSelectedDownloadId(item.id)}
+            onSelectTorrent={(torrent) => {
+              setSelectedTorrentId(torrent.id);
+              setActiveNav('torrents');
+            }}
           />
         );
 
@@ -503,6 +577,8 @@ export default function App() {
             }
             onReorderQueue={(id, dir) => api.reorderDownload(id, dir).then(() => {})}
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
           />
         );
 
@@ -524,6 +600,8 @@ export default function App() {
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
           />
         );
 
@@ -545,6 +623,8 @@ export default function App() {
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
           />
         );
 
@@ -566,6 +646,8 @@ export default function App() {
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
           />
         );
 
@@ -587,6 +669,8 @@ export default function App() {
             onRemoveRequest={handleRemoveDownloadRequest}
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
           />
         );
 
@@ -613,6 +697,8 @@ export default function App() {
             onBulkAction={(ids, action) => api.bulkDownloads(ids, action).then(() => {})}
             onReorderQueue={(id, dir) => api.reorderDownload(id, dir).then(() => {})}
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
           />
         );
 
@@ -638,6 +724,8 @@ export default function App() {
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
             onAddTracker={(id, url) => api.addTorrentTracker(id, url).then(() => notify('Tracker added.', 'success'))}
             onRemove={handleRemoveTorrentRequest}
+            initialSelectedId={selectedTorrentId}
+            onCopy={handleCopyText}
           />
         );
 
@@ -663,6 +751,7 @@ export default function App() {
             onSetFilePriority={(id, fileIndex, p: FilePriority) => api.setTorrentFilePriority(id, fileIndex, p).then(() => {})}
             onAddTracker={(id, url) => api.addTorrentTracker(id, url).then(() => {})}
             onRemove={handleRemoveTorrentRequest}
+            onCopy={handleCopyText}
           />
         );
 
@@ -697,7 +786,15 @@ export default function App() {
         );
 
       case 'history':
-        return <HistoryView entries={filteredHistory} onClearHistory={handleClearHistory} />;
+        return (
+          <HistoryView
+            entries={filteredHistory}
+            onClearHistory={handleClearHistory}
+            onDeleteEntry={handleDeleteHistoryEntry}
+            onRedownload={handleRedownloadHistory}
+            onCopy={handleCopyText}
+          />
+        );
 
       case 'settings':
         return (
@@ -740,6 +837,7 @@ export default function App() {
         appVersion={snapshot.runtime.appVersion}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
+        searchInputRef={searchInputRef}
         totalDownBps={snapshot.stats.totalDownloadBps}
         totalUpBps={snapshot.stats.totalUploadBps}
         speedLimitKbps={snapshot.settings.globalDownloadLimitKbps}
@@ -839,6 +937,16 @@ export default function App() {
               )
             }
             onRevealFolder={handleRevealFolder}
+            onCopy={handleCopyText}
+            onPreview={(item) => setPreviewDownloadId(item.id)}
+          />
+        )}
+
+        {previewDownload && (
+          <FilePreviewModal
+            item={previewDownload}
+            onClose={() => setPreviewDownloadId(null)}
+            onCopy={handleCopyText}
           />
         )}
 

@@ -64,6 +64,7 @@ export function detectLinkType(rawInput: string): LinkType {
     const pathname = parsed.pathname.toLowerCase();
 
     if (protocol === 'ftp:') return 'ftp';
+    if (protocol === 'ftps:') return 'ftps';
     if (protocol === 'http:' || protocol === 'https:') {
       if (pathname.endsWith('.torrent')) return 'torrent';
       return protocol === 'https:' ? 'https' : 'http';
@@ -90,12 +91,12 @@ export function validateDownloadUrl(rawInput: string): { valid: boolean; reason?
     }
     return { valid: true, protocol };
   }
-  if (protocol === 'http' || protocol === 'https' || protocol === 'torrent' || protocol === 'ftp') {
+  if (protocol === 'http' || protocol === 'https' || protocol === 'torrent' || protocol === 'ftp' || protocol === 'ftps') {
     return { valid: true, protocol };
   }
   return {
     valid: false,
-    reason: 'Unsupported link format. Use HTTP, HTTPS, FTP, .torrent URL, or magnet link.',
+    reason: 'Unsupported link format. Use HTTP, HTTPS, FTP, FTPS, .torrent URL, or magnet link.',
     protocol: 'unknown',
   };
 }
@@ -333,6 +334,7 @@ export function getProtocolLabel(protocol: LinkType): string {
     case 'http': return 'HTTP';
     case 'https': return 'HTTPS';
     case 'ftp': return 'FTP';
+    case 'ftps': return 'FTPS';
     case 'magnet': return 'Magnet';
     case 'torrent': return 'Torrent';
     case 'internal-test': return 'Local Test';
@@ -377,7 +379,7 @@ export function extractDownloadLinksFromText(rawText: string, baseUrl?: string):
     if (!rawAttr || rawAttr.startsWith('#') || /^(javascript|mailto|tel|data|blob):/i.test(rawAttr)) {
       continue;
     }
-    if (/^(https?|ftp):\/\//i.test(rawAttr) || /^magnet:\?/i.test(rawAttr)) {
+    if (/^(https?|ftps?):\/\//i.test(rawAttr) || /^magnet:\?/i.test(rawAttr)) {
       candidates.add(rawAttr);
     } else if (baseUrl) {
       try {
@@ -390,7 +392,7 @@ export function extractDownloadLinksFromText(rawText: string, baseUrl?: string):
   }
 
   // 2. Extract standalone URLs & magnet URIs from plain text / lines
-  const urlRegex = /(?:https?:\/\/|ftp:\/\/|vektor-test:\/\/)[^\s"'<>`)\]]+|magnet:\?[^\s"'<>`]+/gi;
+  const urlRegex = /(?:https?:\/\/|ftps?:\/\/|vektor-test:\/\/)[^\s"'<>`)\]]+|magnet:\?[^\s"'<>`]+/gi;
   while ((match = urlRegex.exec(trimmed)) !== null) {
     const cleaned = match[0].replace(/[.,;]+$/, '');
     if (cleaned) candidates.add(cleaned);
@@ -455,7 +457,7 @@ export function parseMirrorUrlsText(raw: string): string[] {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const proto = detectLinkType(trimmed);
-    if ((proto === 'http' || proto === 'https' || proto === 'ftp') && !seen.has(trimmed)) {
+    if ((proto === 'http' || proto === 'https' || proto === 'ftp' || proto === 'ftps') && !seen.has(trimmed)) {
       seen.add(trimmed);
       urls.push(trimmed);
     }
@@ -509,4 +511,84 @@ export function buildSitePresetHeaders(preset: SitePreset): Record<string, strin
   }
   return out;
 }
+
+export type PreviewKind = 'image' | 'video' | 'audio' | 'text' | 'none';
+
+const IMAGE_PREVIEW_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif']);
+const VIDEO_PREVIEW_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
+const AUDIO_PREVIEW_EXTS = new Set(['mp3', 'wav', 'ogg', 'opus', 'flac', 'm4a', 'aac']);
+const TEXT_PREVIEW_EXTS = new Set([
+  'txt', 'log', 'json', 'csv', 'md', 'xml', 'yaml', 'yml', 'ini', 'conf', 'cfg',
+  'ts', 'tsx', 'js', 'jsx', 'css', 'html', 'htm', 'py', 'sh', 'bat', 'ps1', 'sql', 'env',
+]);
+
+export function getPreviewKind(filename: string, mimeType?: string | null): PreviewKind {
+  const ext = filename.toLowerCase().trim().split('.').pop() ?? '';
+  if (IMAGE_PREVIEW_EXTS.has(ext)) return 'image';
+  if (VIDEO_PREVIEW_EXTS.has(ext)) return 'video';
+  if (AUDIO_PREVIEW_EXTS.has(ext)) return 'audio';
+  if (TEXT_PREVIEW_EXTS.has(ext)) return 'text';
+
+  const mime = (mimeType ?? '').toLowerCase();
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('text/') || mime.includes('json') || mime.includes('xml')) return 'text';
+  return 'none';
+}
+
+export interface PieceBucket {
+  index: number;
+  startPiece: number;
+  endPiece: number;
+  totalPieces: number;
+  havePieces: number;
+  ratio: number;
+}
+
+export function computePieceBuckets(
+  piecesHex: string,
+  pieceCount: number,
+  maxBuckets = 240,
+): { buckets: PieceBucket[]; verifiedCount: number } {
+  if (!Number.isFinite(pieceCount) || pieceCount <= 0) {
+    return { buckets: [], verifiedCount: 0 };
+  }
+
+  const isPieceHave = (pieceIndex: number): boolean => {
+    const byteIndex = Math.floor(pieceIndex / 8);
+    if (piecesHex.length < (byteIndex + 1) * 2) return false;
+    const byteVal = parseInt(piecesHex.slice(byteIndex * 2, byteIndex * 2 + 2), 16);
+    if (Number.isNaN(byteVal)) return false;
+    return (byteVal & (1 << (7 - (pieceIndex % 8)))) !== 0;
+  };
+
+  let verifiedCount = 0;
+  const bucketCount = Math.min(pieceCount, Math.max(1, maxBuckets));
+  const buckets: PieceBucket[] = [];
+
+  for (let b = 0; b < bucketCount; b++) {
+    const startPiece = Math.floor((b * pieceCount) / bucketCount);
+    const endPiece = Math.max(startPiece, Math.floor(((b + 1) * pieceCount) / bucketCount) - 1);
+    let havePieces = 0;
+    const totalPieces = endPiece - startPiece + 1;
+    for (let p = startPiece; p <= endPiece; p++) {
+      if (isPieceHave(p)) {
+        havePieces++;
+        verifiedCount++;
+      }
+    }
+    buckets.push({
+      index: b,
+      startPiece,
+      endPiece,
+      totalPieces,
+      havePieces,
+      ratio: totalPieces > 0 ? havePieces / totalPieces : 0,
+    });
+  }
+
+  return { buckets, verifiedCount };
+}
+
 

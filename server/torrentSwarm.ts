@@ -3,13 +3,26 @@ import dgram from 'node:dgram';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { bencode, decodeBencode, decodeBencodeWithOffset, parseCompactPeers, parseCompactPeers6, parseInfoDict } from '../src/shared/bencode';
+import {
+  bencode,
+  decodeBencode,
+  decodeBencodeWithOffset,
+  parseCompactPeers,
+  parseCompactPeers6,
+  parseInfoDict,
+} from '../src/shared/bencode';
 import type { FilePriority, SpeedSample, TorrentFileItem, TorrentPeer } from '../src/shared/types';
 import { computeEtaSeconds, sanitizeFilename } from '../src/shared/utils';
 
 const BLOCK_SIZE = 16384;
 const METADATA_PIECE_SIZE = 16384;
 const BT_PROTOCOL = 'BitTorrent protocol';
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 5500;
+const IDLE_PEER_TIMEOUT_MS = 90000;
+const KEEPALIVE_INTERVAL_MS = 45000;
+const IN_FLIGHT_TIMEOUT_MS = 10000;
+const STALE_PIECE_BUFFER_MS = 45000;
+const METADATA_REQ_TIMEOUT_MS = 5000;
 
 export interface DiscoveredPeer {
   address: string;
@@ -137,11 +150,25 @@ function decodePeerClientName(peerId: Buffer): string {
   return s.slice(0, 8).replace(/[^\x20-\x7e]/g, '.') || 'BitTorrent Peer';
 }
 
+function priorityToRank(priority: FilePriority): number {
+  switch (priority) {
+    case 'skip':
+      return 0;
+    case 'low':
+      return 1;
+    case 'normal':
+      return 2;
+    case 'high':
+      return 3;
+  }
+}
+
 interface ActivePeerConn {
   key: string;
   address: string;
   port: number;
   socket: net.Socket;
+  connectTimer: NodeJS.Timeout | null;
   handshakeDone: boolean;
   remoteExtSupported: boolean;
   remoteUtMetadataId: number | null;
@@ -154,13 +181,21 @@ interface ActivePeerConn {
   amInterested: boolean;
   remoteInterested: boolean;
   bitfield: Uint8Array;
-  inFlight: Set<string>; // `${pieceIndex}:${blockOffset}`
+  haveCount: number;
+  inFlight: Map<string, number>; // `${pieceIndex}:${blockOffset}` -> requestedAt
   downBytesTick: number;
   upBytesTick: number;
   downSpeedBps: number;
   upSpeedBps: number;
+  lastTxAt: number;
   rxBuffer: Buffer;
   outgoing: boolean;
+}
+
+interface PeerDialStat {
+  failCount: number;
+  lastTryAt: number;
+  nextRetryAt: number;
 }
 
 interface FileSpan {
@@ -186,6 +221,8 @@ export interface SwarmSessionCallbacks {
     pieceCount: number;
     piecesHex: string;
     files: Array<{ fileIndex: number; path: string; sizeBytes: number }>;
+    infoBytes: Buffer;
+    piecesRaw: Buffer;
   }) => void;
   onProgress: (patch: {
     downloadedBytes: number;
@@ -203,6 +240,7 @@ export interface SwarmSessionCallbacks {
   }) => void;
   onPeersDiscovered: (peers: DiscoveredPeer[]) => void;
   onCompletedHistory: () => void;
+  onSaveHavePieces?: (havePieces: Buffer) => void;
 }
 
 export class TorrentSwarmSession {
@@ -225,17 +263,27 @@ export class TorrentSwarmSession {
 
   private fileSpans: FileSpan[] = [];
   private havePieces: Uint8Array = new Uint8Array(0);
-  private pieceBuffers = new Map<number, { buf: Buffer; receivedBlocks: Set<number>; totalBlocks: number; lastActivity: number }>();
+  private piecePriorities: Uint8Array = new Uint8Array(0);
+  private pieceAvailability: Uint16Array = new Uint16Array(0);
+  private ensuredDirs = new Set<string>();
+  private pieceBuffers = new Map<
+    number,
+    { buf: Buffer; receivedBlocks: Set<number>; totalBlocks: number; lastActivity: number }
+  >();
+  private globalBlockRequested = new Map<string, number>();
 
   // Magnet metadata assembly
   private metadataPieces = new Map<number, Buffer>();
   private expectedMetadataSize = 0;
-  private requestedMetadataPieces = new Set<number>();
+  private requestedMetadataAt = new Map<number, number>();
 
   private knownPeers = new Map<string, DiscoveredPeer>();
-  private triedAt = new Map<string, number>();
+  private peerStats = new Map<string, PeerDialStat>();
   private activePeers = new Map<string, ActivePeerConn>();
   private speedHistory: SpeedSample[] = [];
+  private currentDownBps = 0;
+  private currentUpBps = 0;
+  private dialScheduled = false;
   private tickTimer: NodeJS.Timeout | null = null;
   private stopped = false;
   private callbacks: SwarmSessionCallbacks;
@@ -250,6 +298,7 @@ export class TorrentSwarmSession {
     pieceCount: number;
     piecesRaw?: Buffer;
     infoBytes?: Buffer | null;
+    havePieces?: Uint8Array | Buffer | null;
     files: TorrentFileItem[];
     sequential: boolean;
     ratioLimit: number;
@@ -264,7 +313,7 @@ export class TorrentSwarmSession {
     this.infoHashHex = opts.infoHash.toLowerCase();
     this.infoHashBuf = Buffer.from(this.infoHashHex, 'hex');
     this.peerId = opts.peerId;
-    this.savePath = opts.savePath;
+    this.savePath = path.resolve(opts.savePath);
     this.totalBytes = opts.totalBytes;
     this.pieceLength = opts.pieceLength;
     this.pieceCount = opts.pieceCount;
@@ -284,20 +333,29 @@ export class TorrentSwarmSession {
         for (let i = 0; i < this.pieceCount; i++) {
           this.markHavePiece(i);
         }
+      } else if (opts.havePieces && opts.havePieces.length === this.havePieces.length) {
+        this.havePieces.set(opts.havePieces);
+        this.downloadedBytes = this.recomputeDownloadedBytesFromPieces();
       }
     }
   }
 
   private initPieceStructures(files: TorrentFileItem[]): void {
     this.havePieces = new Uint8Array(Math.ceil(this.pieceCount / 8));
+    this.pieceAvailability = new Uint16Array(this.pieceCount);
     this.fileSpans = [];
+    const rootResolved = path.resolve(this.savePath);
     let offset = 0;
     for (const f of files) {
       const safeRelParts = f.path
         .split(/[\\/]+/)
-        .filter(Boolean)
+        .filter((part) => part && part !== '.' && part !== '..')
         .map((part) => sanitizeFilename(part));
-      const diskPath = path.join(this.savePath, ...safeRelParts);
+      const candidate = path.resolve(rootResolved, ...(safeRelParts.length > 0 ? safeRelParts : [`file_${f.fileIndex}`]));
+      const diskPath =
+        candidate === rootResolved || candidate.startsWith(rootResolved + path.sep)
+          ? candidate
+          : path.join(rootResolved, sanitizeFilename(`file_${f.fileIndex}`));
       this.fileSpans.push({
         fileIndex: f.fileIndex,
         diskPath,
@@ -307,12 +365,87 @@ export class TorrentSwarmSession {
       });
       offset += f.sizeBytes;
     }
+    this.rebuildPiecePriorities();
+    this.rebuildPieceAvailability();
+  }
+
+  private rebuildPiecePriorities(): void {
+    this.piecePriorities = new Uint8Array(this.pieceCount);
+    if (this.pieceCount === 0) return;
+    if (this.fileSpans.length === 0 || this.pieceLength <= 0) {
+      this.piecePriorities.fill(2); // normal
+      return;
+    }
+    this.piecePriorities.fill(0); // skip by default unless overlapped by non-skip file
+    for (const f of this.fileSpans) {
+      const r = priorityToRank(f.priority);
+      if (r <= 0 || f.offsetEnd <= f.offsetStart) continue;
+      const firstPiece = Math.max(0, Math.floor(f.offsetStart / this.pieceLength));
+      const lastPiece = Math.min(this.pieceCount - 1, Math.floor((f.offsetEnd - 1) / this.pieceLength));
+      for (let p = firstPiece; p <= lastPiece; p++) {
+        if (r > this.piecePriorities[p]) {
+          this.piecePriorities[p] = r;
+        }
+      }
+    }
+  }
+
+  private rebuildPieceAvailability(): void {
+    if (this.pieceCount === 0) {
+      this.pieceAvailability = new Uint16Array(0);
+      return;
+    }
+    this.pieceAvailability = new Uint16Array(this.pieceCount);
+    for (const conn of this.activePeers.values()) {
+      let count = 0;
+      if (conn.handshakeDone) {
+        for (let i = 0; i < this.pieceCount; i++) {
+          if (this.peerHasPiece(conn, i)) {
+            count++;
+            this.pieceAvailability[i]++;
+          }
+        }
+      }
+      conn.haveCount = count;
+    }
+  }
+
+  private recomputeDownloadedBytesFromPieces(): number {
+    if (this.pieceCount === 0 || this.pieceLength <= 0) return 0;
+    let total = 0;
+    for (let i = 0; i < this.pieceCount; i++) {
+      if (!this.weHavePiece(i)) continue;
+      const pBytes = i === this.pieceCount - 1 ? Math.max(0, this.totalBytes - i * this.pieceLength) : this.pieceLength;
+      total += pBytes;
+    }
+    return Math.min(this.totalBytes, total);
+  }
+
+  getHavePiecesBuffer(): Buffer {
+    return Buffer.from(this.havePieces);
+  }
+
+  getHandshakedPeerCount(): number {
+    let count = 0;
+    for (const p of this.activePeers.values()) {
+      if (p.handshakeDone) count++;
+    }
+    return count;
+  }
+
+  getDownSpeedBps(): number {
+    return Math.round(this.currentDownBps);
+  }
+
+  getUpSpeedBps(): number {
+    return Math.round(this.currentUpBps);
   }
 
   start(): void {
     if (this.tickTimer) return;
     this.stopped = false;
     this.tickTimer = setInterval(() => this.onTick(), 1000);
+    this.scheduleDialPeers();
   }
 
   stop(): void {
@@ -321,10 +454,25 @@ export class TorrentSwarmSession {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    if (this.havePieces.length > 0 && this.callbacks.onSaveHavePieces) {
+      try {
+        this.callbacks.onSaveHavePieces(this.getHavePiecesBuffer());
+      } catch {
+        // ignore save error on shutdown
+      }
+    }
     for (const peer of this.activePeers.values()) {
+      if (peer.connectTimer) {
+        clearTimeout(peer.connectTimer);
+        peer.connectTimer = null;
+      }
       peer.socket.destroy();
     }
     this.activePeers.clear();
+    this.pieceBuffers.clear();
+    this.globalBlockRequested.clear();
+    this.currentDownBps = 0;
+    this.currentUpBps = 0;
   }
 
   setSequential(seq: boolean): void {
@@ -338,18 +486,41 @@ export class TorrentSwarmSession {
 
   setFilePriority(fileIndex: number, priority: FilePriority): void {
     const span = this.fileSpans.find((f) => f.fileIndex === fileIndex);
-    if (span) span.priority = priority;
+    if (span) {
+      span.priority = priority;
+      this.rebuildPiecePriorities();
+      for (const peer of this.activePeers.values()) {
+        if (peer.handshakeDone) {
+          this.evaluateInterest(peer);
+        }
+      }
+    }
   }
 
   addPeers(peers: DiscoveredPeer[]): void {
+    let addedNew = false;
     for (const p of peers) {
       if (!p.address || !p.port || p.port <= 0 || p.port > 65535) continue;
+      if (net.isIP(p.address) === 0) continue;
       const key = `${p.address}:${p.port}`;
       if (!this.knownPeers.has(key)) {
         this.knownPeers.set(key, p);
+        addedNew = true;
+        if (this.knownPeers.size > 1500) {
+          // Prune oldest non-active entry to bound memory
+          for (const oldKey of this.knownPeers.keys()) {
+            if (!this.activePeers.has(oldKey)) {
+              this.knownPeers.delete(oldKey);
+              this.peerStats.delete(oldKey);
+              break;
+            }
+          }
+        }
       }
     }
-    this.dialPeers();
+    if (addedNew || this.activePeers.size === 0) {
+      this.scheduleDialPeers();
+    }
   }
 
   attachIncomingSocket(socket: net.Socket, initialBuffer: Buffer, remotePeerId: Buffer, remoteExt: boolean): void {
@@ -371,30 +542,31 @@ export class TorrentSwarmSession {
     conn.client = decodePeerClientName(remotePeerId);
     conn.remoteExtSupported = remoteExt;
     conn.rxBuffer = initialBuffer;
+    socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30000);
+    socket.setTimeout(IDLE_PEER_TIMEOUT_MS);
 
     this.activePeers.set(key, conn);
     this.sendHandshake(conn);
     if (this.pieceCount > 0) this.sendBitfield(conn);
     if (remoteExt) this.sendExtendedHandshake(conn);
-    this.processPeerBuffer(conn);
+    if (conn.rxBuffer.length > 0) {
+      this.processPeerBuffer(conn);
+    }
   }
 
   getPeerList(): TorrentPeer[] {
     const list: TorrentPeer[] = [];
     for (const p of this.activePeers.values()) {
-      let haveCount = 0;
-      if (this.pieceCount > 0) {
-        for (let i = 0; i < this.pieceCount; i++) {
-          if (this.peerHasPiece(p, i)) haveCount++;
-        }
-      }
-      const progress = this.pieceCount > 0 ? Math.round((haveCount / this.pieceCount) * 1000) / 10 : 0;
+      const progress = this.pieceCount > 0 ? Math.min(100, Math.round((p.haveCount / this.pieceCount) * 1000) / 10) : 0;
       const flags = [
         p.chokedByRemote ? 'c' : 'U',
         p.amInterested ? 'I' : '',
         p.remoteInterested ? 'i' : '',
         p.outgoing ? 'Out' : 'In',
-      ].filter(Boolean).join(' ');
+      ]
+        .filter(Boolean)
+        .join(' ');
 
       list.push({
         address: p.address,
@@ -406,6 +578,7 @@ export class TorrentSwarmSession {
         flags,
       });
     }
+    list.sort((a, b) => b.downSpeedBps - a.downSpeedBps || b.progress - a.progress);
     return list;
   }
 
@@ -413,32 +586,78 @@ export class TorrentSwarmSession {
     return this.speedHistory;
   }
 
-  private dialPeers(): void {
-    if (this.stopped) return;
-    const settings = this.callbacks.getSettings();
-    const maxConn = settings.lowResourceMode
-      ? Math.min(16, settings.maxGlobalConnections)
-      : Math.min(40, settings.maxGlobalConnections);
+  private scheduleDialPeers(): void {
+    if (this.stopped || this.dialScheduled) return;
+    this.dialScheduled = true;
+    queueMicrotask(() => {
+      this.dialScheduled = false;
+      this.dialPeers();
+    });
+  }
 
-    if (this.activePeers.size >= maxConn) return;
+  private dialPeers(): void {
+    if (this.stopped || this.knownPeers.size === 0) return;
+    const settings = this.callbacks.getSettings();
+    const maxEstablished = settings.lowResourceMode
+      ? Math.min(20, settings.maxGlobalConnections)
+      : Math.min(50, settings.maxGlobalConnections);
+    const maxConnecting = settings.lowResourceMode ? 12 : 20;
+
+    let establishedCount = 0;
+    let connectingCount = 0;
+    for (const p of this.activePeers.values()) {
+      if (p.handshakeDone) establishedCount++;
+      else connectingCount++;
+    }
+
+    if (establishedCount >= maxEstablished || connectingCount >= maxConnecting) return;
 
     const now = Date.now();
-    for (const [key, peer] of this.knownPeers.entries()) {
-      if (this.activePeers.size >= maxConn) break;
-      if (this.activePeers.has(key)) continue;
-      const lastTry = this.triedAt.get(key) ?? 0;
-      if (now - lastTry < 30000) continue;
+    const candidates: Array<{ key: string; peer: DiscoveredPeer; failCount: number; lastTryAt: number }> = [];
 
-      this.triedAt.set(key, now);
-      this.connectToPeer(peer);
+    for (const [key, peer] of this.knownPeers.entries()) {
+      if (this.activePeers.has(key)) continue;
+      const stat = this.peerStats.get(key);
+      if (stat && now < stat.nextRetryAt) continue;
+      candidates.push({
+        key,
+        peer,
+        failCount: stat?.failCount ?? 0,
+        lastTryAt: stat?.lastTryAt ?? 0,
+      });
+    }
+
+    if (candidates.length === 0) return;
+
+    // Dial never-tried peers first, then fewest failures & oldest attempt
+    candidates.sort((a, b) => a.failCount - b.failCount || a.lastTryAt - b.lastTryAt);
+
+    for (const c of candidates) {
+      if (establishedCount >= maxEstablished || connectingCount >= maxConnecting) break;
+      const prev = this.peerStats.get(c.key);
+      this.peerStats.set(c.key, {
+        failCount: prev?.failCount ?? 0,
+        lastTryAt: now,
+        nextRetryAt: now + 15000,
+      });
+      connectingCount++;
+      this.connectToPeer(c.peer);
     }
   }
 
   private connectToPeer(peer: DiscoveredPeer): void {
     const key = `${peer.address}:${peer.port}`;
     const socket = net.connect({ host: peer.address, port: peer.port });
-    socket.setTimeout(15000);
+    socket.setTimeout(CONNECT_HANDSHAKE_TIMEOUT_MS);
     const conn = this.createPeerConn(socket, peer.address, peer.port, true);
+
+    conn.connectTimer = setTimeout(() => {
+      conn.connectTimer = null;
+      if (!conn.handshakeDone && !socket.destroyed) {
+        socket.destroy();
+      }
+    }, CONNECT_HANDSHAKE_TIMEOUT_MS);
+
     this.activePeers.set(key, conn);
 
     socket.once('connect', () => {
@@ -446,6 +665,9 @@ export class TorrentSwarmSession {
         socket.destroy();
         return;
       }
+      conn.client = 'Handshaking…';
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 30000);
       this.sendHandshake(conn);
     });
   }
@@ -457,40 +679,84 @@ export class TorrentSwarmSession {
       address,
       port,
       socket,
+      connectTimer: null,
       handshakeDone: false,
       remoteExtSupported: false,
       remoteUtMetadataId: null,
       remoteUtPexId: null,
       metadataSize: 0,
       peerId: null,
-      client: 'Connecting…',
+      client: outgoing ? 'Connecting…' : 'Incoming…',
       chokedByRemote: true,
       amChokingRemote: true,
       amInterested: false,
       remoteInterested: false,
       bitfield: new Uint8Array(Math.max(1, Math.ceil(Math.max(1, this.pieceCount) / 8))),
-      inFlight: new Set(),
+      haveCount: 0,
+      inFlight: new Map(),
       downBytesTick: 0,
       upBytesTick: 0,
       downSpeedBps: 0,
       upSpeedBps: 0,
+      lastTxAt: Date.now(),
       rxBuffer: Buffer.alloc(0),
       outgoing,
     };
 
+    const cleanup = () => {
+      if (conn.connectTimer) {
+        clearTimeout(conn.connectTimer);
+        conn.connectTimer = null;
+      }
+      if (!this.activePeers.delete(key)) return;
+
+      for (const reqKey of conn.inFlight.keys()) {
+        this.globalBlockRequested.delete(reqKey);
+      }
+      conn.inFlight.clear();
+
+      if (conn.handshakeDone && conn.haveCount > 0 && this.pieceCount > 0) {
+        for (let i = 0; i < this.pieceCount; i++) {
+          if (this.peerHasPiece(conn, i) && this.pieceAvailability[i] > 0) {
+            this.pieceAvailability[i]--;
+          }
+        }
+      }
+
+      if (outgoing && !this.stopped) {
+        const now = Date.now();
+        const prev = this.peerStats.get(key);
+        if (!conn.handshakeDone) {
+          const fails = (prev?.failCount ?? 0) + 1;
+          const backoffMs =
+            fails === 1 ? 15000 : fails === 2 ? 45000 : fails === 3 ? 120000 : 300000;
+          this.peerStats.set(key, {
+            failCount: fails,
+            lastTryAt: prev?.lastTryAt ?? now,
+            nextRetryAt: now + backoffMs,
+          });
+        } else {
+          this.peerStats.set(key, {
+            failCount: 0,
+            lastTryAt: prev?.lastTryAt ?? now,
+            nextRetryAt: now + 10000,
+          });
+        }
+        this.scheduleDialPeers();
+      }
+    };
+
     socket.on('data', (chunk: Buffer) => {
       if (this.stopped) return;
-      conn.rxBuffer = Buffer.concat([conn.rxBuffer, chunk]);
+      conn.rxBuffer = conn.rxBuffer.length === 0 ? chunk : Buffer.concat([conn.rxBuffer, chunk]);
       this.processPeerBuffer(conn);
     });
 
-    socket.on('timeout', () => socket.destroy());
-    socket.on('error', () => {
-      this.activePeers.delete(key);
+    socket.on('timeout', () => {
+      if (!socket.destroyed) socket.destroy();
     });
-    socket.on('close', () => {
-      this.activePeers.delete(key);
-    });
+    socket.on('error', cleanup);
+    socket.on('close', cleanup);
 
     return conn;
   }
@@ -499,7 +765,8 @@ export class TorrentSwarmSession {
     const buf = Buffer.alloc(68);
     buf.writeUInt8(19, 0);
     buf.write(BT_PROTOCOL, 1, 'ascii');
-    buf[25] = 0x10; // BEP-10 extension protocol support
+    buf[25] = 0x10; // BEP-10 extension protocol
+    buf[27] = 0x01; // BEP-5 DHT
     this.infoHashBuf.copy(buf, 28);
     this.peerId.copy(buf, 48);
     this.safeWrite(conn, buf);
@@ -507,6 +774,7 @@ export class TorrentSwarmSession {
 
   private safeWrite(conn: ActivePeerConn, buf: Buffer): void {
     if (!conn.socket.destroyed && conn.socket.writable) {
+      conn.lastTxAt = Date.now();
       conn.socket.write(buf);
     }
   }
@@ -530,7 +798,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.7.0',
+      v: 'RJSP Download Manager 1.8.1',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;
@@ -554,6 +822,13 @@ export class TorrentSwarmSession {
         return;
       }
       conn.handshakeDone = true;
+      if (conn.connectTimer) {
+        clearTimeout(conn.connectTimer);
+        conn.connectTimer = null;
+      }
+      conn.socket.setTimeout(IDLE_PEER_TIMEOUT_MS);
+      this.peerStats.set(conn.key, { failCount: 0, lastTryAt: Date.now(), nextRetryAt: Date.now() + 10000 });
+
       conn.remoteExtSupported = (conn.rxBuffer[25] & 0x10) !== 0;
       conn.peerId = Buffer.from(conn.rxBuffer.subarray(48, 68));
       conn.client = decodePeerClientName(conn.peerId);
@@ -585,6 +860,9 @@ export class TorrentSwarmSession {
     switch (msgId) {
       case 0: // choke
         conn.chokedByRemote = true;
+        for (const k of conn.inFlight.keys()) {
+          this.globalBlockRequested.delete(k);
+        }
         conn.inFlight.clear();
         break;
       case 1: // unchoke
@@ -604,13 +882,21 @@ export class TorrentSwarmSession {
       case 4: // have
         if (payload.length >= 4) {
           const pieceIdx = payload.readUInt32BE(0);
-          this.setPeerBit(conn, pieceIdx);
+          if (!this.peerHasPiece(conn, pieceIdx)) {
+            this.setPeerBit(conn, pieceIdx);
+            if (this.pieceCount === 0 || pieceIdx < this.pieceCount) {
+              conn.haveCount++;
+              if (pieceIdx < this.pieceAvailability.length) {
+                this.pieceAvailability[pieceIdx]++;
+              }
+            }
+          }
           this.evaluateInterest(conn);
           this.pumpRequests(conn);
         }
         break;
       case 5: // bitfield
-        conn.bitfield = Uint8Array.from(payload);
+        this.applyPeerBitfield(conn, payload);
         this.evaluateInterest(conn);
         this.pumpRequests(conn);
         break;
@@ -627,8 +913,10 @@ export class TorrentSwarmSession {
           const idx = payload.readUInt32BE(0);
           const begin = payload.readUInt32BE(4);
           const data = payload.subarray(8);
+          const key = `${idx}:${begin}`;
           conn.downBytesTick += data.length;
-          conn.inFlight.delete(`${idx}:${begin}`);
+          conn.inFlight.delete(key);
+          this.globalBlockRequested.delete(key);
           void this.handleIncomingBlock(idx, begin, data).then(() => {
             this.pumpRequests(conn);
           });
@@ -641,6 +929,27 @@ export class TorrentSwarmSession {
         }
         break;
     }
+  }
+
+  private applyPeerBitfield(conn: ActivePeerConn, payload: Buffer): void {
+    if (this.pieceCount > 0 && conn.haveCount > 0) {
+      for (let i = 0; i < this.pieceCount; i++) {
+        if (this.peerHasPiece(conn, i) && this.pieceAvailability[i] > 0) {
+          this.pieceAvailability[i]--;
+        }
+      }
+    }
+    conn.bitfield = Uint8Array.from(payload);
+    let count = 0;
+    if (this.pieceCount > 0) {
+      for (let i = 0; i < this.pieceCount; i++) {
+        if (this.peerHasPiece(conn, i)) {
+          count++;
+          this.pieceAvailability[i]++;
+        }
+      }
+    }
+    conn.haveCount = count;
   }
 
   private handleExtendedMessage(conn: ActivePeerConn, extId: number, payload: Buffer): void {
@@ -665,13 +974,13 @@ export class TorrentSwarmSession {
         }
         const clientName = val.get('v');
         if (clientName instanceof Uint8Array) {
-          conn.client = new TextDecoder().decode(clientName).slice(0, 48);
+          const decodedClient = new TextDecoder().decode(clientName).slice(0, 48).trim();
+          if (decodedClient) conn.client = decodedClient;
         }
         return;
       }
 
-      if (extId === 1 && conn.remoteUtMetadataId !== null) {
-        // ut_metadata message
+      if (extId === 1) {
         const { value, nextOffset } = decodeBencodeWithOffset(payload);
         if (!(value instanceof Map)) return;
         const msgType = value.get('msg_type');
@@ -679,13 +988,15 @@ export class TorrentSwarmSession {
         if (typeof msgType !== 'number' || typeof piece !== 'number') return;
 
         if (msgType === 1 && !this.infoBytes) {
-          // Metadata piece data
           const data = payload.subarray(nextOffset);
+          this.requestedMetadataAt.delete(piece);
           this.metadataPieces.set(piece, Buffer.from(data));
           this.tryFinalizeMetadata();
           if (!this.infoBytes) this.requestMetadataPieces(conn);
-        } else if (msgType === 0 && this.infoBytes) {
-          // Peer requesting metadata piece from us
+        } else if (msgType === 2 && !this.infoBytes) {
+          // Peer rejected metadata piece request; allow another peer to serve it immediately
+          this.requestedMetadataAt.delete(piece);
+        } else if (msgType === 0 && this.infoBytes && conn.remoteUtMetadataId !== null) {
           const start = piece * METADATA_PIECE_SIZE;
           if (start < this.infoBytes.length) {
             const slice = this.infoBytes.subarray(start, start + METADATA_PIECE_SIZE);
@@ -716,9 +1027,12 @@ export class TorrentSwarmSession {
   private requestMetadataPieces(conn: ActivePeerConn): void {
     if (!conn.remoteUtMetadataId || this.expectedMetadataSize <= 0 || this.infoBytes) return;
     const totalPieces = Math.ceil(this.expectedMetadataSize / METADATA_PIECE_SIZE);
+    const now = Date.now();
     for (let i = 0; i < totalPieces; i++) {
-      if (this.metadataPieces.has(i) || this.requestedMetadataPieces.has(i)) continue;
-      this.requestedMetadataPieces.add(i);
+      if (this.metadataPieces.has(i)) continue;
+      const reqAt = this.requestedMetadataAt.get(i);
+      if (reqAt !== undefined && now - reqAt < METADATA_REQ_TIMEOUT_MS) continue;
+      this.requestedMetadataAt.set(i, now);
       const req = bencode({ msg_type: 0, piece: i });
       const out = Buffer.concat([Buffer.from([conn.remoteUtMetadataId]), Buffer.from(req)]);
       this.sendMessage(conn, 20, out);
@@ -740,7 +1054,7 @@ export class TorrentSwarmSession {
     const digest = crypto.createHash('sha1').update(rawInfo).digest('hex').toLowerCase();
     if (digest !== this.infoHashHex) {
       this.metadataPieces.clear();
-      this.requestedMetadataPieces.clear();
+      this.requestedMetadataAt.clear();
       return;
     }
 
@@ -776,6 +1090,8 @@ export class TorrentSwarmSession {
       pieceCount: parsed.pieceCount,
       piecesHex: bitfieldHex,
       files,
+      infoBytes: Buffer.from(rawInfo),
+      piecesRaw: Buffer.from(this.piecesRaw),
     });
 
     for (const peer of this.activePeers.values()) {
@@ -813,24 +1129,11 @@ export class TorrentSwarmSession {
     }
   }
 
-  private getPiecePriority(pieceIdx: number): 'skip' | 'low' | 'normal' | 'high' {
-    if (this.fileSpans.length === 0 || this.pieceLength <= 0) return 'normal';
-    const pStart = pieceIdx * this.pieceLength;
-    const pEnd = Math.min(this.totalBytes, pStart + this.pieceLength);
-    let best: 'skip' | 'low' | 'normal' | 'high' = 'skip';
-    const rank = { skip: 0, low: 1, normal: 2, high: 3 };
-    for (const f of this.fileSpans) {
-      if (f.offsetEnd <= pStart || f.offsetStart >= pEnd) continue;
-      if (rank[f.priority] > rank[best]) best = f.priority;
-    }
-    return best;
-  }
-
   private evaluateInterest(conn: ActivePeerConn): void {
     if (this.pieceCount === 0) return;
     let wantAny = false;
     for (let i = 0; i < this.pieceCount; i++) {
-      if (!this.weHavePiece(i) && this.getPiecePriority(i) !== 'skip' && this.peerHasPiece(conn, i)) {
+      if (!this.weHavePiece(i) && this.piecePriorities[i] > 0 && this.peerHasPiece(conn, i)) {
         wantAny = true;
         break;
       }
@@ -846,32 +1149,40 @@ export class TorrentSwarmSession {
 
   private pickNextBlockForPeer(conn: ActivePeerConn): { pieceIdx: number; begin: number; len: number } | null {
     if (this.pieceCount === 0 || this.pieceLength <= 0) return null;
+    const now = Date.now();
 
-    // 1. Finish already-started piece buffers that this peer has
+    // 1. Finish already-started piece buffers that this peer has (prefer blocks not already requested globally)
+    let fallbackBlock: { pieceIdx: number; begin: number; len: number } | null = null;
     for (const [pieceIdx, state] of this.pieceBuffers.entries()) {
       if (!this.peerHasPiece(conn, pieceIdx) || this.weHavePiece(pieceIdx)) continue;
-      const pieceBytes = pieceIdx === this.pieceCount - 1
-        ? this.totalBytes - pieceIdx * this.pieceLength
-        : this.pieceLength;
+      if (this.piecePriorities[pieceIdx] === 0) continue;
+      const pieceBytes =
+        pieceIdx === this.pieceCount - 1 ? this.totalBytes - pieceIdx * this.pieceLength : this.pieceLength;
       for (let b = 0; b < state.totalBlocks; b++) {
         if (state.receivedBlocks.has(b)) continue;
         const begin = b * BLOCK_SIZE;
         const key = `${pieceIdx}:${begin}`;
         if (conn.inFlight.has(key)) continue;
         const len = Math.min(BLOCK_SIZE, pieceBytes - begin);
-        if (len > 0) return { pieceIdx, begin, len };
+        if (len <= 0) continue;
+        const globalReqAt = this.globalBlockRequested.get(key);
+        if (globalReqAt === undefined || now - globalReqAt > 3500) {
+          return { pieceIdx, begin, len };
+        }
+        if (!fallbackBlock) {
+          fallbackBlock = { pieceIdx, begin, len };
+        }
       }
     }
 
-    // 2. Pick a new piece respecting priority & sequential/rarest-first
-    const tiers: Array<'high' | 'normal' | 'low'> = ['high', 'normal', 'low'];
-    for (const tier of tiers) {
+    // 2. Pick a new piece respecting priority (3=high, 2=normal, 1=low) & sequential/rarest-first
+    for (let targetRank = 3; targetRank >= 1; targetRank--) {
       let chosenPiece = -1;
       let bestAvailability = Infinity;
 
       for (let i = 0; i < this.pieceCount; i++) {
+        if (this.piecePriorities[i] !== targetRank) continue;
         if (this.weHavePiece(i) || this.pieceBuffers.has(i)) continue;
-        if (this.getPiecePriority(i) !== tier) continue;
         if (!this.peerHasPiece(conn, i)) continue;
 
         if (this.sequential) {
@@ -879,10 +1190,7 @@ export class TorrentSwarmSession {
           break;
         }
 
-        let avail = 0;
-        for (const p of this.activePeers.values()) {
-          if (this.peerHasPiece(p, i)) avail++;
-        }
+        const avail = this.pieceAvailability[i];
         if (avail < bestAvailability) {
           bestAvailability = avail;
           chosenPiece = i;
@@ -891,31 +1199,33 @@ export class TorrentSwarmSession {
       }
 
       if (chosenPiece !== -1) {
-        const pieceBytes = chosenPiece === this.pieceCount - 1
-          ? this.totalBytes - chosenPiece * this.pieceLength
-          : this.pieceLength;
+        const pieceBytes =
+          chosenPiece === this.pieceCount - 1 ? this.totalBytes - chosenPiece * this.pieceLength : this.pieceLength;
         const totalBlocks = Math.ceil(pieceBytes / BLOCK_SIZE);
         this.pieceBuffers.set(chosenPiece, {
           buf: Buffer.alloc(pieceBytes),
           receivedBlocks: new Set(),
           totalBlocks,
-          lastActivity: Date.now(),
+          lastActivity: now,
         });
         const len = Math.min(BLOCK_SIZE, pieceBytes);
         return { pieceIdx: chosenPiece, begin: 0, len };
       }
     }
 
-    return null;
+    return fallbackBlock;
   }
 
   private pumpRequests(conn: ActivePeerConn): void {
     if (this.stopped || conn.chokedByRemote || !conn.amInterested || this.pieceCount === 0) return;
-    while (conn.inFlight.size < 8) {
+    const maxPipeline = this.callbacks.getSettings().lowResourceMode ? 12 : 24;
+    const now = Date.now();
+    while (conn.inFlight.size < maxPipeline) {
       const next = this.pickNextBlockForPeer(conn);
       if (!next) break;
       const key = `${next.pieceIdx}:${next.begin}`;
-      conn.inFlight.add(key);
+      conn.inFlight.set(key, now);
+      this.globalBlockRequested.set(key, now);
       const req = Buffer.allocUnsafe(12);
       req.writeUInt32BE(next.pieceIdx, 0);
       req.writeUInt32BE(next.begin, 4);
@@ -950,26 +1260,50 @@ export class TorrentSwarmSession {
     await this.writePieceToDisk(pieceIdx, state.buf);
 
     this.downloadedBytes = Math.min(this.totalBytes, this.downloadedBytes + state.buf.length);
+    if (this.callbacks.onSaveHavePieces) {
+      try {
+        this.callbacks.onSaveHavePieces(this.getHavePiecesBuffer());
+      } catch {
+        // ignore bitfield persist failure
+      }
+    }
 
     // Broadcast HAVE to connected peers
     const havePayload = Buffer.allocUnsafe(4);
     havePayload.writeUInt32BE(pieceIdx, 0);
     for (const peer of this.activePeers.values()) {
-      this.sendMessage(peer, 4, havePayload);
-      this.evaluateInterest(peer);
+      if (peer.handshakeDone) {
+        this.sendMessage(peer, 4, havePayload);
+        this.evaluateInterest(peer);
+      }
     }
 
     // Check full completion
     let allNeededDone = true;
     for (let i = 0; i < this.pieceCount; i++) {
-      if (this.getPiecePriority(i) !== 'skip' && !this.weHavePiece(i)) {
+      if (this.piecePriorities[i] > 0 && !this.weHavePiece(i)) {
         allNeededDone = false;
         break;
       }
     }
     if (allNeededDone && !this.completedAt) {
+      await this.materializeZeroByteFiles();
       this.completedAt = Date.now();
       this.callbacks.onCompletedHistory();
+    }
+  }
+
+  private async materializeZeroByteFiles(): Promise<void> {
+    for (const span of this.fileSpans) {
+      if (span.priority === 'skip' || span.offsetEnd > span.offsetStart) continue;
+      const dir = path.dirname(span.diskPath);
+      if (!this.ensuredDirs.has(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+        this.ensuredDirs.add(dir);
+      }
+      if (!fs.existsSync(span.diskPath)) {
+        await fs.promises.writeFile(span.diskPath, Buffer.alloc(0));
+      }
     }
   }
 
@@ -988,7 +1322,11 @@ export class TorrentSwarmSession {
       const fileOffset = overlapStart - span.offsetStart;
       const bufOffset = overlapStart - pieceGlobalStart;
 
-      fs.mkdirSync(path.dirname(span.diskPath), { recursive: true });
+      const dir = path.dirname(span.diskPath);
+      if (!this.ensuredDirs.has(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+        this.ensuredDirs.add(dir);
+      }
       const exists = fs.existsSync(span.diskPath);
       const fd = await fs.promises.open(span.diskPath, exists ? 'r+' : 'w+');
       try {
@@ -1003,7 +1341,7 @@ export class TorrentSwarmSession {
     if (this.stopped || length <= 0 || length > 32768 || !this.weHavePiece(pieceIdx)) return;
     const upLimitKbps = this.callbacks.getSettings().globalUploadLimitKbps;
     if (upLimitKbps > 0 && conn.upSpeedBps > upLimitKbps * 1024) {
-      return; // Simple upload cap guard
+      return;
     }
 
     const pieceGlobalStart = pieceIdx * this.pieceLength + begin;
@@ -1052,11 +1390,7 @@ export class TorrentSwarmSession {
   private computeFileDownloadedBytes(): Map<number, number> {
     const map = new Map<number, number>();
     for (const span of this.fileSpans) {
-      if (span.offsetEnd <= span.offsetStart) {
-        map.set(span.fileIndex, 0);
-        continue;
-      }
-      if (this.pieceLength <= 0) {
+      if (span.offsetEnd <= span.offsetStart || this.pieceLength <= 0) {
         map.set(span.fileIndex, 0);
         continue;
       }
@@ -1076,6 +1410,27 @@ export class TorrentSwarmSession {
 
   private onTick(): void {
     if (this.stopped) return;
+    const now = Date.now();
+
+    // Expire stalled in-flight requests and metadata requests
+    for (const [key, reqAt] of this.globalBlockRequested.entries()) {
+      if (now - reqAt > IN_FLIGHT_TIMEOUT_MS) {
+        this.globalBlockRequested.delete(key);
+      }
+    }
+    if (!this.infoBytes && this.expectedMetadataSize > 0) {
+      for (const peer of this.activePeers.values()) {
+        if (peer.handshakeDone && peer.remoteUtMetadataId) {
+          this.requestMetadataPieces(peer);
+        }
+      }
+    }
+    for (const [pIdx, state] of this.pieceBuffers.entries()) {
+      if (now - state.lastActivity > STALE_PIECE_BUFFER_MS && state.receivedBlocks.size === 0) {
+        this.pieceBuffers.delete(pIdx);
+      }
+    }
+
     this.dialPeers();
 
     let downBps = 0;
@@ -1084,33 +1439,51 @@ export class TorrentSwarmSession {
     let totalPieceHits = 0;
 
     for (const peer of this.activePeers.values()) {
-      peer.downSpeedBps = peer.downSpeedBps === 0 ? peer.downBytesTick : peer.downSpeedBps * 0.6 + peer.downBytesTick * 0.4;
+      peer.downSpeedBps =
+        peer.downSpeedBps === 0 ? peer.downBytesTick : peer.downSpeedBps * 0.6 + peer.downBytesTick * 0.4;
       peer.upSpeedBps = peer.upSpeedBps === 0 ? peer.upBytesTick : peer.upSpeedBps * 0.6 + peer.upBytesTick * 0.4;
       downBps += peer.downSpeedBps;
       upBps += peer.upSpeedBps;
       peer.downBytesTick = 0;
       peer.upBytesTick = 0;
 
-      if (this.pieceCount > 0) {
-        let count = 0;
-        for (let i = 0; i < this.pieceCount; i++) {
-          if (this.peerHasPiece(peer, i)) count++;
+      // Clear stalled block requests on this peer and pump fresh requests
+      if (peer.inFlight.size > 0) {
+        let expiredAny = false;
+        for (const [reqKey, reqAt] of peer.inFlight.entries()) {
+          if (now - reqAt > IN_FLIGHT_TIMEOUT_MS) {
+            peer.inFlight.delete(reqKey);
+            this.globalBlockRequested.delete(reqKey);
+            expiredAny = true;
+          }
         }
-        totalPieceHits += count;
-        if (count >= this.pieceCount) seedPeers++;
+        if (expiredAny) {
+          this.pumpRequests(peer);
+        }
+      }
+
+      if (peer.handshakeDone && now - peer.lastTxAt > KEEPALIVE_INTERVAL_MS) {
+        this.safeWrite(peer, Buffer.alloc(4)); // BT keepalive
+      }
+
+      if (this.pieceCount > 0 && peer.handshakeDone) {
+        totalPieceHits += peer.haveCount;
+        if (peer.haveCount >= this.pieceCount) seedPeers++;
       }
     }
 
+    this.currentDownBps = downBps;
+    this.currentUpBps = upBps;
+
     this.speedHistory.push({
-      timestamp: Date.now(),
+      timestamp: now,
       downloadBps: Math.round(downBps),
       uploadBps: Math.round(upBps),
     });
     if (this.speedHistory.length > 60) this.speedHistory.shift();
 
-    const availability = this.pieceCount > 0
-      ? Math.round((totalPieceHits / this.pieceCount) * 100) / 100
-      : 0;
+    const availability =
+      this.pieceCount > 0 ? Math.round((totalPieceHits / this.pieceCount) * 100) / 100 : 0;
     const remaining = Math.max(0, this.totalBytes - this.downloadedBytes);
     const eta = this.completedAt ? 0 : computeEtaSeconds(remaining, downBps);
 
@@ -1120,7 +1493,7 @@ export class TorrentSwarmSession {
     // Enforce seeding policy
     if (this.completedAt) {
       const ratio = this.downloadedBytes > 0 ? this.uploadedBytes / this.downloadedBytes : 0;
-      const seededMins = (Date.now() - this.completedAt) / 60000;
+      const seededMins = (now - this.completedAt) / 60000;
       if (
         (this.ratioLimit > 0 && ratio >= this.ratioLimit) ||
         (this.seedTimeLimitMinutes > 0 && seededMins >= this.seedTimeLimitMinutes)

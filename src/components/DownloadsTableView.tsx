@@ -4,8 +4,10 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
+  Eye,
   FolderOpen,
   GripVertical,
   Pause,
@@ -24,6 +26,7 @@ import {
   formatBytes,
   formatEta,
   formatSpeed,
+  getPreviewKind,
   getProtocolLabel,
   sortDownloads,
 } from '../shared/utils';
@@ -45,6 +48,8 @@ interface DownloadsTableViewProps {
   onBulkAction: (ids: string[], action: 'pause' | 'resume' | 'cancel' | 'restart' | 'remove') => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
   onReorderQueue?: (id: string, target: 'up' | 'down' | number) => Promise<void>;
+  onCopy?: (text: string, label: string) => void;
+  onPreview?: (item: DownloadItem) => void;
   defaultQueueOrder?: boolean;
 }
 
@@ -77,6 +82,8 @@ export function DownloadsTableView({
   onBulkAction,
   onRevealFolder,
   onReorderQueue,
+  onCopy,
+  onPreview,
   defaultQueueOrder = false,
 }: DownloadsTableViewProps) {
   const [sortBy, setSortBy] = useState<SortKey>(defaultQueueOrder ? 'queue' : 'date');
@@ -226,6 +233,7 @@ export function DownloadsTableView({
           <option value="all">All Protocols</option>
           <option value="https">HTTPS</option>
           <option value="http">HTTP</option>
+          <option value="ftps">FTPS</option>
           <option value="ftp">FTP</option>
           <option value="internal-test">Local Test</option>
         </select>
@@ -367,7 +375,7 @@ export function DownloadsTableView({
                       Status <ArrowUpDown className="w-3 h-3" />
                     </button>
                   </th>
-                  <th className="px-4 py-2.5 w-40 text-right">Actions</th>
+                  <th className="px-4 py-2.5 w-48 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)] text-xs">
@@ -539,6 +547,17 @@ export function DownloadsTableView({
                             </>
                           ) : item.status === 'completed' ? (
                             <>
+                              {onPreview && getPreviewKind(item.filename, item.mimeType) !== 'none' && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPreview(item)}
+                                  aria-label={`Preview ${item.filename}`}
+                                  title="Preview file"
+                                  className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               <a
                                 href={`/api/downloads/${encodeURIComponent(item.id)}/file`}
                                 download={item.filename}
@@ -590,6 +609,17 @@ export function DownloadsTableView({
                                 <ArrowDown className="w-3 h-3" />
                               </button>
                             </>
+                          )}
+                          {onCopy && (
+                            <button
+                              type="button"
+                              onClick={() => onCopy(item.url, 'source URL')}
+                              aria-label={`Copy URL for ${item.filename}`}
+                              title="Copy source URL"
+                              className="vk-btn w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
                           )}
                           <button
                             type="button"
