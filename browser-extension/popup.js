@@ -1,9 +1,11 @@
+const Rules = globalThis.RJSPInterceptRules;
 const HOST_NAME = 'com.vektor.downloadmanager';
 const DESKTOP_API_BASE = 'http://127.0.0.1:37419';
 
 const statusEl = document.getElementById('status');
 const badgeEl = document.getElementById('host-badge');
 const autoToggle = document.getElementById('auto-intercept');
+const cookiesToggle = document.getElementById('intercept-cookies');
 const urlInput = document.getElementById('url');
 
 function sendViaNativeHost(payload) {
@@ -23,20 +25,26 @@ function sendViaNativeHost(payload) {
   });
 }
 
-function normalizeMagnetOrUrl(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  let cleaned = raw.trim();
-  if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) {
-    cleaned = cleaned.slice(1, -1).trim();
-  }
-  if (/^magnet:\/\/\??/i.test(cleaned)) {
-    cleaned = cleaned.replace(/^magnet:\/\/\??/i, 'magnet:?');
-  }
-  return cleaned;
-}
-
-function isMagnetUrl(url) {
-  return /^magnet:\?/i.test(url) || url.includes('xt=urn:btih:');
+async function getCookiesIfEnabled(url) {
+  if (!cookiesToggle.checked || !chrome.cookies?.getAll || !/^https?:\/\//i.test(url)) return '';
+  return new Promise((resolve) => {
+    try {
+      chrome.cookies.getAll({ url }, (cookies) => {
+        void chrome.runtime.lastError;
+        if (!Array.isArray(cookies) || cookies.length === 0) {
+          resolve('');
+          return;
+        }
+        resolve(
+          Rules.sanitizeHeaderValue(
+            cookies.filter((c) => c && c.name && typeof c.value === 'string').map((c) => `${c.name}=${c.value}`).join('; '),
+          ),
+        );
+      });
+    } catch {
+      resolve('');
+    }
+  });
 }
 
 async function sendViaLocalHttp(payload) {
@@ -45,27 +53,21 @@ async function sendViaLocalHttp(payload) {
       const resp = await fetch(`${DESKTOP_API_BASE}/api/health`);
       return { ok: resp.ok, via: 'http' };
     }
-    const rawUrl = typeof payload?.url === 'string' ? payload.url : '';
-    const url = normalizeMagnetOrUrl(rawUrl);
-    const isMagnet = isMagnetUrl(url);
-
-    if (!isMagnet && !/^(https?:\/\/|ftp:\/\/)/i.test(url)) {
+    const url = Rules.normalizeInterceptUrl(payload?.url || '');
+    const isMagnet = Rules.isMagnetUrl(url);
+    if (!isMagnet && !/^(https?|ftps?):\/\//i.test(url)) {
       return { ok: false, error: 'Unsupported URL scheme.' };
     }
-    const endpoint = isMagnet ? '/api/torrents/magnet' : '/api/downloads';
-    const bodyObj = isMagnet
-      ? { magnetUri: url }
-      : {
-          url,
-          customHeaders:
-            typeof payload?.referrer === 'string' && /^https?:\/\//i.test(payload.referrer)
-              ? { Referer: payload.referrer.trim() }
-              : undefined,
-        };
-    const resp = await fetch(`${DESKTOP_API_BASE}${endpoint}`, {
+    const cookie = await getCookiesIfEnabled(url);
+    const resp = await fetch(`${DESKTOP_API_BASE}/api/downloads/intercept`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bodyObj),
+      body: JSON.stringify({
+        url,
+        referrer: payload?.referrer || undefined,
+        cookie: cookie || undefined,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+      }),
     });
     if (!resp.ok) {
       const errData = await resp.json().catch(() => ({}));
@@ -78,15 +80,15 @@ async function sendViaLocalHttp(payload) {
 }
 
 async function checkHost() {
-  const nativeRes = await sendViaNativeHost({ ping: true });
-  if (nativeRes.ok) {
-    badgeEl.textContent = 'Native Ready';
+  const httpRes = await sendViaLocalHttp({ ping: true });
+  if (httpRes.ok) {
+    badgeEl.textContent = 'Connected';
     badgeEl.classList.add('ok');
     return;
   }
-  const httpRes = await sendViaLocalHttp({ ping: true });
-  if (httpRes.ok) {
-    badgeEl.textContent = 'Desktop Ready';
+  const nativeRes = await sendViaNativeHost({ ping: true });
+  if (nativeRes.ok) {
+    badgeEl.textContent = 'Native Ready';
     badgeEl.classList.add('ok');
     return;
   }
@@ -94,9 +96,10 @@ async function checkHost() {
   badgeEl.classList.remove('ok');
 }
 
-chrome.storage.local.get({ autoIntercept: true }, (cfg) => {
+chrome.storage.local.get({ autoIntercept: true, interceptCookies: true }, (cfg) => {
   void chrome.runtime.lastError;
   autoToggle.checked = Boolean(cfg ? cfg.autoIntercept : true);
+  cookiesToggle.checked = Boolean(cfg ? cfg.interceptCookies : true);
 });
 
 autoToggle.addEventListener('change', () => {
@@ -108,11 +111,20 @@ autoToggle.addEventListener('change', () => {
   });
 });
 
+cookiesToggle.addEventListener('change', () => {
+  chrome.storage.local.set({ interceptCookies: cookiesToggle.checked }, () => {
+    void chrome.runtime.lastError;
+    statusEl.textContent = cookiesToggle.checked
+      ? 'Cookies will be forwarded for gated downloads.'
+      : 'Cookie forwarding disabled.';
+  });
+});
+
 async function dispatchUrl(url, referrer) {
   statusEl.textContent = 'Sending to RJSP Download Manager…';
-  let res = await sendViaNativeHost({ url, referrer });
+  let res = await sendViaLocalHttp({ url, referrer });
   if (!res.ok) {
-    res = await sendViaLocalHttp({ url, referrer });
+    res = await sendViaNativeHost({ url, referrer });
   }
   if (!res.ok) {
     statusEl.textContent = res.error || 'Open RJSP Download Manager on Windows first.';
@@ -135,7 +147,7 @@ document.getElementById('send-tab').addEventListener('click', () => {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     void chrome.runtime.lastError;
     const activeUrl = tabs && tabs[0] ? tabs[0].url : '';
-    if (!activeUrl || !/^(https?|ftp):\/\//i.test(activeUrl)) {
+    if (!activeUrl || !/^(https?|ftps?):\/\//i.test(activeUrl)) {
       statusEl.textContent = 'No downloadable URL on active tab.';
       return;
     }

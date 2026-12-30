@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * RJSP Download Manager — Chrome / Edge / Brave / Firefox Native Messaging Host
- * Reads length-prefixed JSON messages from stdin and forwards valid HTTP/HTTPS/FTP/magnet
- * URLs (with optional filename & Referer header) to the local desktop server on port 37419.
+ * Reads length-prefixed JSON messages from stdin and forwards intercepted browser
+ * downloads (with filename, Referer, Cookie, User-Agent, and MIME type) to the
+ * local desktop server on port 37419.
  */
 const http = require('node:http');
 
@@ -34,6 +35,11 @@ function sendMessage(obj) {
   process.stdout.write(Buffer.concat([len, json]));
 }
 
+function sanitizeHeader(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+}
+
 readMessage((msg) => {
   if (msg && msg.ping === true) {
     const pingReq = http.get(
@@ -57,38 +63,51 @@ readMessage((msg) => {
   }
 
   const isMagnet = /^magnet:\?/i.test(url) || url.includes('xt=urn:btih:');
-  if (!isMagnet && !/^(https?:\/\/|ftp:\/\/)/i.test(url)) {
+  if (!isMagnet && !/^(https?|ftps?):\/\//i.test(url)) {
     sendMessage({ ok: false, error: 'Unsupported URL scheme' });
     return;
   }
 
-  const endpoint = isMagnet ? '/api/torrents/magnet' : '/api/downloads';
-  const bodyObj = isMagnet
-    ? { magnetUri: url }
-    : {
-        url,
-        filename: typeof msg?.filename === 'string' && msg.filename.trim() ? msg.filename.trim() : undefined,
-        customHeaders: typeof msg?.referrer === 'string' && /^https?:\/\//i.test(msg.referrer)
-          ? { Referer: msg.referrer.trim() }
-          : undefined,
-      };
-  const payload = JSON.stringify(bodyObj);
+  const payloadObj = {
+    url,
+    filename: typeof msg?.filename === 'string' && msg.filename.trim() ? msg.filename.trim() : undefined,
+    referrer: sanitizeHeader(msg?.referrer) || undefined,
+    cookie: sanitizeHeader(msg?.cookie) || undefined,
+    userAgent: sanitizeHeader(msg?.userAgent) || undefined,
+    mimeType: sanitizeHeader(msg?.mimeType) || undefined,
+  };
+  const payload = JSON.stringify(payloadObj);
 
   const req = http.request(
     {
       hostname: '127.0.0.1',
       port: 37419,
-      path: endpoint,
+      path: '/api/downloads/intercept',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(payload),
       },
-      timeout: 5000,
+      timeout: 6000,
     },
     (res) => {
-      res.resume();
-      sendMessage({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode });
+      let body = '';
+      res.on('data', (chunk) => {
+        if (body.length < 4096) body += chunk.toString('utf8');
+      });
+      res.on('end', () => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          parsed = null;
+        }
+        sendMessage({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode,
+          engine: parsed && parsed.engine ? parsed.engine : isMagnet ? 'torrent' : 'direct',
+        });
+      });
     },
   );
   req.on('error', () => sendMessage({ ok: false, error: 'RJSP desktop app is not running' }));

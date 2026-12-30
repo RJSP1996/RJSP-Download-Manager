@@ -1310,7 +1310,7 @@ async function attemptClientDownload(params: {
   if (options.format === 'mp3') {
     if (!ffmpegPath) {
       throw new Error(
-        'FFmpeg was not found to convert audio to MP3. Please reinstall using the latest RJSP Download Manager v1.12.0 installer.',
+        'FFmpeg was not found to convert audio to MP3. Please reinstall using the latest RJSP Download Manager v1.13.0 installer.',
       );
     }
     let audioCandidates = [
@@ -1493,7 +1493,7 @@ async function attemptClientDownload(params: {
   if (plans.length === 0) {
     if (!ffmpegPath && videoCandidates.length > 0) {
       throw new Error(
-        'FFmpeg was not found to merge adaptive video and audio streams. Please reinstall using the latest RJSP Download Manager v1.12.0 installer.',
+        'FFmpeg was not found to merge adaptive video and audio streams. Please reinstall using the latest RJSP Download Manager v1.13.0 installer.',
       );
     }
     throw new Error(`No playable MP4 video stream found via ${client}.`);
@@ -2085,7 +2085,7 @@ export async function convertMediaFile(opts: {
   const ffmpegPath = await findExistingFfmpegBinary();
   if (!ffmpegPath) {
     throw new Error(
-      'FFmpeg is required for format conversion. Please reinstall using the latest RJSP Download Manager v1.12.0 installer.',
+      'FFmpeg is required for format conversion. Please reinstall using the latest RJSP Download Manager v1.13.0 installer.',
     );
   }
   const bitrate = Math.min(320, Math.max(96, Math.round(opts.mp3BitrateKbps ?? 192)));

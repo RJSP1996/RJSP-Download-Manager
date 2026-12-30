@@ -605,3 +605,53 @@ test('YouTube playlist/channel URL helpers, wav/webm extensions, and per-domain 
   assert.equal(matched.maxConnections, 3);
   assert.equal(matched.speedLimitKbps, 1024);
 });
+
+test('browser-extension intercept-rules.js accurately intercepts downloads and skips web navigation', async () => {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+  const code = readFileSync('browser-extension/intercept-rules.js', 'utf8');
+  const sandbox: { globalThis?: Record<string, unknown>; RJSPInterceptRules?: Record<string, (...args: unknown[]) => unknown> } = {};
+  sandbox.globalThis = sandbox as Record<string, unknown>;
+  vm.runInNewContext(code, sandbox);
+  const Rules = sandbox.RJSPInterceptRules as {
+    isDirectDownloadLinkClick: (input: { href: string; hasDownloadAttr?: boolean; downloadFilename?: string }) => boolean;
+    shouldSkipIntercept: (url: string, filename?: string, mime?: string) => boolean;
+    isTorrentFileUrl: (url: string, filename?: string) => boolean;
+    extractBasename: (p: string) => string;
+    buildBrowserHeaders: (input: { referrer?: string; userAgent?: string; cookie?: string }) => Record<string, string>;
+    normalizeInterceptUrl: (raw: string) => string;
+  };
+  assert.ok(Rules);
+
+  // Should intercept magnet, direct archives/installers/torrents, and <a download> links
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567' }), true);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://cdn.example.com/setup-x64.exe' }), true);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://cdn.example.com/release.zip?token=abc' }), true);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://cdn.example.com/linux.iso.torrent' }), true);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://example.com/attachments/item.42175/', hasDownloadAttr: true }), true);
+
+  // Should NOT hijack normal pages, inline PDFs without download attr, blob/data, localhost, or Build Kit zip
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://example.com/docs/getting-started' }), false);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'https://example.com/report.pdf' }), false);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'blob:https://example.com/1234', hasDownloadAttr: true }), false);
+  assert.equal(Rules.isDirectDownloadLinkClick({ href: 'http://127.0.0.1:37419/api/buildkit/download', hasDownloadAttr: true }), false);
+  assert.equal(Rules.shouldSkipIntercept('https://example.com/rjsp-download-manager-v1.13.0-windows-buildkit.zip'), true);
+  assert.equal(Rules.shouldSkipIntercept('https://www.teamos.xyz/attachments/macos-iso-torrent.42175/', '', 'application/x-bittorrent'), false);
+
+  assert.equal(Rules.isTorrentFileUrl('https://cdn.example.com/file.torrent?sig=1'), true);
+  assert.equal(Rules.isTorrentFileUrl('https://www.teamos.xyz/attachments/macos-iso-torrent.42175/', 'macos.torrent'), true);
+  assert.equal(Rules.extractBasename('C:\\Users\\Alice\\Downloads\\archive.zip'), 'archive.zip');
+  assert.equal(Rules.normalizeInterceptUrl('magnet://?xt=urn:btih:abc'), 'magnet:?xt=urn:btih:abc');
+
+  const headers = Rules.buildBrowserHeaders({
+    referrer: 'https://www.teamos.xyz/threads/macos.42175/\r\nX-Injected: bad',
+    userAgent: 'Mozilla/5.0 Chrome/131.0',
+    cookie: 'xf_session=abc123\nEvil: 1',
+  });
+  assert.equal(headers.Referer, 'https://www.teamos.xyz/threads/macos.42175/X-Injected: bad');
+  assert.equal(headers['User-Agent'], 'Mozilla/5.0 Chrome/131.0');
+  assert.equal(headers.Cookie, 'xf_session=abc123Evil: 1');
+  assert.equal(headers.Cookie.includes('\n'), false);
+  assert.equal(headers.Referer.includes('\r'), false);
+});
+

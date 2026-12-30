@@ -902,7 +902,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.12.0',
+      v: 'RJSP Download Manager 1.13.0',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;
@@ -1522,7 +1522,7 @@ export class TorrentSwarmSession {
         {
           headers: {
             Range: `bytes=${startByte}-${endByte}`,
-            'User-Agent': 'RJSP-Download-Manager/1.12.0',
+            'User-Agent': 'RJSP-Download-Manager/1.13.0',
           },
           timeout: 10000,
         },

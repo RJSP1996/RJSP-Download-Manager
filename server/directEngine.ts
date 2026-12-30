@@ -45,7 +45,20 @@ interface ActiveJob {
 }
 
 const MAX_REDIRECTS = 5;
-const USER_AGENT = 'VektorDownloadManager/1.0 (+https://vektor.local)';
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function isGenericOrExtensionlessFilename(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === 'download.bin' || trimmed === 'download') return true;
+  // Pure numeric or short attachment slug without a recognized extension (e.g. "1", "macos-iso-torrent.42175")
+  if (/^\d+$/.test(trimmed)) return true;
+  const dot = trimmed.lastIndexOf('.');
+  if (dot <= 0) return true;
+  const ext = trimmed.slice(dot + 1);
+  if (/^\d+$/.test(ext)) return true;
+  return false;
+}
 
 function parseContentDispositionFilename(header: string | undefined): string | null {
   if (!header) return null;
@@ -347,15 +360,21 @@ export class DirectDownloadEngine {
     extra: Record<string, string>,
     stripSensitive = false,
   ): Record<string, string> {
-    const out: Record<string, string> = { 'User-Agent': USER_AGENT };
+    const out: Record<string, string> = {};
+    let hasUserAgent = false;
+    let hasAccept = false;
     if (customHeaders) {
       for (const [k, v] of Object.entries(customHeaders)) {
         const lower = k.toLowerCase();
         if (lower === 'host' || lower === 'content-length' || lower === 'connection') continue;
         if (stripSensitive && (lower === 'authorization' || lower === 'cookie')) continue;
+        if (lower === 'user-agent') hasUserAgent = true;
+        if (lower === 'accept') hasAccept = true;
         out[k] = v;
       }
     }
+    if (!hasUserAgent) out['User-Agent'] = USER_AGENT;
+    if (!hasAccept) out.Accept = '*/*';
     return { ...out, ...extra };
   }
 
@@ -368,13 +387,24 @@ export class DirectDownloadEngine {
     if (redirectCount > MAX_REDIRECTS) throw new Error('Too many redirects while probing URL.');
     const initialHost = originHost ?? url.origin;
     const crossOrigin = url.origin !== initialHost;
+    const fallbackToRange = () => this.probeRangeFallback(url, 0, customHeaders, initialHost);
     return new Promise((resolve, reject) => {
       const client = url.protocol === 'https:' ? https : http;
-      const agent = url.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
-      const headers = this.buildRequestHeaders(customHeaders, {}, crossOrigin);
+      const headers = this.buildRequestHeaders(customHeaders, { Connection: 'close' }, crossOrigin);
+      let settled = false;
+      const finishResolve = (val: { filename: string; totalBytes: number; supportsResume: boolean; mimeType: string | null }) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
       const req = client.request(
         url,
-        { method: 'HEAD', agent, headers, timeout: 10000 },
+        { method: 'HEAD', agent: undefined, headers, timeout: 8000 },
         async (res) => {
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400 && res.headers.location) {
@@ -382,27 +412,26 @@ export class DirectDownloadEngine {
             try {
               const nextUrl = new URL(res.headers.location, url);
               const checked = await validateExternalHttpUrl(nextUrl.toString());
-              resolve(await this.probeHttpWithRedirects(checked, redirectCount + 1, customHeaders, initialHost));
+              finishResolve(await this.probeHttpWithRedirects(checked, redirectCount + 1, customHeaders, initialHost));
             } catch (e) {
-              reject(e);
+              finishReject(e instanceof Error ? e : new Error('Redirect failed.'));
             }
             return;
           }
 
-          if (status === 405 || status === 403 || status === 400) {
+          if (status === 405 || status === 403 || status === 400 || status === 501 || status === 429) {
             res.resume();
-            // Fallback to a single-byte Range GET probe
             try {
-              resolve(await this.probeRangeFallback(url, customHeaders, crossOrigin));
+              finishResolve(await fallbackToRange());
             } catch (e) {
-              reject(e);
+              finishReject(e instanceof Error ? e : new Error('Range probe failed.'));
             }
             return;
           }
 
           if (status >= 400) {
             res.resume();
-            reject(new Error(`Server responded with HTTP ${status}.`));
+            finishReject(new Error(`Server responded with HTTP ${status}.`));
             return;
           }
 
@@ -414,7 +443,7 @@ export class DirectDownloadEngine {
             extractFilenameFromUrl(url.toString());
 
           res.resume();
-          resolve({
+          finishResolve({
             filename,
             totalBytes: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0,
             supportsResume: acceptRanges.includes('bytes') && contentLength > 0,
@@ -423,30 +452,66 @@ export class DirectDownloadEngine {
         },
       );
       req.on('timeout', () => {
-        req.destroy(new Error('Connection timed out while probing server.'));
+        req.destroy();
+        // Servers like XenForo/Cloudflare often stall HEAD — try Range GET fallback
+        void fallbackToRange().then(finishResolve, (e) =>
+          finishReject(e instanceof Error ? e : new Error('Connection timed out while probing server.')),
+        );
       });
-      req.on('error', reject);
+      req.on('error', (err) => {
+        if (settled) return;
+        void fallbackToRange().then(finishResolve, () => finishReject(err));
+      });
       req.end();
     });
   }
 
   private async probeRangeFallback(
     url: URL,
+    redirectCount = 0,
     customHeaders?: Record<string, string> | null,
-    stripSensitive = false,
+    originHost?: string,
   ): Promise<{ filename: string; totalBytes: number; supportsResume: boolean; mimeType: string | null }> {
+    if (redirectCount > MAX_REDIRECTS) throw new Error('Too many redirects while probing URL.');
+    const initialHost = originHost ?? url.origin;
+    const crossOrigin = url.origin !== initialHost;
     return new Promise((resolve, reject) => {
       const client = url.protocol === 'https:' ? https : http;
-      const agent = url.protocol === 'https:' ? this.keepAliveHttps : this.keepAliveHttp;
-      const headers = this.buildRequestHeaders(customHeaders, { Range: 'bytes=0-0' }, stripSensitive);
+      const headers = this.buildRequestHeaders(
+        customHeaders,
+        { Range: 'bytes=0-0', Connection: 'close' },
+        crossOrigin,
+      );
+      let settled = false;
+      const finishResolve = (val: { filename: string; totalBytes: number; supportsResume: boolean; mimeType: string | null }) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
       const req = client.request(
         url,
-        { method: 'GET', agent, headers, timeout: 10000 },
-        (res) => {
+        { method: 'GET', headers, timeout: 8000 },
+        async (res) => {
           const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400 && res.headers.location) {
+            res.resume();
+            try {
+              const nextUrl = new URL(res.headers.location, url);
+              const checked = await validateExternalHttpUrl(nextUrl.toString());
+              finishResolve(await this.probeRangeFallback(checked, redirectCount + 1, customHeaders, initialHost));
+            } catch (e) {
+              finishReject(e instanceof Error ? e : new Error('Redirect failed.'));
+            }
+            return;
+          }
           if (status >= 400) {
             res.resume();
-            reject(new Error(`Server responded with HTTP ${status}.`));
+            finishReject(new Error(`Server responded with HTTP ${status}.`));
             return;
           }
           const contentRange = String(res.headers['content-range'] ?? '');
@@ -457,7 +522,7 @@ export class DirectDownloadEngine {
             parseContentDispositionFilename(String(res.headers['content-disposition'] ?? '')) ??
             extractFilenameFromUrl(url.toString());
           res.destroy();
-          resolve({
+          finishResolve({
             filename,
             totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
             supportsResume: status === 206 && totalBytes > 0,
@@ -465,8 +530,11 @@ export class DirectDownloadEngine {
           });
         },
       );
-      req.on('timeout', () => req.destroy(new Error('Range probe timed out.')));
-      req.on('error', reject);
+      req.on('timeout', () => {
+        req.destroy();
+        finishReject(new Error('Range probe timed out.'));
+      });
+      req.on('error', (err) => finishReject(err));
       req.end();
     });
   }
@@ -1143,23 +1211,37 @@ export class DirectDownloadEngine {
     let mimeType = item.mimeType;
 
     if (totalBytes <= 0) {
-      const probed = await this.probeHttpWithRedirects(validatedUrl, 0, item.customHeaders);
-      totalBytes = probed.totalBytes;
-      supportsResume = probed.supportsResume;
-      mimeType = probed.mimeType;
-      const updates: Partial<DownloadItem> = { totalBytes, supportsResume, mimeType };
-      if (!item.filename || item.filename === 'download.bin') {
-        filename = probed.filename;
-        updates.filename = filename;
-        if (filename !== 'download.bin') {
+      try {
+        const probed = await this.probeHttpWithRedirects(validatedUrl, 0, item.customHeaders);
+        totalBytes = probed.totalBytes;
+        supportsResume = probed.supportsResume;
+        mimeType = probed.mimeType;
+        const updates: Partial<DownloadItem> = { totalBytes, supportsResume, mimeType };
+        if (
+          isGenericOrExtensionlessFilename(item.filename) &&
+          probed.filename &&
+          probed.filename !== 'download.bin'
+        ) {
+          filename = probed.filename;
+          updates.filename = filename;
           const settings = db.getSettings();
           const newCat = categorizeFile(filename);
           updates.category = newCat;
-          updates.destinationDir = resolveCategoryDir(settings.defaultDownloadDir, newCat, settings.categoryFoldersEnabled);
+          updates.destinationDir = resolveCategoryDir(
+            settings.defaultDownloadDir,
+            newCat,
+            settings.categoryFoldersEnabled,
+            settings.categoryFolderMap,
+          );
         }
+        job.totalBytes = totalBytes;
+        db.updateDownload(item.id, updates);
+      } catch {
+        // Probe failed (e.g. server stalled HEAD / Range: bytes=0-0).
+        // Fall through to a direct single-stream GET request, which captures headers & filename.
+        totalBytes = 0;
+        supportsResume = false;
       }
-      job.totalBytes = totalBytes;
-      db.updateDownload(item.id, updates);
     }
 
     let segments = db.getSegments(item.id);
@@ -1236,6 +1318,43 @@ export class DirectDownloadEngine {
                 }
                 // Single-stream fallback: server ignored Range header, restart stream from byte 0
                 effectiveRange = false;
+              }
+
+              // Capture real Content-Disposition filename, Content-Type, and Content-Length on GET response
+              if (seg.segmentIndex === 0) {
+                const headerUpdates: Partial<DownloadItem> = {};
+                const cdName = parseContentDispositionFilename(String(res.headers['content-disposition'] ?? ''));
+                const respMime = res.headers['content-type']
+                  ? String(res.headers['content-type']).split(';')[0].trim()
+                  : null;
+                const respLen = Number(res.headers['content-length'] ?? '0');
+
+                if (status === 200 && totalBytes <= 0 && Number.isFinite(respLen) && respLen > 0) {
+                  totalBytes = respLen;
+                  job.totalBytes = respLen;
+                  headerUpdates.totalBytes = respLen;
+                }
+                if (respMime && (!mimeType || mimeType === 'application/octet-stream')) {
+                  mimeType = respMime;
+                  headerUpdates.mimeType = respMime;
+                }
+                if (cdName && cdName !== 'download.bin' && isGenericOrExtensionlessFilename(filename)) {
+                  filename = cdName;
+                  const settings = db.getSettings();
+                  const newCat = categorizeFile(cdName);
+                  headerUpdates.filename = cdName;
+                  headerUpdates.category = newCat;
+                  headerUpdates.destinationDir = resolveCategoryDir(
+                    settings.defaultDownloadDir,
+                    newCat,
+                    settings.categoryFoldersEnabled,
+                    settings.categoryFolderMap,
+                  );
+                }
+                if (Object.keys(headerUpdates).length > 0) {
+                  db.updateDownload(item.id, headerUpdates);
+                  this.onChange();
+                }
               }
 
               let downloaded = effectiveRange && existingSize > 0 && status === 206 ? existingSize : 0;

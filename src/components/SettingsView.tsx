@@ -76,7 +76,7 @@ export function SettingsView({
 
   const native = isNativeDesktop();
 
-  const appVersion = runtime.appVersion || '1.12.0';
+  const appVersion = runtime.appVersion || '1.13.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
@@ -1087,9 +1087,9 @@ export function SettingsView({
               </div>
 
               <div className="p-2.5 rounded-lg bg-black/25 border border-black/25 text-[11px] text-[var(--text-secondary)] space-y-1">
-                <div>1. Load <code className="text-indigo-300 font-mono">browser-extension/</code> unpacked in <code className="text-[var(--text-main)] font-mono">chrome://extensions</code> (or <code className="text-[var(--text-main)] font-mono">edge://extensions</code>) with Developer Mode on.</div>
-                <div>2. {native ? 'Paste the 32-character Extension ID above and click Register Native Host.' : <>Run <code className="text-emerald-400 font-mono">powershell -ExecutionPolicy Bypass -File scripts\register-native-host.ps1 -ExtensionId &lt;32-char-id&gt;</code> in the extracted Build Kit folder.</>}</div>
-                <div>3. Toggle <span className="text-[var(--text-main)] font-medium">Auto-intercept browser downloads</span> inside the extension popup.</div>
+                <div>1. Load <code className="text-indigo-300 font-mono">browser-extension/</code> unpacked in <code className="text-[var(--text-main)] font-mono">chrome://extensions</code> (or <code className="text-[var(--text-main)] font-mono">edge://extensions</code>) with Developer Mode on. Clicks work immediately over localhost with cookie &amp; filename forwarding.</div>
+                <div>2. Toggle <span className="text-[var(--text-main)] font-medium">Auto-intercept browser downloads</span> and <span className="text-[var(--text-main)] font-medium">Forward cookies</span> inside the extension popup. Hold <span className="text-[var(--text-main)] font-medium">Alt</span> while clicking any link to let the browser download it instead.</div>
+                <div>3. Optional: {native ? 'Paste the 32-character Extension ID above and click Register Native Host for native browser messaging.' : <>Run <code className="text-emerald-400 font-mono">powershell -ExecutionPolicy Bypass -File scripts\register-native-host.ps1 -ExtensionId &lt;32-char-id&gt;</code> for native browser messaging.</>}</div>
               </div>
             </div>
 

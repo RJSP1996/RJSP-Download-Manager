@@ -36,7 +36,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.12.0';
+  return '1.13.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -579,6 +579,168 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Unified browser interception endpoint (handles magnet:, .torrent URLs, and direct HTTP/HTTPS/FTP downloads)
+  const recentIntercepts = new Map<string, { ts: number; engine: 'direct' | 'torrent'; id: string }>();
+
+  function buildSafeInterceptHeaders(input: {
+    referrer?: unknown;
+    cookie?: unknown;
+    userAgent?: unknown;
+  }): Record<string, string> | null {
+    const out: Record<string, string> = {};
+    const clean = (v: unknown) =>
+      typeof v === 'string' ? v.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim() : '';
+    const ref = clean(input.referrer);
+    const cookie = clean(input.cookie);
+    const ua = clean(input.userAgent);
+    if (ref && /^https?:\/\//i.test(ref)) out.Referer = ref;
+    if (cookie) out.Cookie = cookie;
+    if (ua) out['User-Agent'] = ua;
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  async function fetchTorrentBufferFromUrl(
+    rawUrl: string,
+    customHeaders: Record<string, string> | null,
+    redirectCount = 0,
+    originUrl?: string,
+  ): Promise<Buffer> {
+    if (redirectCount > 5) throw new Error('Too many redirects while fetching .torrent file.');
+    const checked = await validateExternalHttpUrl(rawUrl);
+    const initialOrigin = originUrl ?? checked.origin;
+    const isCrossOrigin = checked.origin !== initialOrigin;
+    const reqHeaders: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: 'application/x-bittorrent, application/octet-stream, */*',
+    };
+    if (customHeaders) {
+      for (const [k, v] of Object.entries(customHeaders)) {
+        const lower = k.toLowerCase();
+        if (lower === 'host' || lower === 'content-length' || lower === 'connection') continue;
+        if (isCrossOrigin && (lower === 'cookie' || lower === 'authorization')) continue;
+        if (lower === 'user-agent') delete reqHeaders['User-Agent'];
+        reqHeaders[k] = v;
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const client = checked.protocol === 'https:' ? https : http;
+      const req = client.get(checked, { headers: reqHeaders, timeout: 12000 }, async (resp) => {
+        const status = resp.statusCode ?? 0;
+        if (status >= 300 && status < 400 && resp.headers.location) {
+          resp.resume();
+          try {
+            const next = new URL(resp.headers.location, checked);
+            resolve(await fetchTorrentBufferFromUrl(next.toString(), customHeaders, redirectCount + 1, initialOrigin));
+          } catch (e) {
+            reject(e);
+          }
+          return;
+        }
+        if (status < 200 || status >= 400) {
+          resp.resume();
+          reject(new Error(`Server responded with HTTP ${status}.`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        resp.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 5 * 1024 * 1024) {
+            resp.destroy(new Error('.torrent file exceeds 5 MB limit.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        resp.on('end', () => resolve(Buffer.concat(chunks)));
+        resp.on('error', reject);
+      });
+      req.on('timeout', () => req.destroy(new Error('Timed out fetching .torrent file.')));
+      req.on('error', reject);
+    });
+  }
+
+  app.post('/api/downloads/intercept', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'URL is required.' });
+        return;
+      }
+
+      let normalizedUrl = rawUrl;
+      if (/^magnet:\/\/\??/i.test(normalizedUrl)) {
+        normalizedUrl = normalizedUrl.replace(/^magnet:\/\/\??/i, 'magnet:?');
+      }
+
+      const now = Date.now();
+      for (const [k, v] of recentIntercepts.entries()) {
+        if (now - v.ts > 4000) recentIntercepts.delete(k);
+      }
+      const prev = recentIntercepts.get(normalizedUrl);
+      if (prev) {
+        res.status(200).json({ ok: true, deduplicated: true, engine: prev.engine, id: prev.id });
+        return;
+      }
+
+      const isMagnet = /^magnet:\?/i.test(normalizedUrl) || normalizedUrl.includes('xt=urn:btih:');
+      if (isMagnet) {
+        const item = await torrentEngine.addMagnet(normalizedUrl, {
+          saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
+        });
+        recentIntercepts.set(normalizedUrl, { ts: now, engine: 'torrent', id: item.id });
+        res.status(201).json({ ok: true, engine: 'torrent', item });
+        return;
+      }
+
+      const customHeaders = buildSafeInterceptHeaders({
+        referrer: req.body?.referrer,
+        cookie: req.body?.cookie,
+        userAgent: req.body?.userAgent,
+      });
+      const filename = typeof req.body?.filename === 'string' && req.body.filename.trim()
+        ? path.basename(req.body.filename.replace(/\\/g, '/')).trim()
+        : undefined;
+      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+      const pathnameLower = (() => {
+        try {
+          return new URL(normalizedUrl).pathname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const looksLikeTorrent =
+        mimeType === 'application/x-bittorrent' ||
+        pathnameLower.endsWith('.torrent') ||
+        Boolean(filename && filename.toLowerCase().endsWith('.torrent'));
+
+      if (looksLikeTorrent && /^https?:\/\//i.test(normalizedUrl)) {
+        try {
+          const buffer = await fetchTorrentBufferFromUrl(normalizedUrl, customHeaders);
+          const item = await torrentEngine.addTorrentBuffer(buffer, {
+            saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
+          });
+          recentIntercepts.set(normalizedUrl, { ts: now, engine: 'torrent', id: item.id });
+          res.status(201).json({ ok: true, engine: 'torrent', item });
+          return;
+        } catch {
+          // If fetching/parsing as torrent failed (e.g. HTML login page or non-torrent), fall through to direct engine
+        }
+      }
+
+      const item = await directEngine.addDownload({
+        url: normalizedUrl,
+        filename,
+        startImmediately: true,
+        customHeaders,
+      });
+      recentIntercepts.set(normalizedUrl, { ts: now, engine: 'direct', id: item.id });
+      res.status(201).json({ ok: true, engine: 'direct', item });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not intercept download.' });
+    }
+  });
+
   app.post('/api/downloads/:id/priority', (req, res) => {
     const targetPos = typeof req.body?.targetPosition === 'number' ? req.body.targetPosition : null;
     const direction = req.body?.direction === 'up' ? 'up' : req.body?.direction === 'down' ? 'down' : null;
@@ -858,6 +1020,31 @@ async function startServer(): Promise<void> {
       res.status(201).json(item);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid .torrent file.' });
+    }
+  });
+
+  app.post('/api/torrents/add-url', async (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!url) {
+        res.status(400).json({ error: 'Torrent URL is required.' });
+        return;
+      }
+      const customHeaders = buildSafeInterceptHeaders({
+        referrer: req.body?.referrer,
+        cookie: req.body?.cookie,
+        userAgent: req.body?.userAgent,
+      });
+      const buffer = await fetchTorrentBufferFromUrl(url, customHeaders);
+      const item = await torrentEngine.addTorrentBuffer(buffer, {
+        sequential: Boolean(req.body?.sequential),
+        ratioLimit: typeof req.body?.ratioLimit === 'number' ? req.body.ratioLimit : undefined,
+        seedTimeLimitMinutes: typeof req.body?.seedTimeLimitMinutes === 'number' ? req.body.seedTimeLimitMinutes : undefined,
+        saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
+      });
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not add .torrent URL.' });
     }
   });
 

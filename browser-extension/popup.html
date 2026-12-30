@@ -4,15 +4,19 @@
     <meta charset="UTF-8" />
     <title>RJSP Download Manager</title>
     <style>
-      body { width: 290px; margin: 0; padding: 12px; font-family: "Segoe UI", sans-serif; background: #17191d; color: #f3f4f6; }
+      body { width: 304px; margin: 0; padding: 12px; font-family: "Segoe UI", sans-serif; background: #17191d; color: #f3f4f6; }
       h1 { font-size: 13px; margin: 0 0 8px 0; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
       .badge { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #202329; color: #9ca3af; }
       .badge.ok { background: #064e3b; color: #34d399; }
-      .toggle-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; padding: 8px 10px; border-radius: 6px; background: #202329; border: 1px solid #343a43; margin-bottom: 10px; }
+      .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 8px 10px; border-radius: 6px; background: #202329; border: 1px solid #343a43; margin-bottom: 7px; cursor: pointer; }
+      .toggle-row span { flex: 1; }
+      .hint { font-size: 10.5px; color: #9ca3af; margin: 2px 0 8px 0; line-height: 1.35; }
       input[type="text"] { width: 100%; box-sizing: border-box; padding: 7px 8px; border-radius: 6px; border: 1px solid #343a43; background: #202329; color: #f3f4f6; font-size: 12px; margin-bottom: 8px; }
       .row { display: flex; gap: 6px; }
       button { flex: 1; padding: 7px 10px; border: 0; border-radius: 6px; background: #38bdf8; color: #08121a; font-weight: 600; font-size: 12px; cursor: pointer; }
+      button:hover { background: #7dd3fc; }
       button.secondary { background: #252932; color: #e5e7eb; border: 1px solid #343a43; }
+      button.secondary:hover { background: #2f3540; }
       #status { margin-top: 8px; font-size: 11px; color: #9ca3af; min-height: 14px; }
     </style>
   </head>
@@ -25,12 +29,18 @@
       <span>Auto-intercept browser downloads</span>
       <input id="auto-intercept" type="checkbox" checked />
     </label>
+    <label class="toggle-row">
+      <span>Forward cookies for login-gated downloads</span>
+      <input id="intercept-cookies" type="checkbox" checked />
+    </label>
+    <div class="hint">Hold <strong>Alt</strong> while clicking any link to download in the browser instead.</div>
     <input id="url" type="text" placeholder="Paste HTTP, HTTPS, FTP, or magnet link" />
     <div class="row">
       <button id="send" type="button">Send Link</button>
       <button id="send-tab" type="button" class="secondary">Current Tab</button>
     </div>
     <div id="status"></div>
+    <script src="intercept-rules.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
