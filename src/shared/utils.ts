@@ -1094,3 +1094,82 @@ export function parsePlaylistRange(rangeText: string, maxItems: number): Set<num
   }
   return selected;
 }
+
+export interface ParsedChecksumSidecar {
+  algorithm: 'sha256' | 'md5';
+  hash: string;
+}
+
+/**
+ * Parses standard .sha256/.sha256sum/.md5/.md5sum sidecar files, BSD-style digests, or bare hex hashes.
+ */
+export function parseChecksumSidecar(text: string, targetFilename?: string): ParsedChecksumSidecar | null {
+  if (!text || typeof text !== 'string') return null;
+  const targetBase = targetFilename ? targetFilename.split(/[/\\]/).pop()?.toLowerCase() || '' : '';
+  const candidates: Array<{ algo: 'sha256' | 'md5'; hash: string; file: string }> = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+
+    // BSD style: SHA256 (file.zip) = <hex> or MD5 (file.zip) = <hex>
+    const bsd = line.match(/^(SHA-?256|MD5)\s*\(([^)]+)\)\s*=\s*([a-fA-F0-9]{32}|[a-fA-F0-9]{64})$/i);
+    if (bsd) {
+      const algo = bsd[1].toUpperCase().startsWith('SHA') ? 'sha256' : 'md5';
+      const hash = bsd[3].toLowerCase();
+      if ((algo === 'sha256' && hash.length === 64) || (algo === 'md5' && hash.length === 32)) {
+        candidates.push({ algo, hash, file: bsd[2].trim().split(/[/\\]/).pop()?.toLowerCase() || '' });
+      }
+      continue;
+    }
+
+    // GNU style: <hex>  [*]<filename>
+    const gnu = line.match(/^([a-fA-F0-9]{64}|[a-fA-F0-9]{32})\s+\*?(.+)$/);
+    if (gnu) {
+      const hash = gnu[1].toLowerCase();
+      const algo: 'sha256' | 'md5' = hash.length === 64 ? 'sha256' : 'md5';
+      const file = gnu[2].trim().split(/[/\\]/).pop()?.toLowerCase() || '';
+      candidates.push({ algo, hash, file });
+      continue;
+    }
+
+    // Bare hex digest
+    const bare = line.match(/^([a-fA-F0-9]{64}|[a-fA-F0-9]{32})$/);
+    if (bare) {
+      const hash = bare[1].toLowerCase();
+      candidates.push({ algo: hash.length === 64 ? 'sha256' : 'md5', hash, file: '' });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  if (targetBase) {
+    const exact = candidates.find((c) => c.file === targetBase);
+    if (exact) return { algorithm: exact.algo, hash: exact.hash };
+  }
+  const first = candidates[0];
+  return { algorithm: first.algo, hash: first.hash };
+}
+
+/**
+ * Skips automatic retries for permanent HTTP client errors or invalid URLs.
+ */
+export function isRetryableDownloadError(message: string): boolean {
+  const m = (message || '').toLowerCase();
+  if (!m) return true;
+  if (/\b(http\s*)?(400|401|403|404|405|410|451)\b/.test(m)) return false;
+  if (m.includes('unsupported url') || m.includes('invalid url') || m.includes('checksum mismatch') || m.includes('sha-256 mismatch')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Exponential backoff delay (2s, 4s, 8s, 16s, 32s, capped at 60s) with optional jitter.
+ */
+export function computeRetryBackoffMs(retryAttempt: number, jitterRatio = 0): number {
+  const exp = Math.max(0, Math.floor(retryAttempt) - 1);
+  const base = Math.min(60_000, 2_000 * Math.pow(2, exp));
+  const clampedJitter = Math.max(0, Math.min(0.5, jitterRatio));
+  return Math.round(base * (1 + clampedJitter));
+}
+

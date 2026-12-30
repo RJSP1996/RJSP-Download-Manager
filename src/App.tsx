@@ -13,8 +13,8 @@ import type {
 } from './shared/types';
 import { buildMagnetUri, detectLinkType, extractFilenameFromUrl, formatBytes, isYouTubeCollectionUrl, validateDownloadUrl } from './shared/utils';
 import { api } from './lib/api';
+import { Upload } from 'lucide-react';
 import {
-  desktopNotify,
   desktopOnExternalTorrent,
   desktopOnMiniModeChanged,
   desktopOnTrayNavigate,
@@ -30,13 +30,14 @@ import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
 import { DownloadsTableView } from './components/DownloadsTableView';
-import { ConfirmDialog } from './components/ConfirmDialog';
 import { ToastContainer, type ToastItem } from './components/ToastContainer';
 import { MiniSpeedOverlay } from './components/MiniSpeedOverlay';
+import { AppModalsHost, type ConfirmState } from './components/AppModalsHost';
+import type { PendingSaveTarget } from './components/SaveLocationModal';
+import { useTransferNotifications } from './hooks/useTransferNotifications';
+import { useGlobalFileDrop } from './hooks/useGlobalFileDrop';
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 
-const DownloadDetailDrawer = lazy(() =>
-  import('./components/DownloadDetailDrawer').then((m) => ({ default: m.DownloadDetailDrawer })),
-);
 const TorrentsView = lazy(() => import('./components/TorrentsView').then((m) => ({ default: m.TorrentsView })));
 const SchedulerView = lazy(() => import('./components/SchedulerView').then((m) => ({ default: m.SchedulerView })));
 const AutoRulesView = lazy(() => import('./components/AutoRulesView').then((m) => ({ default: m.AutoRulesView })));
@@ -47,23 +48,10 @@ const ConverterQueueView = lazy(() =>
 const AnalyticsView = lazy(() => import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
 const CategoriesView = lazy(() => import('./components/CategoriesView').then((m) => ({ default: m.CategoriesView })));
 const HistoryView = lazy(() => import('./components/HistoryView').then((m) => ({ default: m.HistoryView })));
+const ActivityLogsView = lazy(() =>
+  import('./components/ActivityLogsView').then((m) => ({ default: m.ActivityLogsView })),
+);
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
-const AddDownloadModal = lazy(() =>
-  import('./components/AddDownloadModal').then((m) => ({ default: m.AddDownloadModal })),
-);
-const FilePreviewModal = lazy(() =>
-  import('./components/FilePreviewModal').then((m) => ({ default: m.FilePreviewModal })),
-);
-const SaveLocationModal = lazy(() =>
-  import('./components/SaveLocationModal').then((m) => ({ default: m.SaveLocationModal })),
-);
-const CommandPalette = lazy(() =>
-  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
-);
-const ShortcutsModal = lazy(() =>
-  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
-);
-import type { PendingSaveTarget } from './components/SaveLocationModal';
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -102,14 +90,7 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [diskWarningDismissed, setDiskWarningDismissed] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [confirmState, setConfirmState] = useState<{
-    open: boolean;
-    title: string;
-    description: string;
-    confirmLabel: string;
-    showDeleteFileOption: boolean;
-    onConfirm: (deleteFile: boolean) => void;
-  }>({
+  const [confirmState, setConfirmState] = useState<ConfirmState>({
     open: false,
     title: '',
     description: '',
@@ -178,7 +159,6 @@ export default function App() {
                 completedIdsRef.current.add(d.id);
                 if (next.settings.notificationsEnabled) {
                   notify(`Completed: ${d.filename}`, 'success');
-                  void desktopNotify('Download Completed', d.filename);
                 }
               }
             }
@@ -206,6 +186,9 @@ export default function App() {
       if (retryTimer) window.clearTimeout(retryTimer);
     };
   }, [notify, refreshSnapshot]);
+
+  // Native desktop (Electron) or browser Web Notifications for completion and error transitions
+  useTransferNotifications(snapshot);
 
   // Apply theme & accent attributes on <html>
   useEffect(() => {
@@ -283,56 +266,31 @@ export default function App() {
   }, [snapshot?.settings.clipboardMonitoring, snapshot?.downloads, snapshot?.torrents]);
 
   // Global keyboard shortcuts
-  useEffect(() => {
-    const isEditableTarget = (target: EventTarget | null): boolean => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
-
-      if (mod && key === 'n') {
-        e.preventDefault();
-        setModalInitialUrl(undefined);
-        setAddModalOpen(true);
-      } else if (mod && key === 'k') {
-        e.preventDefault();
-        setCommandPaletteOpen((v) => !v);
-      } else if (e.key === '?' && !mod && !e.altKey && !isEditableTarget(e.target)) {
-        e.preventDefault();
-        setShortcutsOpen((v) => !v);
-      } else if (e.key === '/' && !mod && !e.altKey && !isEditableTarget(e.target)) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      } else if (mod && e.key === ',') {
-        e.preventDefault();
-        setCategoryFilter(null);
-        setActiveNav('settings');
-      } else if (e.key === 'Escape') {
-        if (shortcutsOpen) {
-          setShortcutsOpen(false);
-        } else if (commandPaletteOpen) {
-          setCommandPaletteOpen(false);
-        } else if (pendingSaveTarget) {
-          setPendingSaveTarget(null);
-        } else if (previewDownloadId) {
-          setPreviewDownloadId(null);
-        } else if (addModalOpen) {
-          setAddModalOpen(false);
-        } else if (selectedDownloadId) {
-          setSelectedDownloadId(null);
-        } else if (document.activeElement === searchInputRef.current) {
-          searchInputRef.current?.blur();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [shortcutsOpen, commandPaletteOpen, pendingSaveTarget, previewDownloadId, addModalOpen, selectedDownloadId]);
+  useKeyboardShortcuts({
+    searchInputRef,
+    shortcutsOpen,
+    commandPaletteOpen,
+    hasPendingSaveTarget: Boolean(pendingSaveTarget),
+    hasPreviewDownload: Boolean(previewDownloadId),
+    addModalOpen,
+    hasSelectedDownload: Boolean(selectedDownloadId),
+    onOpenAddModal: useCallback(() => {
+      setModalInitialUrl(undefined);
+      setAddModalOpen(true);
+    }, []),
+    onToggleCommandPalette: useCallback(() => setCommandPaletteOpen((v) => !v), []),
+    onToggleShortcuts: useCallback(() => setShortcutsOpen((v) => !v), []),
+    onOpenSettings: useCallback(() => {
+      setCategoryFilter(null);
+      setActiveNav('settings');
+    }, []),
+    onCloseShortcuts: useCallback(() => setShortcutsOpen(false), []),
+    onCloseCommandPalette: useCallback(() => setCommandPaletteOpen(false), []),
+    onClosePendingSaveTarget: useCallback(() => setPendingSaveTarget(null), []),
+    onClosePreviewDownload: useCallback(() => setPreviewDownloadId(null), []),
+    onCloseAddModal: useCallback(() => setAddModalOpen(false), []),
+    onCloseSelectedDownload: useCallback(() => setSelectedDownloadId(null), []),
+  });
 
   // Windows taskbar progress bar synchronization
   useEffect(() => {
@@ -492,9 +450,32 @@ export default function App() {
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+    if (
+      patch.notificationsEnabled === true &&
+      !snapshot?.settings.notificationsEnabled &&
+      !isNativeDesktop() &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'default'
+    ) {
+      void Notification.requestPermission().catch(() => {});
+    }
     const saved = await api.saveSettings(patch);
     setSnapshot((prev) => (prev ? { ...prev, settings: saved } : prev));
   };
+
+  const handleVerifyDownload = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.verifyDownload(id);
+        notify(res.message, res.ok ? 'success' : 'error');
+        await refreshSnapshot();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Integrity verification failed.', 'error');
+      }
+    },
+    [notify, refreshSnapshot],
+  );
 
   const handleToggleSpeedLimit = async () => {
     if (!snapshot) return;
@@ -639,6 +620,30 @@ export default function App() {
     await api.saveSchedule(rule);
     notify(`Saved schedule "${rule.name}".`, 'success');
   };
+
+  const uploadTorrentRef = useRef(handleUploadTorrent);
+  uploadTorrentRef.current = handleUploadTorrent;
+  const quickAddRef = useRef(handleQuickAdd);
+  quickAddRef.current = handleQuickAdd;
+
+  const fileDragActive = useGlobalFileDrop({
+    onTorrentFile: useCallback(
+      (file: File) => {
+        void uploadTorrentRef.current(file).catch((err) =>
+          notify(err instanceof Error ? err.message : 'Failed to parse .torrent file.', 'error'),
+        );
+      },
+      [notify],
+    ),
+    onDroppedUrl: useCallback(
+      (url: string) => {
+        void quickAddRef.current(url).catch((err) =>
+          notify(err instanceof Error ? err.message : 'Failed to add dropped URL.', 'error'),
+        );
+      },
+      [notify],
+    ),
+  });
 
   const filteredDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -786,6 +791,8 @@ export default function App() {
             onBatchRename={handleBatchRename}
             onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
+            onVerify={handleVerifyDownload}
+            onChangeDensity={(density) => void handleUpdateSettings({ density })}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
           />
@@ -812,6 +819,8 @@ export default function App() {
             onBatchRename={handleBatchRename}
             onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
+            onVerify={handleVerifyDownload}
+            onChangeDensity={(density) => void handleUpdateSettings({ density })}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
           />
@@ -838,6 +847,8 @@ export default function App() {
             onBatchRename={handleBatchRename}
             onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
+            onVerify={handleVerifyDownload}
+            onChangeDensity={(density) => void handleUpdateSettings({ density })}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
           />
@@ -864,6 +875,8 @@ export default function App() {
             onBatchRename={handleBatchRename}
             onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
+            onVerify={handleVerifyDownload}
+            onChangeDensity={(density) => void handleUpdateSettings({ density })}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
           />
@@ -890,6 +903,8 @@ export default function App() {
             onBatchRename={handleBatchRename}
             onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
+            onVerify={handleVerifyDownload}
+            onChangeDensity={(density) => void handleUpdateSettings({ density })}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
           />
@@ -921,6 +936,8 @@ export default function App() {
             onBatchRename={handleBatchRename}
             onQuickAddUrl={(url) => handleQuickAdd(url)}
             onRevealFolder={handleRevealFolder}
+            onVerify={handleVerifyDownload}
+            onChangeDensity={(density) => void handleUpdateSettings({ density })}
             onCopy={handleCopyText}
             onPreview={(item) => setPreviewDownloadId(item.id)}
           />
@@ -1159,6 +1176,9 @@ export default function App() {
           />
         );
 
+      case 'logs':
+        return <ActivityLogsView />;
+
       case 'settings':
         return (
           <SettingsView
@@ -1190,19 +1210,20 @@ export default function App() {
   };
 
   return (
-    <div
-      className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-main)] text-[var(--text-main)]"
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
-        const file = e.dataTransfer.files?.[0];
-        if (file && file.name.toLowerCase().endsWith('.torrent')) {
-          e.preventDefault();
-          void handleUploadTorrent(file).catch((err) =>
-            notify(err instanceof Error ? err.message : 'Failed to parse .torrent file.', 'error'),
-          );
-        }
-      }}
-    >
+    <div className="relative h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-main)] text-[var(--text-main)]">
+      {fileDragActive && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-main)]/75 backdrop-blur-sm p-6">
+          <div className="w-full max-w-md rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-card)]/95 p-8 text-center shadow-2xl">
+            <div className="mx-auto mb-3 w-12 h-12 rounded-xl bg-[var(--accent-soft)] flex items-center justify-center">
+              <Upload className="w-6 h-6 text-[var(--accent)]" />
+            </div>
+            <h2 className="text-sm font-semibold text-[var(--text-main)]">Drop .torrent file to add</h2>
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+              Release anywhere in RJSP Download Manager to parse and start downloading.
+            </p>
+          </div>
+        </div>
+      )}
       <TitleBar
         appVersion={snapshot.runtime.appVersion}
         searchQuery={searchQuery}
@@ -1414,206 +1435,50 @@ export default function App() {
         </main>
       </div>
 
-      <Suspense fallback={null}>
-        {selectedDownload && (
-          <DownloadDetailDrawer
-            item={selectedDownload}
-            onClose={() => setSelectedDownloadId(null)}
-            onPause={(id) => api.pauseDownload(id).then(() => {})}
-            onResume={(id) => api.resumeDownload(id).then(() => {})}
-            onRestart={(id) => api.restartDownload(id).then(() => {})}
-            onSetSpeedLimit={(id, kbps) =>
-              api.setDownloadSpeedLimit(id, kbps).then(() =>
-                notify(kbps > 0 ? `Per-item speed cap set to ${kbps} KB/s.` : 'Per-item speed cap removed.', 'info'),
-              )
-            }
-            onExtractArchive={(id) =>
-              api
-                .extractDownloadArchive(id)
-                .then((res) =>
-                  notify(`Extracted ${res.extractedFiles} file(s) to ${res.targetDir}`, 'success'),
-                )
-                .catch((err) =>
-                  notify(err instanceof Error ? err.message : 'Archive extraction failed.', 'error'),
-                )
-            }
-            onConvert={(id, format, bitrateKbps) =>
-              api
-                .convertDownloadMedia(id, { format, bitrateKbps })
-                .then((res) =>
-                  notify(`Converting to ${res.outputFilename}…`, 'info'),
-                )
-                .catch((err) =>
-                  notify(err instanceof Error ? err.message : 'Conversion failed to start.', 'error'),
-                )
-            }
-            onQueueConvert={(id, format, bitrateKbps) =>
-              api
-                .enqueueConversion({ sourceDownloadId: id, format, bitrateKbps })
-                .then(() => {
-                  notify(`Added to Media Converter Queue (${format.toUpperCase()}).`, 'success');
-                  setSelectedDownloadId(null);
-                  setActiveNav('converter');
-                })
-                .catch((err) =>
-                  notify(err instanceof Error ? err.message : 'Could not queue conversion.', 'error'),
-                )
-            }
-            onRevealFolder={handleRevealFolder}
-            onCopy={handleCopyText}
-            onPreview={(item) => setPreviewDownloadId(item.id)}
-          />
-        )}
-
-        {previewDownload && (
-          <FilePreviewModal
-            item={previewDownload}
-            onClose={() => setPreviewDownloadId(null)}
-            onCopy={handleCopyText}
-          />
-        )}
-
-        {addModalOpen && (
-          <AddDownloadModal
-            open={addModalOpen}
-            initialUrl={modalInitialUrl}
-            defaultConnections={snapshot.settings.defaultConnectionsPerDownload}
-            defaultDownloadDir={snapshot.settings.defaultDownloadDir}
-            defaultTorrentDir={snapshot.settings.defaultTorrentDir}
-            categoryFoldersEnabled={snapshot.settings.categoryFoldersEnabled}
-            categoryFolderMap={snapshot.settings.categoryFolderMap}
-            sitePresets={snapshot.sitePresets}
-            onClose={() => {
-              setAddModalOpen(false);
-              setModalInitialUrl(undefined);
-            }}
-            onAddDirect={async (payload) => {
-              const item = await api.addDownload(payload);
-              notify(payload.startImmediately ? `Started: ${item.filename}` : `Scheduled: ${item.filename}`, 'success');
-            }}
-            onAddBatch={async (payload) => {
-              const res = await api.addBatchDownloads(payload);
-              notify(`Queued ${res.addedCount} download(s) from batch.`, 'success');
-            }}
-            onAddMagnet={async (uri, sequential, saveDir) => {
-              await api.addMagnet(uri, { sequential, saveDir });
-              notify('Magnet link added to Torrents.', 'success');
-              setActiveNav('torrents');
-            }}
-            onUploadTorrent={handleUploadTorrent}
-          />
-        )}
-
-        {pendingSaveTarget && (
-          <SaveLocationModal
-            open={Boolean(pendingSaveTarget)}
-            target={pendingSaveTarget}
-            settings={snapshot.settings}
-            onCancel={() => setPendingSaveTarget(null)}
-            onConfirmDirect={async (payload, dontAskAgain) => {
-              const added = await api.addDownload(payload);
-              if (dontAskAgain) {
-                await handleUpdateSettings({
-                  askSaveLocation: false,
-                  defaultDownloadDir: payload.destinationDir,
-                  categoryFoldersEnabled: false,
-                });
-              }
-              setPendingSaveTarget(null);
-              notify(`Started: ${added.filename}`, 'success');
-            }}
-            onConfirmMagnet={async (payload, dontAskAgain) => {
-              await api.addMagnet(payload.magnetUri, {
-                sequential: payload.sequential,
-                saveDir: payload.saveDir,
-              });
-              if (dontAskAgain) {
-                await handleUpdateSettings({
-                  askSaveLocation: false,
-                  defaultTorrentDir: payload.saveDir,
-                });
-              }
-              setPendingSaveTarget(null);
-              notify('Magnet link added to Torrents.', 'success');
-              setActiveNav('torrents');
-            }}
-            onConfirmTorrentFile={async (payload, dontAskAgain) => {
-              const added = await api.uploadTorrent(payload.contentBase64, {
-                sequential: payload.sequential,
-                saveDir: payload.saveDir,
-              });
-              if (dontAskAgain) {
-                await handleUpdateSettings({
-                  askSaveLocation: false,
-                  defaultTorrentDir: payload.saveDir,
-                });
-              }
-              setPendingSaveTarget(null);
-              notify(`Parsed torrent: ${added.name}`, 'success');
-              setActiveNav('torrents');
-            }}
-          />
-        )}
-        {commandPaletteOpen && (
-          <CommandPalette
-            open={commandPaletteOpen}
-            downloads={snapshot.downloads}
-            torrents={snapshot.torrents}
-            speedLimitKbps={snapshot.settings.globalDownloadLimitKbps}
-            lowResourceMode={snapshot.settings.lowResourceMode}
-            miniOverlayOpen={miniOverlayOpen}
-            onClose={() => setCommandPaletteOpen(false)}
-            onNavigate={(sec) => {
-              setCategoryFilter(null);
-              setActiveNav(sec);
-            }}
-            onOpenAddModal={() => {
-              setModalInitialUrl(undefined);
-              setAddModalOpen(true);
-            }}
-            onSelectDownload={(item) => setSelectedDownloadId(item.id)}
-            onSelectTorrent={(torrent) => {
-              setSelectedTorrentId(torrent.id);
-              setActiveNav('torrents');
-            }}
-            onPauseAll={() => void api.pauseAll().then(() => notify('Paused all active transfers.', 'info'))}
-            onResumeAll={() => void api.resumeAll().then(() => notify('Resumed queued & paused transfers.', 'info'))}
-            onToggleSpeedLimit={() => void handleToggleSpeedLimit()}
-            onToggleMiniOverlay={() => void handleToggleMiniOverlay()}
-            onToggleLowResource={() =>
-              void handleUpdateSettings({ lowResourceMode: !snapshot.settings.lowResourceMode }).then(() =>
-                notify(
-                  snapshot.settings.lowResourceMode ? 'Low Resource Mode disabled.' : 'Low Resource Mode enabled.',
-                  'info',
-                ),
-              )
-            }
-            onCheckAllRss={() =>
-              void api
-                .checkAllRssFeeds()
-                .then((res) => {
-                  notify(
-                    `Checked ${res.checked} feed${res.checked === 1 ? '' : 's'} — ${res.matched} new match${res.matched === 1 ? '' : 'es'}.`,
-                    'info',
-                  );
-                  return refreshSnapshot();
-                })
-                .catch((err) => notify(err instanceof Error ? err.message : 'RSS check failed.', 'error'))
-            }
-            onExportBackup={() => void handleExportBackup()}
-            onCleanupTemp={() =>
-              void api
-                .cleanupTemp()
-                .then((res) => notify(`Removed ${res.removedFolders} orphaned temporary folder(s).`, 'success'))
-                .catch((err) => notify(err instanceof Error ? err.message : 'Temp cleanup failed.', 'error'))
-            }
-            onOpenShortcuts={() => setShortcutsOpen(true)}
-          />
-        )}
-        {shortcutsOpen && (
-          <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-        )}
-      </Suspense>
+      <AppModalsHost
+        snapshot={snapshot}
+        selectedDownload={selectedDownload}
+        previewDownload={previewDownload}
+        addModalOpen={addModalOpen}
+        modalInitialUrl={modalInitialUrl}
+        pendingSaveTarget={pendingSaveTarget}
+        commandPaletteOpen={commandPaletteOpen}
+        shortcutsOpen={shortcutsOpen}
+        miniOverlayOpen={miniOverlayOpen}
+        confirmState={confirmState}
+        notify={notify}
+        refreshSnapshot={refreshSnapshot}
+        onUpdateSettings={handleUpdateSettings}
+        onUploadTorrent={handleUploadTorrent}
+        onVerifyDownload={handleVerifyDownload}
+        onRevealFolder={handleRevealFolder}
+        onCopy={handleCopyText}
+        onToggleSpeedLimit={handleToggleSpeedLimit}
+        onToggleMiniOverlay={handleToggleMiniOverlay}
+        onExportBackup={handleExportBackup}
+        onNavigate={(sec) => {
+          setCategoryFilter(null);
+          setActiveNav(sec);
+        }}
+        onSelectDownload={setSelectedDownloadId}
+        onSelectTorrent={(torrent) => {
+          setSelectedTorrentId(torrent.id);
+          setActiveNav('torrents');
+        }}
+        onSetPreviewDownloadId={setPreviewDownloadId}
+        onCloseAddModal={() => {
+          setAddModalOpen(false);
+          setModalInitialUrl(undefined);
+        }}
+        onOpenAddModal={() => {
+          setModalInitialUrl(undefined);
+          setAddModalOpen(true);
+        }}
+        onSetPendingSaveTarget={setPendingSaveTarget}
+        onCloseCommandPalette={() => setCommandPaletteOpen(false)}
+        onSetShortcutsOpen={setShortcutsOpen}
+        onCancelConfirm={() => setConfirmState((s) => ({ ...s, open: false }))}
+      />
 
       {miniOverlayOpen && !isNativeDesktop() && (
         <MiniSpeedOverlay
@@ -1625,16 +1490,6 @@ export default function App() {
           onCloseOverlay={() => setMiniOverlayOpen(false)}
         />
       )}
-
-      <ConfirmDialog
-        open={confirmState.open}
-        title={confirmState.title}
-        description={confirmState.description}
-        confirmLabel={confirmState.confirmLabel}
-        showDeleteFileOption={confirmState.showDeleteFileOption}
-        onCancel={() => setConfirmState((s) => ({ ...s, open: false }))}
-        onConfirm={confirmState.onConfirm}
-      />
 
       <ToastContainer
         toasts={toasts}

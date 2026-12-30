@@ -115,6 +115,22 @@
     return headers;
   }
 
+  function isHostExcluded(rawUrl, excludedHosts) {
+    if (!rawUrl || !Array.isArray(excludedHosts) || excludedHosts.length === 0) return false;
+    let host = '';
+    try {
+      host = new URL(rawUrl).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    if (!host) return false;
+    return excludedHosts.some((entry) => {
+      const clean = String(entry || '').trim().toLowerCase().replace(/^\*\./, '').replace(/^\./, '');
+      if (!clean) return false;
+      return host === clean || host.endsWith('.' + clean);
+    });
+  }
+
   root.RJSPInterceptRules = {
     DOWNLOADABLE_EXTENSIONS,
     normalizeInterceptUrl,
@@ -122,6 +138,7 @@
     getFileExtensionFromPath,
     isTorrentFileUrl,
     shouldSkipIntercept,
+    isHostExcluded,
     isDirectDownloadLinkClick,
     extractBasename,
     sanitizeHeaderValue,

@@ -10,6 +10,8 @@ import https from 'node:https';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import type {
+  ActivityLogLevel,
+  ActivityLogSource,
   AppSettings,
   AppSnapshot,
   AutoRule,
@@ -64,7 +66,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.15.0';
+  return '1.16.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -1209,14 +1211,46 @@ async function startServer(): Promise<void> {
       });
   });
 
+  app.post('/api/downloads/:id/verify', async (req, res) => {
+    try {
+      const result = await directEngine.verifyDownloadFile(req.params.id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to verify file.' });
+    }
+  });
+
+  app.get('/api/logs', (req, res) => {
+    const levelRaw = typeof req.query.level === 'string' ? req.query.level : '';
+    const sourceRaw = typeof req.query.source === 'string' ? req.query.source : '';
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 250;
+    const validLevels = new Set(['info', 'success', 'warning', 'error']);
+    const validSources = new Set(['direct', 'torrent', 'scheduler', 'checksum', 'rss', 'converter', 'system']);
+    const logs = db.listActivityLogs({
+      level: validLevels.has(levelRaw) ? (levelRaw as ActivityLogLevel) : undefined,
+      source: validSources.has(sourceRaw) ? (sourceRaw as ActivityLogSource) : undefined,
+      q,
+      limit: Number.isFinite(limit) ? limit : 250,
+    });
+    res.json(logs);
+  });
+
+  app.delete('/api/logs', (_req, res) => {
+    db.clearActivityLogs();
+    res.json({ ok: true });
+  });
+
   app.post('/api/downloads/pause-all', (_req, res) => {
     directEngine.pauseAll();
     torrentEngine.pauseAll();
+    db.addActivityLog({ level: 'info', source: 'system', message: 'Paused all active downloads and torrents' });
     res.json({ ok: true });
   });
 
   app.post('/api/downloads/resume-all', (_req, res) => {
     directEngine.resumeAll();
+    db.addActivityLog({ level: 'info', source: 'system', message: 'Resumed paused downloads' });
     res.json({ ok: true });
   });
 
@@ -2269,6 +2303,11 @@ async function startServer(): Promise<void> {
         console.error('HTTP server error:', err);
       });
       console.log(`RJSP Download Manager v${APP_VERSION} server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
+      db.addActivityLog({
+        level: 'info',
+        source: 'system',
+        message: `Engine started (v${APP_VERSION}, ${IS_ELECTRON ? 'desktop' : 'web'})`,
+      });
       if (!IS_ELECTRON && isBuildKitStale()) {
         void regenerateBuildKit(true).catch((err) => {
           console.warn('Auto Build Kit refresh deferred:', err instanceof Error ? err.message : err);

@@ -15,16 +15,18 @@ const BYPASS_WINDOW_MS = 15000;
 
 let cachedAutoIntercept = true;
 let cachedInterceptCookies = true;
+let cachedExcludedHosts = [];
 const recentlyForwarded = new Map(); // normalizedUrl -> timestamp
 const bypassUrls = new Map(); // normalizedUrl -> expiryTimestamp
 const pendingDownloads = new Map(); // downloadId -> { handled, timer, item }
 
 function loadSettingsIntoCache() {
   if (!chrome.storage?.local) return;
-  chrome.storage.local.get({ autoIntercept: true, interceptCookies: true }, (items) => {
+  chrome.storage.local.get({ autoIntercept: true, interceptCookies: true, excludedHosts: [] }, (items) => {
     void chrome.runtime.lastError;
     if (items && typeof items.autoIntercept === 'boolean') cachedAutoIntercept = items.autoIntercept;
     if (items && typeof items.interceptCookies === 'boolean') cachedInterceptCookies = items.interceptCookies;
+    if (items && Array.isArray(items.excludedHosts)) cachedExcludedHosts = items.excludedHosts;
   });
 }
 
@@ -34,6 +36,7 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
   if (changes.autoIntercept) cachedAutoIntercept = Boolean(changes.autoIntercept.newValue);
   if (changes.interceptCookies) cachedInterceptCookies = Boolean(changes.interceptCookies.newValue);
+  if (changes.excludedHosts) cachedExcludedHosts = Array.isArray(changes.excludedHosts.newValue) ? changes.excludedHosts.newValue : [];
 });
 
 function pruneMap(map, now) {
@@ -293,6 +296,8 @@ async function interceptBrowserDownloadItem(item, suggestCallback) {
     !cachedAutoIntercept ||
     isBypassed(targetUrl) ||
     isBypassed(item.url) ||
+    Rules.isHostExcluded(targetUrl, cachedExcludedHosts) ||
+    Rules.isHostExcluded(item.referrer || '', cachedExcludedHosts) ||
     Rules.shouldSkipIntercept(targetUrl, baseFilename, item.mime)
   ) {
     pendingDownloads.delete(id);

@@ -11,8 +11,11 @@ const chipRules = document.getElementById('chip-rules');
 const chipRss = document.getElementById('chip-rss');
 const chipConv = document.getElementById('chip-conv');
 const autoToggle = document.getElementById('auto-intercept');
+const siteToggle = document.getElementById('site-toggle');
+const siteToggleLabel = document.getElementById('site-toggle-label');
 const cookiesToggle = document.getElementById('intercept-cookies');
 const urlInput = document.getElementById('url');
+let currentTabHost = '';
 
 function formatRate(bps) {
   if (!bps || bps <= 0) return '0 B/s';
@@ -104,7 +107,7 @@ async function checkHost() {
   const httpRes = await sendViaLocalHttp({ ping: true });
   if (httpRes.ok && httpRes.data) {
     const data = httpRes.data;
-    badgeEl.textContent = `v${data.version || '1.15.0'}`;
+    badgeEl.textContent = `v${data.version || '1.16.0'}`;
     badgeEl.classList.add('ok');
 
     speedsEl.textContent = `↓ ${formatRate(data.totalDownloadBps)} · ↑ ${formatRate(data.totalUploadBps)}`;
@@ -141,10 +144,80 @@ async function checkHost() {
   proxyPillEl.textContent = 'Offline';
 }
 
-chrome.storage.local.get({ autoIntercept: true, interceptCookies: true }, (cfg) => {
+function refreshSiteToggle(excludedHosts) {
+  if (!currentTabHost) {
+    siteToggle.disabled = true;
+    siteToggle.checked = false;
+    siteToggleLabel.textContent = 'No web site active';
+    return;
+  }
+  const excluded = Rules.isHostExcluded(`https://${currentTabHost}/`, excludedHosts);
+  siteToggle.disabled = false;
+  siteToggle.checked = !excluded;
+  siteToggleLabel.textContent = excluded ? `Paused on ${currentTabHost}` : `Active on ${currentTabHost}`;
+}
+
+chrome.storage.local.get({ autoIntercept: true, interceptCookies: true, excludedHosts: [] }, (cfg) => {
   void chrome.runtime.lastError;
   autoToggle.checked = Boolean(cfg ? cfg.autoIntercept : true);
   cookiesToggle.checked = Boolean(cfg ? cfg.interceptCookies : true);
+  const excludedHosts = Array.isArray(cfg?.excludedHosts) ? cfg.excludedHosts : [];
+
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    void chrome.runtime.lastError;
+    const rawUrl = tabs && tabs[0] ? tabs[0].url : '';
+    try {
+      const parsed = new URL(rawUrl);
+      if (/^https?:$/.test(parsed.protocol) && parsed.hostname) {
+        currentTabHost = parsed.hostname.toLowerCase();
+      }
+    } catch {
+      currentTabHost = '';
+    }
+    refreshSiteToggle(excludedHosts);
+  });
+});
+
+siteToggle.addEventListener('change', () => {
+  if (!currentTabHost) return;
+  chrome.storage.local.get({ excludedHosts: [] }, (cfg) => {
+    void chrome.runtime.lastError;
+    const list = Array.isArray(cfg?.excludedHosts) ? cfg.excludedHosts.filter((h) => String(h).toLowerCase() !== currentTabHost) : [];
+    const next = siteToggle.checked ? list : [...list, currentTabHost];
+    chrome.storage.local.set({ excludedHosts: next }, () => {
+      void chrome.runtime.lastError;
+      refreshSiteToggle(next);
+      statusEl.textContent = siteToggle.checked
+        ? `Enabled interception on ${currentTabHost}.`
+        : `Paused interception on ${currentTabHost}.`;
+    });
+  });
+});
+
+document.getElementById('pause-all').addEventListener('click', () => {
+  statusEl.textContent = 'Pausing all transfers…';
+  fetch(`${DESKTOP_API_BASE}/api/downloads/pause-all`, { method: 'POST' })
+    .then((r) => {
+      if (!r.ok) throw new Error('failed');
+      statusEl.textContent = 'Paused all downloads & torrents.';
+      void checkHost();
+    })
+    .catch(() => {
+      statusEl.textContent = 'Open RJSP Download Manager on Windows first.';
+    });
+});
+
+document.getElementById('resume-all').addEventListener('click', () => {
+  statusEl.textContent = 'Resuming transfers…';
+  fetch(`${DESKTOP_API_BASE}/api/downloads/resume-all`, { method: 'POST' })
+    .then((r) => {
+      if (!r.ok) throw new Error('failed');
+      statusEl.textContent = 'Resumed paused downloads.';
+      void checkHost();
+    })
+    .catch(() => {
+      statusEl.textContent = 'Open RJSP Download Manager on Windows first.';
+    });
 });
 
 autoToggle.addEventListener('change', () => {

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { CalendarClock, Plus, Trash2 } from 'lucide-react';
+import { CalendarClock, Moon, Plus, Sun, Trash2 } from 'lucide-react';
 import type { DownloadItem, ScheduleRule } from '../shared/types';
 import { formatBytes } from '../shared/utils';
 
@@ -27,6 +27,28 @@ export function SchedulerView({
   const [maxDown, setMaxDown] = useState('2048');
   const [days, setDays] = useState<number[]>([1, 2, 3, 4, 5]);
   const [error, setError] = useState<string | null>(null);
+
+  const dayRule = schedules.find((s) => s.id === 'sched-day-cap');
+  const nightRule = schedules.find((s) => s.id === 'sched-night-cap');
+  const [dayCapInput, setDayCapInput] = useState(String(dayRule?.maxDownloadKbps || 2048));
+  const [nightCapInput, setNightCapInput] = useState(String(nightRule?.maxDownloadKbps || 10240));
+
+  const saveDayNightPreset = async (mode: 'day' | 'night', enabled: boolean) => {
+    const isDay = mode === 'day';
+    const rawCap = Math.max(0, Number(isDay ? dayCapInput : nightCapInput) || 0);
+    await onSaveRule({
+      id: isDay ? 'sched-day-cap' : 'sched-night-cap',
+      name: isDay ? 'Daytime Bandwidth Cap' : 'Nighttime Bandwidth Cap',
+      enabled,
+      type: 'bandwidth',
+      startTime: isDay ? dayRule?.startTime || '08:00' : nightRule?.startTime || '22:00',
+      endTime: isDay ? dayRule?.endTime || '22:00' : nightRule?.endTime || '08:00',
+      days: [0, 1, 2, 3, 4, 5, 6],
+      maxDownloadKbps: rawCap,
+      maxUploadKbps: 0,
+      action: 'limit',
+    });
+  };
 
   const toggleDay = (d: number) => {
     setDays((prev) => (prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d].sort()));
@@ -66,6 +88,109 @@ export function SchedulerView({
           Configure global bandwidth windows and automated queue start times
         </p>
       </div>
+
+      {/* Day / Night Quick Bandwidth Presets */}
+      <section className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-8 h-8 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent)]/25 flex items-center justify-center shrink-0">
+                <Sun className="w-4 h-4 text-[var(--accent)]" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-main)]">Daytime Cap</div>
+                <div className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                  {dayRule?.startTime || '08:00'} – {dayRule?.endTime || '22:00'} daily
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(dayRule?.enabled)}
+              aria-label="Toggle Daytime Bandwidth Cap"
+              onClick={() => void saveDayNightPreset('day', !dayRule?.enabled)}
+              className={`vk-btn w-10 h-5 rounded-full relative transition-colors shrink-0 ${
+                dayRule?.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--bg-hover)]'
+              }`}
+            >
+              <span
+                className={`w-4 h-4 rounded-full bg-white absolute top-0.5 transition-transform ${
+                  dayRule?.enabled ? 'translate-x-5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <input
+              type="number"
+              min="0"
+              value={dayCapInput}
+              onChange={(e) => setDayCapInput(e.target.value)}
+              aria-label="Daytime cap in KB/s"
+              className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+            />
+            <span className="text-[11px] text-[var(--text-muted)] shrink-0">KB/s</span>
+            <button
+              type="button"
+              onClick={() => void saveDayNightPreset('day', true)}
+              className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] font-medium shrink-0"
+            >
+              Apply
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-8 h-8 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent)]/25 flex items-center justify-center shrink-0">
+                <Moon className="w-4 h-4 text-[var(--accent)]" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-main)]">Nighttime Cap</div>
+                <div className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                  {nightRule?.startTime || '22:00'} – {nightRule?.endTime || '08:00'} daily
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(nightRule?.enabled)}
+              aria-label="Toggle Nighttime Bandwidth Cap"
+              onClick={() => void saveDayNightPreset('night', !nightRule?.enabled)}
+              className={`vk-btn w-10 h-5 rounded-full relative transition-colors shrink-0 ${
+                nightRule?.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--bg-hover)]'
+              }`}
+            >
+              <span
+                className={`w-4 h-4 rounded-full bg-white absolute top-0.5 transition-transform ${
+                  nightRule?.enabled ? 'translate-x-5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <input
+              type="number"
+              min="0"
+              value={nightCapInput}
+              onChange={(e) => setNightCapInput(e.target.value)}
+              aria-label="Nighttime cap in KB/s"
+              className="flex-1 h-8 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)]"
+            />
+            <span className="text-[11px] text-[var(--text-muted)] shrink-0">KB/s</span>
+            <button
+              type="button"
+              onClick={() => void saveDayNightPreset('night', true)}
+              className="vk-btn h-8 px-3 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] hover:bg-[var(--bg-hover)] text-[var(--text-main)] font-medium shrink-0"
+            >
+              Apply
+            </button>
+          </div>
+        </div>
+      </section>
 
       {/* Add Schedule Rule */}
       <form

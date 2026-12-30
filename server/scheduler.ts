@@ -21,6 +21,7 @@ export class DownloadScheduler {
   private torrent: TorrentEngine;
   private onTick: () => void;
   private wasIdle = false;
+  private lastScheduleSignature = '';
 
   constructor(direct: DirectDownloadEngine, torrent: TorrentEngine, onTick: () => void) {
     this.direct = direct;
@@ -49,12 +50,14 @@ export class DownloadScheduler {
 
     // 1. Evaluate global bandwidth / queue window schedules
     let effectiveDownKbps = settings.globalDownloadLimitKbps;
+    const activeRuleNames: string[] = [];
     const rules = db.listSchedules();
     for (const rule of rules) {
       if (!rule.enabled) continue;
       if (!rule.days.includes(day)) continue;
       if (!isTimeInRange(nowMinutes, rule.startTime, rule.endTime)) continue;
 
+      activeRuleNames.push(`${rule.id}:${rule.action}:${rule.maxDownloadKbps}`);
       if (rule.type === 'bandwidth' && rule.action === 'limit') {
         if (rule.maxDownloadKbps > 0) {
           effectiveDownKbps = effectiveDownKbps > 0
@@ -67,6 +70,30 @@ export class DownloadScheduler {
       } else if (rule.action === 'resume-all') {
         this.direct.resumeAll();
       }
+    }
+
+    const sig = `${activeRuleNames.sort().join('|')}->${effectiveDownKbps}`;
+    if (sig !== this.lastScheduleSignature) {
+      if (this.lastScheduleSignature !== '') {
+        if (activeRuleNames.length > 0) {
+          db.addActivityLog({
+            level: 'info',
+            source: 'scheduler',
+            message: effectiveDownKbps > 0
+              ? `Schedule active — bandwidth cap ${effectiveDownKbps} KB/s`
+              : 'Schedule window active',
+          });
+        } else {
+          db.addActivityLog({
+            level: 'info',
+            source: 'scheduler',
+            message: effectiveDownKbps > 0
+              ? `Schedule window ended — restored global cap ${effectiveDownKbps} KB/s`
+              : 'Schedule window ended — unlimited speed restored',
+          });
+        }
+      }
+      this.lastScheduleSignature = sig;
     }
 
     this.direct.setEffectiveDownloadLimitKbps(effectiveDownKbps);

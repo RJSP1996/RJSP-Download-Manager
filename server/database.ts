@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  ActivityLogEntry,
+  ActivityLogLevel,
+  ActivityLogSource,
   AnalyticsSummary,
   AppSettings,
   AutoRule,
@@ -328,6 +331,17 @@ class VektorDatabase {
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS activity_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        level TEXT NOT NULL,
+        source TEXT NOT NULL,
+        message TEXT NOT NULL,
+        detail TEXT,
+        item_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(created_at DESC);
 
       CREATE TABLE IF NOT EXISTS speed_samples (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1717,6 +1731,83 @@ class VektorDatabase {
       byProtocol: protoRows.map((r) => ({ protocol: String(r.protocol), count: Number(r.cnt), bytes: Number(r.bytes) })),
       byEngine: engRows.map((r) => ({ engine: String(r.engine), count: Number(r.cnt), bytes: Number(r.bytes) })),
     };
+  }
+
+  addActivityLog(entry: {
+    level: ActivityLogLevel;
+    source: ActivityLogSource;
+    message: string;
+    detail?: string | null;
+    itemId?: string | null;
+  }): ActivityLogEntry {
+    const createdAt = Date.now();
+    const res = this.prepareCached(`
+      INSERT INTO activity_logs (level, source, message, detail, item_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      entry.level,
+      entry.source,
+      entry.message.slice(0, 500),
+      entry.detail ? entry.detail.slice(0, 2000) : null,
+      entry.itemId ?? null,
+      createdAt,
+    );
+    // Keep table lean: retain only newest 500 entries
+    this.prepareCached(`
+      DELETE FROM activity_logs
+      WHERE id NOT IN (SELECT id FROM activity_logs ORDER BY id DESC LIMIT 500)
+    `).run();
+    return {
+      id: Number(res.lastInsertRowid),
+      level: entry.level,
+      source: entry.source,
+      message: entry.message.slice(0, 500),
+      detail: entry.detail ? entry.detail.slice(0, 2000) : null,
+      itemId: entry.itemId ?? null,
+      createdAt,
+    };
+  }
+
+  listActivityLogs(opts?: {
+    level?: ActivityLogLevel;
+    source?: ActivityLogSource;
+    q?: string;
+    limit?: number;
+  }): ActivityLogEntry[] {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.level) {
+      conditions.push('level = ?');
+      params.push(opts.level);
+    }
+    if (opts?.source) {
+      conditions.push('source = ?');
+      params.push(opts.source);
+    }
+    if (opts?.q && opts.q.trim()) {
+      const like = `%${opts.q.trim().toLowerCase()}%`;
+      conditions.push('(LOWER(message) LIKE ? OR LOWER(COALESCE(detail, \'\')) LIKE ?)');
+      params.push(like, like);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(500, opts?.limit ?? 200));
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM activity_logs ${where} ORDER BY id DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      level: String(r.level) as ActivityLogLevel,
+      source: String(r.source) as ActivityLogSource,
+      message: String(r.message),
+      detail: r.detail ? String(r.detail) : null,
+      itemId: r.item_id ? String(r.item_id) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  clearActivityLogs(): void {
+    this.prepareCached('DELETE FROM activity_logs').run();
   }
 
   close(): void {

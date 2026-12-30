@@ -18,6 +18,7 @@ interface DownloadDetailDrawerProps {
   onRestart: (id: string) => Promise<void>;
   onSetSpeedLimit?: (id: string, kbps: number) => Promise<void>;
   onExtractArchive?: (id: string) => Promise<void>;
+  onVerify?: (id: string) => Promise<void>;
   onConvert?: (id: string, format: MediaConvertFormat, bitrateKbps?: number) => Promise<void>;
   onQueueConvert?: (id: string, format: MediaConvertFormat, bitrateKbps?: number) => Promise<void>;
   onRevealFolder: (item: DownloadItem) => void;
@@ -33,6 +34,7 @@ export function DownloadDetailDrawer({
   onRestart,
   onSetSpeedLimit,
   onExtractArchive,
+  onVerify,
   onConvert,
   onQueueConvert,
   onRevealFolder,
@@ -41,6 +43,7 @@ export function DownloadDetailDrawer({
 }: DownloadDetailDrawerProps) {
   const [speedCapDraft, setSpeedCapDraft] = useState('0');
   const [extracting, setExtracting] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [convertFormat, setConvertFormat] = useState<MediaConvertFormat>('mp3');
   const [convertBitrate, setConvertBitrate] = useState(192);
   const [converting, setConverting] = useState(false);
@@ -363,6 +366,20 @@ export function DownloadDetailDrawer({
                 className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--accent)]/40 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] flex items-center gap-1.5"
               >
                 <Eye className="w-3.5 h-3.5" /> Preview
+              </button>
+            )}
+            {onVerify && (
+              <button
+                type="button"
+                disabled={verifying}
+                onClick={() => {
+                  setVerifying(true);
+                  void onVerify(item.id).finally(() => setVerifying(false));
+                }}
+                title="Verify SHA-256 / MD5 or sidecar checksum"
+                className="vk-btn h-8 px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border)] text-xs font-medium text-[var(--text-main)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)]" /> {verifying ? 'Checking…' : 'Verify'}
               </button>
             )}
             {canExtract && onExtractArchive && (

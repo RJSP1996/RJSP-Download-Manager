@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Repeat2,
   Rss,
+  ScrollText,
   Search,
   Settings,
   Trash2,
@@ -82,6 +83,7 @@ const NAV_ENTRIES: Array<{ section: NavSection; label: string; subtitle: string;
   { section: 'analytics', label: 'Analytics', subtitle: 'Bandwidth & category stats', icon: BarChart3 },
   { section: 'categories', label: 'Categories', subtitle: 'Folder mapping rules', icon: FolderOpen },
   { section: 'history', label: 'History', subtitle: 'Past completed transfers', icon: History },
+  { section: 'logs', label: 'Activity Logs', subtitle: 'Retries, checksum checks & errors', icon: ScrollText },
   { section: 'settings', label: 'Settings', subtitle: 'Preferences & backup/restore', icon: Settings },
 ];
 

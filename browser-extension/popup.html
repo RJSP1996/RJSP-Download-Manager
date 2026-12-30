@@ -154,9 +154,18 @@
       <span class="chip" id="chip-conv">0 Conv</span>
     </div>
 
+    <div class="row">
+      <button id="pause-all" type="button" class="secondary">Pause All</button>
+      <button id="resume-all" type="button" class="secondary">Resume All</button>
+    </div>
+
     <label class="toggle-row">
       <span>Auto-intercept browser downloads</span>
       <input id="auto-intercept" type="checkbox" checked />
+    </label>
+    <label class="toggle-row">
+      <span id="site-toggle-label">Intercept on current site</span>
+      <input id="site-toggle" type="checkbox" checked disabled />
     </label>
     <label class="toggle-row">
       <span>Forward cookies for gated downloads</span>

@@ -1,4 +1,7 @@
 import type {
+  ActivityLogEntry,
+  ActivityLogLevel,
+  ActivityLogSource,
   AnalyticsSummary,
   AppSettings,
   AppSnapshot,
@@ -151,6 +154,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  verifyDownload: (id: string) =>
+    requestJson<{
+      ok: boolean;
+      algorithm: 'sha256' | 'md5';
+      expected: string | null;
+      actual: string;
+      sidecarUsed: string | null;
+      message: string;
+    }>(`/api/downloads/${encodeURIComponent(id)}/verify`, { method: 'POST' }),
+
+  listActivityLogs: (opts?: { level?: ActivityLogLevel; source?: ActivityLogSource; q?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.level) params.set('level', opts.level);
+    if (opts?.source) params.set('source', opts.source);
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return requestJson<ActivityLogEntry[]>(`/api/logs${qs ? `?${qs}` : ''}`);
+  },
+
+  clearActivityLogs: () => requestJson<{ ok: true }>('/api/logs', { method: 'DELETE' }),
 
   pauseAll: () => requestJson<{ ok: true }>('/api/downloads/pause-all', { method: 'POST' }),
   resumeAll: () => requestJson<{ ok: true }>('/api/downloads/resume-all', { method: 'POST' }),

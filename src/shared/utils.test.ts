@@ -11,6 +11,7 @@ import {
   computeEtaSeconds,
   computeOverallProgress,
   computePieceBuckets,
+  computeRetryBackoffMs,
   computeTorrentHealth,
   detectLinkType,
   ensureMediaExtension,
@@ -26,6 +27,7 @@ import {
   formatSpeed,
   getPreviewKind,
   getProtocolLabel,
+  isRetryableDownloadError,
   isYouTubeChannelUrl,
   isYouTubeCollectionUrl,
   isYouTubePlaylistUrl,
@@ -33,6 +35,7 @@ import {
   matchAutoRule,
   matchesRssFilters,
   matchSitePresetDomain,
+  parseChecksumSidecar,
   parseCustomHeadersText,
   parseMagnetUri,
   parseMirrorUrlsText,
@@ -979,6 +982,44 @@ test('parsePlaylistRange parses spans, reversed ranges, singles, and clamps out-
   assert.deepEqual([...res].sort((a, b) => a - b), [0, 1, 2, 4, 7, 8, 9]);
   assert.equal(parsePlaylistRange('1-5', 0).size, 0);
   assert.equal(parsePlaylistRange('abc', 10).size, 0);
+});
+
+test('parseChecksumSidecar parses GNU, BSD, multi-file, and bare SHA-256 / MD5 digests', () => {
+  const sha = 'a'.repeat(64);
+  const sha2 = 'b'.repeat(64);
+  const md5 = 'c'.repeat(32);
+
+  assert.deepEqual(
+    parseChecksumSidecar(`# comment\n${sha}  other.zip\n${sha2} *target.iso\n`, 'target.iso'),
+    { algorithm: 'sha256', hash: sha2 },
+  );
+  assert.deepEqual(
+    parseChecksumSidecar(`SHA256 (release.tar.gz) = ${sha.toUpperCase()}`, 'release.tar.gz'),
+    { algorithm: 'sha256', hash: sha },
+  );
+  assert.deepEqual(
+    parseChecksumSidecar(`MD5 (bundle.zip) = ${md5}`, 'bundle.zip'),
+    { algorithm: 'md5', hash: md5 },
+  );
+  assert.deepEqual(
+    parseChecksumSidecar(md5),
+    { algorithm: 'md5', hash: md5 },
+  );
+  assert.equal(parseChecksumSidecar('not a checksum'), null);
+});
+
+test('isRetryableDownloadError and computeRetryBackoffMs handle transient vs permanent errors', () => {
+  assert.equal(isRetryableDownloadError('HTTP 404 Not Found'), false);
+  assert.equal(isRetryableDownloadError('403 Forbidden'), false);
+  assert.equal(isRetryableDownloadError('SHA-256 mismatch'), false);
+  assert.equal(isRetryableDownloadError('ECONNRESET socket hang up'), true);
+  assert.equal(isRetryableDownloadError('HTTP 503 Service Unavailable'), true);
+
+  assert.equal(computeRetryBackoffMs(1, 0), 2000);
+  assert.equal(computeRetryBackoffMs(2, 0), 4000);
+  assert.equal(computeRetryBackoffMs(3, 0), 8000);
+  assert.equal(computeRetryBackoffMs(10, 0), 60000);
+  assert.equal(computeRetryBackoffMs(1, 0.25), 2500);
 });
 
 

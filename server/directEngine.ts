@@ -10,12 +10,15 @@ import {
   buildSitePresetHeaders,
   categorizeFile,
   computeEtaSeconds,
+  computeRetryBackoffMs,
   detectLinkType,
   ensureMediaExtension,
   extractFilenameFromUrl,
   findMatchingSitePreset,
   INTERNAL_TEST_SCHEME,
+  isRetryableDownloadError,
   matchAutoRule,
+  parseChecksumSidecar,
   parseMagnetUri,
   sanitizeFilename,
   smoothSpeedBps,
@@ -853,19 +856,29 @@ export class DirectDownloadEngine {
         const current = db.getDownload(id);
         const settings = db.getSettings();
         const retries = (current?.retries ?? 0) + 1;
+        const maxRetries = current?.maxRetries ?? settings.maxRetries;
         const message = err instanceof Error ? err.message : 'Download failed unexpectedly.';
+        const retryable = isRetryableDownloadError(message);
 
-        if (settings.autoRetry && retries <= (current?.maxRetries ?? settings.maxRetries)) {
+        if (settings.autoRetry && retryable && retries <= maxRetries) {
+          const backoffMs = computeRetryBackoffMs(retries, Math.random() * 0.25);
+          const backoffSec = Math.max(1, Math.round(backoffMs / 1000));
           db.updateDownload(id, {
             status: 'connecting',
             retries,
             speedBps: 0,
             activeConnections: 0,
-            errorMessage: `Retry ${retries}/${current?.maxRetries ?? settings.maxRetries}: ${message}`,
+            errorMessage: `Retry ${retries}/${maxRetries} in ${backoffSec}s: ${message}`,
+          });
+          db.addActivityLog({
+            level: 'warning',
+            source: 'direct',
+            itemId: id,
+            message: `Retrying "${current?.filename ?? id}" (${retries}/${maxRetries}) in ${backoffSec}s`,
+            detail: message,
           });
           this.activeJobs.delete(id);
           this.onChange();
-          const backoffMs = Math.min(8000, 1000 * Math.pow(2, retries - 1));
           const retryTimer = setTimeout(() => {
             this.retryTimers.delete(id);
             const latest = db.getDownload(id);
@@ -882,7 +895,14 @@ export class DirectDownloadEngine {
           speedBps: 0,
           activeConnections: 0,
           etaSeconds: null,
-          errorMessage: message,
+          errorMessage: retryable ? message : `${message} (non-retryable)`,
+        });
+        db.addActivityLog({
+          level: 'error',
+          source: 'direct',
+          itemId: id,
+          message: `Download failed: "${current?.filename ?? id}"`,
+          detail: message,
         });
       }
     } finally {
@@ -1746,8 +1766,23 @@ export class DirectDownloadEngine {
       out.on('error', reject);
     });
 
-    const checksumActual = hash.digest('hex');
-    const expected = latest.checksumExpected?.trim().toLowerCase() || null;
+    let checksumActual = hash.digest('hex');
+    let expected = latest.checksumExpected?.trim().toLowerCase() || null;
+    let algoLabel: 'SHA-256' | 'MD5' = expected?.length === 32 ? 'MD5' : 'SHA-256';
+    let sidecarSource: string | null = null;
+
+    if (!expected) {
+      const sidecar = this.findSidecarChecksum(destPath, path.basename(destPath));
+      if (sidecar) {
+        expected = sidecar.hash;
+        algoLabel = sidecar.algorithm === 'md5' ? 'MD5' : 'SHA-256';
+        sidecarSource = sidecar.sidecarName;
+      }
+    }
+
+    if (expected && algoLabel === 'MD5') {
+      checksumActual = await this.computeFileDigest(destPath, 'md5');
+    }
     const verified = expected ? checksumActual === expected : true;
 
     // Clean up temporary part files after successful assembly
@@ -1765,6 +1800,12 @@ export class DirectDownloadEngine {
       }
     }
 
+    const verifyNote = verified
+      ? sidecarSource
+        ? `Verified via ${sidecarSource} (${algoLabel})`
+        : extractNote
+      : `${algoLabel} mismatch (expected ${expected}, got ${checksumActual.slice(0, 16)}…).`;
+
     const completedAt = Date.now();
     db.updateDownload(latest.id, {
       filename: path.basename(destPath),
@@ -1774,9 +1815,10 @@ export class DirectDownloadEngine {
       etaSeconds: 0,
       activeConnections: 0,
       status: verified ? 'completed' : 'failed',
+      checksumExpected: expected,
       checksumActual,
       checksumVerified: verified,
-      errorMessage: verified ? extractNote : `SHA-256 mismatch (expected ${expected}, got ${checksumActual.slice(0, 16)}…).`,
+      errorMessage: verifyNote,
       completedAt: verified ? completedAt : null,
     });
 
@@ -1792,6 +1834,17 @@ export class DirectDownloadEngine {
       destination: destPath,
       checksum: checksumActual,
       completedAt,
+    });
+    db.addActivityLog({
+      level: verified ? 'success' : 'error',
+      source: expected ? 'checksum' : 'direct',
+      itemId: latest.id,
+      message: verified
+        ? sidecarSource
+          ? `Completed & verified "${path.basename(destPath)}" via ${sidecarSource}`
+          : `Completed "${path.basename(destPath)}"`
+        : `${algoLabel} verification failed for "${path.basename(destPath)}"`,
+      detail: expected ? `Expected ${expected} / Actual ${checksumActual}` : null,
     });
     if (verified) {
       db.recordDailyTransfer({ downloadBytes: totalWritten, completedCount: 1 });
@@ -1941,6 +1994,97 @@ export class DirectDownloadEngine {
       throw new Error('Completed archive file not found on disk.');
     }
     return extractArchiveFile(filePath);
+  }
+
+  private findSidecarChecksum(
+    destPath: string,
+    filename: string,
+  ): { algorithm: 'sha256' | 'md5'; hash: string; sidecarName: string } | null {
+    const exts = ['.sha256', '.sha256sum', '.md5', '.md5sum'];
+    for (const ext of exts) {
+      const candidate = `${destPath}${ext}`;
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const stat = fs.statSync(candidate);
+        if (stat.size <= 0 || stat.size > 128 * 1024) continue;
+        const content = fs.readFileSync(candidate, 'utf8');
+        const parsed = parseChecksumSidecar(content, filename);
+        if (parsed) {
+          return { ...parsed, sidecarName: path.basename(candidate) };
+        }
+      } catch {
+        // Ignore unreadable sidecars
+      }
+    }
+    return null;
+  }
+
+  private async computeFileDigest(filePath: string, algorithm: 'sha256' | 'md5'): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const hash = crypto.createHash(algorithm);
+      const rs = fs.createReadStream(filePath);
+      rs.on('data', (chunk) => hash.update(chunk));
+      rs.on('error', reject);
+      rs.on('end', () => resolve(hash.digest('hex')));
+    });
+  }
+
+  async verifyDownloadFile(id: string): Promise<{
+    ok: boolean;
+    algorithm: 'sha256' | 'md5';
+    expected: string | null;
+    actual: string;
+    sidecarUsed: string | null;
+    message: string;
+  }> {
+    const item = db.getDownload(id);
+    if (!item) throw new Error('Download item not found.');
+    const target = path.join(item.destinationDir, item.filename);
+    const safePath = this.assertAllowedDownloadPath(target, item.destinationDir);
+    if (!fs.existsSync(safePath)) {
+      throw new Error('File not found on disk.');
+    }
+
+    let expected = item.checksumExpected?.trim().toLowerCase() || null;
+    let algorithm: 'sha256' | 'md5' = expected?.length === 32 ? 'md5' : 'sha256';
+    let sidecarUsed: string | null = null;
+
+    if (!expected) {
+      const sidecar = this.findSidecarChecksum(safePath, item.filename);
+      if (sidecar) {
+        expected = sidecar.hash;
+        algorithm = sidecar.algorithm;
+        sidecarUsed = sidecar.sidecarName;
+      }
+    }
+
+    const actual = await this.computeFileDigest(safePath, algorithm);
+    const ok = expected ? actual === expected : true;
+    const algoLabel = algorithm === 'md5' ? 'MD5' : 'SHA-256';
+    const message = expected
+      ? ok
+        ? sidecarUsed
+          ? `${algoLabel} verified via ${sidecarUsed}.`
+          : `${algoLabel} matches expected digest.`
+        : `${algoLabel} mismatch (expected ${expected.slice(0, 12)}…, got ${actual.slice(0, 12)}…).`
+      : `Computed ${algoLabel}: ${actual.slice(0, 16)}…`;
+
+    db.updateDownload(id, {
+      checksumExpected: expected,
+      checksumActual: actual,
+      checksumVerified: ok,
+      errorMessage: ok ? item.errorMessage?.startsWith('SHA-256 mismatch') || item.errorMessage?.startsWith('MD5 mismatch') ? null : item.errorMessage : message,
+    });
+    db.addActivityLog({
+      level: ok ? 'success' : 'error',
+      source: 'checksum',
+      itemId: id,
+      message: `${ok ? 'Integrity verified' : 'Integrity mismatch'}: "${item.filename}"`,
+      detail: `${algoLabel}${sidecarUsed ? ` (${sidecarUsed})` : ''} — expected ${expected ?? 'none'} / actual ${actual}`,
+    });
+    this.onChange();
+
+    return { ok, algorithm, expected, actual, sidecarUsed, message };
   }
 
   pauseAll(): void {

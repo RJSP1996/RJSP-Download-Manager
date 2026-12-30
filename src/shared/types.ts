@@ -54,6 +54,7 @@ export type NavSection =
   | 'analytics'
   | 'categories'
   | 'history'
+  | 'logs'
   | 'settings';
 
 export type ThemeMode = 'charcoal' | 'amoled' | 'light';
@@ -93,6 +94,7 @@ export interface DownloadItem {
   queuePosition: number;
   retries: number;
   maxRetries: number;
+  nextRetryAt?: number | null;
   checksumExpected: string | null;
   checksumActual: string | null;
   checksumVerified: boolean | null;
@@ -232,6 +234,27 @@ export interface HistoryEntry {
   destination: string;
   checksum: string | null;
   completedAt: number;
+}
+
+export type ActivityLogLevel = 'info' | 'success' | 'warning' | 'error';
+
+export type ActivityLogSource =
+  | 'direct'
+  | 'torrent'
+  | 'scheduler'
+  | 'checksum'
+  | 'rss'
+  | 'converter'
+  | 'system';
+
+export interface ActivityLogEntry {
+  id: number;
+  level: ActivityLogLevel;
+  source: ActivityLogSource;
+  message: string;
+  detail: string | null;
+  itemId: string | null;
+  createdAt: number;
 }
 
 export interface ScheduleRule {
