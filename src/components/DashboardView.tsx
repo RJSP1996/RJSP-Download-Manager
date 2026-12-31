@@ -68,7 +68,7 @@ export function DashboardView({
     }
   };
 
-  const appVersion = snapshot.runtime.appVersion || '1.18.0';
+  const appVersion = snapshot.runtime.appVersion || '1.19.0';
   const kitSizeLabel = snapshot.runtime.buildKit?.fileSizeFormatted || '2.0 MB';
 
   return (

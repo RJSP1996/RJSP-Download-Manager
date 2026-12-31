@@ -66,7 +66,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.18.0';
+  return '1.19.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -91,7 +91,14 @@ function isValidZipFile(filePath: string): boolean {
   }
 }
 
-function getBuildKitPaths(): { meta: BuildKitInfo; zipPath: string } {
+let buildKitCache: { expiresAt: number; data: { meta: BuildKitInfo; zipPath: string } } | null = null;
+
+function getBuildKitPaths(forceRefresh = false): { meta: BuildKitInfo; zipPath: string } {
+  const now = Date.now();
+  if (!forceRefresh && buildKitCache && now < buildKitCache.expiresAt) {
+    return buildKitCache.data;
+  }
+
   const defaultFileName = `rjsp-download-manager-v${APP_VERSION}-windows-buildkit.zip`;
   const defaultZipPath = path.join(PUBLIC_DIR, defaultFileName);
 
@@ -100,10 +107,12 @@ function getBuildKitPaths(): { meta: BuildKitInfo; zipPath: string } {
       const parsed = JSON.parse(fs.readFileSync(BUILDKIT_META_PATH, 'utf8')) as BuildKitInfo;
       const candidateZip = path.join(PUBLIC_DIR, parsed.fileName || defaultFileName);
       if (parsed.version === APP_VERSION && isValidZipFile(candidateZip)) {
-        return {
+        const result = {
           meta: { ...parsed, exists: true },
           zipPath: candidateZip,
         };
+        buildKitCache = { expiresAt: now + 15_000, data: result };
+        return result;
       }
     }
   } catch {
@@ -112,7 +121,7 @@ function getBuildKitPaths(): { meta: BuildKitInfo; zipPath: string } {
 
   const exists = isValidZipFile(defaultZipPath);
   const stat = exists ? fs.statSync(defaultZipPath) : null;
-  return {
+  const result = {
     meta: {
       appName: 'RJSP Download Manager',
       author: 'RJSP (Rodney Jan S. Parian)',
@@ -126,6 +135,8 @@ function getBuildKitPaths(): { meta: BuildKitInfo; zipPath: string } {
     },
     zipPath: defaultZipPath,
   };
+  buildKitCache = { expiresAt: now + 15_000, data: result };
+  return result;
 }
 
 let buildKitBuildPromise: Promise<BuildKitInfo> | null = null;
@@ -185,7 +196,8 @@ async function regenerateBuildKit(rebuildFrontend = true): Promise<BuildKitInfo>
         await execAsync('npm run build', { cwd: APP_ROOT });
       }
       await execAsync('python3 scripts/package-buildkit.py', { cwd: APP_ROOT });
-      const { meta } = getBuildKitPaths();
+      buildKitCache = null;
+      const { meta } = getBuildKitPaths(true);
       scheduleBroadcast();
       return meta;
     } finally {
@@ -202,6 +214,7 @@ let broadcastTimer: NodeJS.Timeout | null = null;
 let lastBroadcastTs = 0;
 
 let storageCache: { dir: string; expiresAt: number; info: StorageInfo } | null = null;
+let analyticsCache: { expiresAt: number; summary: ReturnType<typeof db.getAnalyticsSummary> } | null = null;
 let browserHostCache: {
   expiresAt: number;
   browserIntegrationInstalled: boolean;
@@ -305,7 +318,11 @@ function buildSnapshot(): AppSnapshot {
   const autoRules = db.listAutoRules();
   const rssFeeds = db.listRssFeeds();
   const conversionJobs = db.listConversionJobs(60);
-  const analyticsSummary = db.getAnalyticsSummary(30);
+  const nowTs = Date.now();
+  if (!analyticsCache || nowTs >= analyticsCache.expiresAt) {
+    analyticsCache = { expiresAt: nowTs + 10_000, summary: db.getAnalyticsSummary(30) };
+  }
+  const analyticsSummary = analyticsCache.summary;
 
   const stats = {
     activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
@@ -503,9 +520,11 @@ async function startServer(): Promise<void> {
       totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
       activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
       activeTorrents: torrents.filter((t) => t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking').length,
+      seedingTorrents: torrents.filter((t) => t.status === 'seeding').length,
       activeConversions: jobs.filter((j) => j.status === 'converting' || j.status === 'queued').length,
       enabledRules: rules.filter((r) => r.enabled).length,
       enabledRssFeeds: feeds.filter((f) => f.enabled).length,
+      globalDownloadLimitKbps: settings.globalDownloadLimitKbps ?? 0,
       proxy: {
         enabled: Boolean(settings.proxy?.enabled && settings.proxy?.host),
         type: settings.proxy?.type ?? 'socks5',
@@ -2225,9 +2244,14 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(APP_ROOT, 'dist');
-    app.use(express.static(distDir));
+    const distIndex = path.join(distDir, 'index.html');
+    app.use(express.static(distDir, { maxAge: '1h' }));
     app.get(/^(?!\/api\/).*/, (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(distIndex)) {
+        res.status(500).type('html').send(`<!doctype html><html><body style="background:#17191d;color:#f3f4f6;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="max-width:460px;padding:24px;border:1px solid #343a43;border-radius:12px;background:#202329"><h2 style="margin:0 0 8px;font-size:15px">Missing UI bundle</h2><p style="margin:0;font-size:13px;color:#9ca3af">Could not find <code>${distIndex}</code>. Run <code>npm run build</code> or rebuild the Windows package.</p></div></body></html>`);
+        return;
+      }
+      res.sendFile(distIndex);
     });
   }
 

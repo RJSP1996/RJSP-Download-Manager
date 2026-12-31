@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   AlertCircle,
   ArrowDownCircle,
@@ -93,7 +94,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
   },
 ];
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   active,
   onSelect,
   counts,
@@ -222,4 +223,4 @@ export function Sidebar({
       )}
     </>
   );
-}
+});

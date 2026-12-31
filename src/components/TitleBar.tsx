@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { memo, useEffect, useState, type RefObject } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -44,7 +44,7 @@ interface TitleBarProps {
   onNotifyPreviewWindowAction: (action: string) => void;
 }
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   appVersion,
   searchQuery,
   onSearchChange,
@@ -328,4 +328,4 @@ export function TitleBar({
       </div>
     </header>
   );
-}
+});

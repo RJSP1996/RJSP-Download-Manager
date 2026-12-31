@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $ProjectRoot
 $appVersion = (node -p "require('./package.json').version").Trim()
-if (-not $appVersion) { $appVersion = "1.18.0" }
+if (-not $appVersion) { $appVersion = "1.19.0" }
 
 Write-Host "=====================================================================" -ForegroundColor Cyan
 Write-Host "         RJSP Download Manager - Windows Desktop Build Kit v$appVersion   " -ForegroundColor Cyan
@@ -38,7 +38,7 @@ npm run build
 Write-Host "[4/5] Compiling Electron native shell..." -ForegroundColor Yellow
 New-Item -ItemType Directory -Force -Path "dist-electron-main" | Out-Null
 npx esbuild electron/main.ts --bundle --platform=node --format=esm --external:electron --outfile=dist-electron-main/main.js
-npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron-main/preload.js
+npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron-main/preload.cjs
 npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron-main/server.mjs
 
 # 6b. Ensure bundled FFmpeg binary (ffmpeg.exe) exists for YouTube MP4/MP3 merging

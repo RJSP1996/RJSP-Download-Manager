@@ -137,21 +137,30 @@ export default function App() {
     [notify],
   );
 
-  const refreshSnapshot = useCallback(async () => {
+  const tryLoadSnapshot = useCallback(async (silentOnBoot = false): Promise<boolean> => {
     try {
       const next = await api.getSnapshot();
       setSnapshot(next);
       setLoadError(null);
+      return true;
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to RJSP Download Manager engine.');
+      if (!silentOnBoot) {
+        setLoadError(err instanceof Error ? err.message : 'Unable to connect to RJSP Download Manager engine.');
+      }
+      return false;
     }
   }, []);
 
-  // Subscribe to SSE telemetry stream with fallback reconnect
+  const refreshSnapshot = useCallback(async (): Promise<void> => {
+    await tryLoadSnapshot(false);
+  }, [tryLoadSnapshot]);
+
+  // Subscribe to SSE telemetry stream with resilient initial boot retry & fallback reconnect
   useEffect(() => {
     let es: EventSource | null = null;
     let closed = false;
     let retryTimer: number | null = null;
+    let bootRetryTimer: number | null = null;
 
     const connect = () => {
       if (closed) return;
@@ -184,20 +193,31 @@ export default function App() {
       es.onerror = () => {
         es?.close();
         if (!closed) {
-          retryTimer = window.setTimeout(connect, 2500);
+          retryTimer = window.setTimeout(connect, 2000);
         }
       };
     };
 
-    void refreshSnapshot();
+    const bootstrapSnapshot = async (attempt = 0) => {
+      if (closed) return;
+      const ok = await tryLoadSnapshot(attempt < 5);
+      if (!ok && !closed && attempt < 5) {
+        bootRetryTimer = window.setTimeout(() => {
+          void bootstrapSnapshot(attempt + 1);
+        }, 900);
+      }
+    };
+
+    void bootstrapSnapshot(0);
     connect();
 
     return () => {
       closed = true;
       es?.close();
       if (retryTimer) window.clearTimeout(retryTimer);
+      if (bootRetryTimer) window.clearTimeout(bootRetryTimer);
     };
-  }, [notify, refreshSnapshot]);
+  }, [notify, tryLoadSnapshot]);
 
   // Native desktop (Electron) or browser Web Notifications for completion and error transitions
   useTransferNotifications(snapshot);
@@ -727,6 +747,37 @@ export default function App() {
     [snapshot?.downloads, previewDownloadId],
   );
 
+  const sidebarCounts = useMemo(
+    () => ({
+      all: snapshot?.downloads.length ?? 0,
+      downloading: snapshot?.stats.activeDownloads ?? 0,
+      completed: snapshot?.stats.completedDownloads ?? 0,
+      paused: snapshot?.stats.pausedDownloads ?? 0,
+      failed: snapshot?.stats.failedDownloads ?? 0,
+      torrents: snapshot?.torrents.length ?? 0,
+      seeding: snapshot?.stats.seedingTorrents ?? 0,
+      queue: snapshot?.stats.queuedDownloads ?? 0,
+      scheduled: snapshot?.stats.scheduledDownloads ?? 0,
+      rules: snapshot?.stats.enabledRules ?? (snapshot?.autoRules?.filter((r) => r.enabled).length ?? 0),
+      rss: snapshot?.stats.enabledRssFeeds ?? (snapshot?.rssFeeds?.filter((f) => f.enabled).length ?? 0),
+      converter: (snapshot?.stats.activeConversions ?? 0) + (snapshot?.stats.queuedConversions ?? 0),
+    }),
+    [snapshot],
+  );
+
+  const handleSelectNav = useCallback((sec: NavSection) => {
+    setCategoryFilter(null);
+    setActiveNav(sec);
+  }, []);
+
+  const handleOpenCommandPalette = useCallback(() => setCommandPaletteOpen(true), []);
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const handleToggleMobileNav = useCallback(() => setMobileNavOpen((v) => !v), []);
+  const handleCloseMobileNav = useCallback(() => setMobileNavOpen(false), []);
+  const handleDismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   // Loading & Error Shell
   if (!snapshot) {
     return (
@@ -750,21 +801,6 @@ export default function App() {
       </div>
     );
   }
-
-  const sidebarCounts = {
-    all: snapshot.downloads.length,
-    downloading: snapshot.stats.activeDownloads,
-    completed: snapshot.stats.completedDownloads,
-    paused: snapshot.stats.pausedDownloads,
-    failed: snapshot.stats.failedDownloads,
-    torrents: snapshot.torrents.length,
-    seeding: snapshot.stats.seedingTorrents,
-    queue: snapshot.stats.queuedDownloads,
-    scheduled: snapshot.stats.scheduledDownloads,
-    rules: snapshot.stats.enabledRules ?? (snapshot.autoRules?.filter((r) => r.enabled).length ?? 0),
-    rss: snapshot.stats.enabledRssFeeds ?? (snapshot.rssFeeds?.filter((f) => f.enabled).length ?? 0),
-    converter: (snapshot.stats.activeConversions ?? 0) + (snapshot.stats.queuedConversions ?? 0),
-  };
 
   if (isNativeDesktop() && miniOverlayOpen) {
     return (
@@ -1303,19 +1339,16 @@ export default function App() {
           )
         }
         onOpenAddModal={() => setAddModalOpen(true)}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
+        onOpenCommandPalette={handleOpenCommandPalette}
+        onOpenShortcuts={handleOpenShortcuts}
+        onToggleMobileNav={handleToggleMobileNav}
         onNotifyPreviewWindowAction={(msg) => notify(msg, 'info')}
       />
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <Sidebar
           active={activeNav}
-          onSelect={(sec) => {
-            setCategoryFilter(null);
-            setActiveNav(sec);
-          }}
+          onSelect={handleSelectNav}
           counts={sidebarCounts}
           lowResourceMode={snapshot.settings.lowResourceMode}
           onToggleLowResource={() =>
@@ -1327,7 +1360,7 @@ export default function App() {
             )
           }
           mobileOpen={mobileNavOpen}
-          onCloseMobile={() => setMobileNavOpen(false)}
+          onCloseMobile={handleCloseMobileNav}
         />
 
         <main className="flex-1 min-w-0 h-full overflow-y-auto px-3 sm:px-4 py-3 sm:py-4 bg-[var(--bg-main)]">
@@ -1552,7 +1585,7 @@ export default function App() {
 
       <ToastContainer
         toasts={toasts}
-        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+        onDismiss={handleDismissToast}
       />
     </div>
   );

@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-set "APP_VERSION=1.18.0"
+set "APP_VERSION=1.19.0"
 if exist "package.json" (
     for /f "tokens=2 delims=:, " %%a in ('findstr /C:"\"version\"" package.json 2^>nul') do (
         set "APP_VERSION=%%~a"
@@ -94,7 +94,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-call npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron-main/preload.js
+call npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron-main/preload.cjs
 if errorlevel 1 (
     echo [ERROR] Failed to compile electron/preload.ts.
     echo.

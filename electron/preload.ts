@@ -69,4 +69,5 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   },
   runQueueCompleteAction: (action: 'none' | 'shutdown' | 'sleep' | 'script', scriptPath?: string) =>
     ipcRenderer.invoke('system:run-queue-action', action, scriptPath),
+  retryBackend: () => ipcRenderer.invoke('app:retry-backend'),
 });

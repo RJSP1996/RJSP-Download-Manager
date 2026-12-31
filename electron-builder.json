@@ -14,6 +14,8 @@
     "server.ts",
     "src/shared/**/*",
     "public/**/*",
+    "!public/*.zip",
+    "!public/*-windows-buildkit.json",
     "package.json"
   ],
   "extraResources": [

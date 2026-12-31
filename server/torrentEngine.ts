@@ -862,7 +862,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.18.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.19.0');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 
@@ -1231,7 +1231,7 @@ export class TorrentEngine {
         {
           timeout: 7000,
           headers: {
-            'User-Agent': 'RJSP-Download-Manager/1.18.0',
+            'User-Agent': 'RJSP-Download-Manager/1.19.0',
             Accept: '*/*',
           },
         },

@@ -1213,15 +1213,24 @@ export function computeAdaptiveRootFontSize(input: AdaptiveScaleInput): number {
   // Height is usually the scarcest resource on 720p/768p laptops; use bottleneck blend
   let factor = Math.min(wFactor, hFactor) * 0.72 + ((wFactor + hFactor) / 2) * 0.28;
 
-  // Slightly trim high-DPI laptops (>100% OS scaling) only when effective CSS area is modest
+  // Slightly trim high-DPI laptops (>100% OS scaling) when effective CSS area is modest (125%-150%+ scaling)
   const dpr = input.devicePixelRatio && Number.isFinite(input.devicePixelRatio) ? input.devicePixelRatio : 1;
-  if (dpr >= 1.4 && effectiveW <= 1440) {
-    factor = Math.max(0, factor - 0.06);
+  if (dpr >= 1.4 && effectiveW <= 1540) {
+    factor = Math.max(0, factor - 0.08);
+  } else if (dpr >= 1.2 && effectiveW <= 1540) {
+    factor = Math.max(0, factor - 0.04);
   }
 
   const minPx = 12.75;
   const maxPx = 16;
-  const rawPx = minPx + factor * (maxPx - minPx);
+  let rawPx = minPx + factor * (maxPx - minPx);
+
+  // Gently scale up on 2K / 4K monitors without changing 1080p (16px)
+  if (effectiveW >= 2200 && effectiveH >= 1150) {
+    const hiResFactor = clamp01((effectiveW - 2200) / (3400 - 2200));
+    rawPx += hiResFactor * 0.5;
+  }
+
   // Snap to 0.25px increments for clean text rasterization
   return Math.max(12.5, Math.min(16.5, Math.round(rawPx * 4) / 4));
 }

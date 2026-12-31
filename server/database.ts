@@ -182,7 +182,15 @@ class VektorDatabase {
     const db = new DatabaseSync(DB_PATH);
     this.db = db;
     this.stmtCache.clear();
-    db.exec('PRAGMA journal_mode = WAL;');
+    try {
+      db.exec('PRAGMA journal_mode = WAL;');
+    } catch {
+      try {
+        db.exec('PRAGMA journal_mode = DELETE;');
+      } catch {
+        // Ignore journal_mode fallback errors
+      }
+    }
     db.exec('PRAGMA synchronous = NORMAL;');
     db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();

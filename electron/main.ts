@@ -31,6 +31,12 @@ let fullWindowBoundsBeforeMini: Electron.Rectangle | null = null;
 let fullWindowWasMaximized = false;
 let trayRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let lastTrayMenuKey = '';
+let pendingMaximizeOnShow = false;
+let windowShownOnce = false;
+let showFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let backendExitedPermanently = false;
+let backendErrorMessage: string | null = null;
+const backendLogBuffer: string[] = [];
 const queuedExternalArgs: string[] = [...process.argv];
 
 const getBoundsFile = () => path.join(app.getPath('userData'), 'window-bounds.json');
@@ -153,11 +159,35 @@ function resolveBundledFfmpegPath(): string | null {
   return null;
 }
 
-function startBackendServer(): void {
-  const bundledServer = path.join(__dirname, 'server.mjs');
-  const serverEntry = path.join(__dirname, '..', 'server.ts');
+function appendBackendLog(source: string, chunk: Buffer | string): void {
+  const text = String(chunk || '').replace(/\r/g, '');
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const entry = `[${source}] ${trimmed}`;
+    backendLogBuffer.push(entry);
+    if (backendLogBuffer.length > 80) backendLogBuffer.shift();
+  }
+  try {
+    const logPath = path.join(app.getPath('userData'), 'backend.log');
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, text.endsWith('\n') ? text : `${text}\n`, 'utf8');
+  } catch {
+    // Ignore log file write error
+  }
+}
+
+function resolvePreloadPath(): string {
+  const cjsPath = path.join(__dirname, 'preload.cjs');
+  if (fs.existsSync(cjsPath)) return cjsPath;
+  const jsPath = path.join(__dirname, 'preload.js');
+  if (fs.existsSync(jsPath)) return jsPath;
+  return cjsPath;
+}
+
+function buildBackendEnv(): NodeJS.ProcessEnv {
   const bundledFfmpeg = resolveBundledFfmpegPath();
-  const env = {
+  return {
     ...process.env,
     NODE_ENV: 'production',
     PORT: String(DEFAULT_PORT),
@@ -167,34 +197,135 @@ function startBackendServer(): void {
     RJSP_DOWNLOADS_DIR: path.join(app.getPath('downloads'), 'RJSP Downloads'),
     ...(bundledFfmpeg ? { FFMPEG_PATH: bundledFfmpeg, FFMPEG_BIN: bundledFfmpeg } : {}),
   };
-  if (fs.existsSync(bundledServer)) {
-    serverProcess = spawn(process.execPath, [bundledServer], {
-      env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    return;
-  }
-  const tsxBin = path.join(__dirname, '..', 'node_modules', '.bin', process.platform === 'win32' ? 'tsx.cmd' : 'tsx');
-  serverProcess = spawn(tsxBin, [serverEntry], {
+}
+
+function spawnBundledServer(
+  bundledServer: string,
+  mode: 'electron-sqlite-flag' | 'electron-plain' | 'system-node',
+): void {
+  const baseEnv = buildBackendEnv();
+  const cmd = mode === 'system-node' ? 'node' : process.execPath;
+  const args = mode === 'electron-sqlite-flag' ? ['--experimental-sqlite', bundledServer] : [bundledServer];
+  const env = mode === 'system-node' ? baseEnv : { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' };
+
+  let combinedOutput = '';
+  const child = spawn(cmd, args, {
     env,
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
-    shell: process.platform === 'win32',
+  });
+  serverProcess = child;
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    const str = chunk.toString('utf8');
+    combinedOutput = (combinedOutput + str).slice(-4000);
+    appendBackendLog('stdout', str);
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const str = chunk.toString('utf8');
+    combinedOutput = (combinedOutput + str).slice(-4000);
+    appendBackendLog('stderr', str);
+  });
+  child.on('error', (err) => {
+    appendBackendLog('spawn-error', err.message);
+    if (serverProcess === child) serverProcess = null;
+    if (!isQuitting) {
+      if (mode === 'electron-sqlite-flag') {
+        spawnBundledServer(bundledServer, 'electron-plain');
+      } else if (mode === 'electron-plain') {
+        spawnBundledServer(bundledServer, 'system-node');
+      } else {
+        backendExitedPermanently = true;
+        backendErrorMessage = `Failed to start local engine: ${err.message}`;
+      }
+    }
+  });
+  child.on('exit', (code, signal) => {
+    if (serverProcess === child) serverProcess = null;
+    if (isQuitting) return;
+    appendBackendLog('exit', `code=${code ?? 'null'} signal=${signal ?? 'null'} mode=${mode}`);
+    const lower = combinedOutput.toLowerCase();
+    if (
+      mode === 'electron-sqlite-flag' &&
+      (lower.includes('bad option') || lower.includes('unknown option') || lower.includes('--experimental-sqlite'))
+    ) {
+      spawnBundledServer(bundledServer, 'electron-plain');
+      return;
+    }
+    if (
+      mode !== 'system-node' &&
+      (lower.includes('err_unknown_builtin_module') || lower.includes('node:sqlite'))
+    ) {
+      spawnBundledServer(bundledServer, 'system-node');
+      return;
+    }
+    backendExitedPermanently = true;
+    backendErrorMessage = `Local download engine exited unexpectedly (code ${code ?? 'unknown'}).`;
   });
 }
 
-async function waitForServer(timeoutMs = 15000): Promise<void> {
+function startBackendServer(): void {
+  backendExitedPermanently = false;
+  backendErrorMessage = null;
+  backendLogBuffer.length = 0;
+
+  if (serverProcess && !serverProcess.killed) {
+    try {
+      serverProcess.kill();
+    } catch {
+      // ignore
+    }
+    serverProcess = null;
+  }
+
+  const bundledServer = path.join(__dirname, 'server.mjs');
+  const serverEntry = path.join(__dirname, '..', 'server.ts');
+
+  if (fs.existsSync(bundledServer)) {
+    spawnBundledServer(bundledServer, 'electron-sqlite-flag');
+    return;
+  }
+
+  const env = buildBackendEnv();
+  const tsxBin = path.join(__dirname, '..', 'node_modules', '.bin', process.platform === 'win32' ? 'tsx.cmd' : 'tsx');
+  const child = spawn(tsxBin, [serverEntry], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    shell: process.platform === 'win32',
+  });
+  serverProcess = child;
+  child.stdout?.on('data', (chunk: Buffer) => appendBackendLog('stdout', chunk));
+  child.stderr?.on('data', (chunk: Buffer) => appendBackendLog('stderr', chunk));
+  child.on('exit', (code) => {
+    if (serverProcess === child) serverProcess = null;
+    if (!isQuitting) {
+      backendExitedPermanently = true;
+      backendErrorMessage = `Local dev engine exited (code ${code ?? 'unknown'}).`;
+    }
+  });
+}
+
+async function waitForServer(timeoutMs = 15000): Promise<{ ok: boolean; error?: string }> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (backendExitedPermanently) {
+      return { ok: false, error: backendErrorMessage || 'Local download engine exited before becoming ready.' };
+    }
     try {
-      const res = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/health`);
-      if (res.ok) return;
+      const res = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/health`, {
+        signal: AbortSignal.timeout(800),
+      });
+      if (res.ok) return { ok: true };
     } catch {
       // Wait and retry
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 120));
   }
+  return {
+    ok: false,
+    error: backendErrorMessage || `Timed out waiting for local engine on port ${DEFAULT_PORT}.`,
+  };
 }
 
 function formatTrayRate(bps: number): string {
@@ -401,35 +532,31 @@ async function refreshTrayMenu(force = false): Promise<void> {
   if (!tray) return;
   if (force) lastTrayMenuKey = '';
   try {
-    const res = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/snapshot`, {
+    const res = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/extension/status`, {
       signal: AbortSignal.timeout(1500),
     });
     if (!res.ok) return;
-    const snap = (await res.json()) as {
-      stats?: {
-        activeDownloads?: number;
-        activeTorrents?: number;
-        seedingTorrents?: number;
-        totalDownloadBps?: number;
-        totalUploadBps?: number;
-        activeConversions?: number;
-      };
-      settings?: {
-        globalDownloadLimitKbps?: number;
-        proxy?: { enabled?: boolean; host?: string };
-      };
+    const status = (await res.json()) as {
+      activeDownloads?: number;
+      activeTorrents?: number;
+      seedingTorrents?: number;
+      totalDownloadBps?: number;
+      totalUploadBps?: number;
+      activeConversions?: number;
+      globalDownloadLimitKbps?: number;
+      proxy?: { enabled?: boolean; host?: string };
     };
     const activeCount =
-      (snap.stats?.activeDownloads ?? 0) +
-      (snap.stats?.activeTorrents ?? 0) +
-      (snap.stats?.seedingTorrents ?? 0);
+      (status.activeDownloads ?? 0) +
+      (status.activeTorrents ?? 0) +
+      (status.seedingTorrents ?? 0);
     buildTrayMenu({
       activeCount,
-      downBps: snap.stats?.totalDownloadBps ?? 0,
-      upBps: snap.stats?.totalUploadBps ?? 0,
-      limitKbps: snap.settings?.globalDownloadLimitKbps ?? 0,
-      activeConversions: snap.stats?.activeConversions ?? 0,
-      proxyEnabled: Boolean(snap.settings?.proxy?.enabled && snap.settings?.proxy?.host),
+      downBps: status.totalDownloadBps ?? 0,
+      upBps: status.totalUploadBps ?? 0,
+      limitKbps: status.globalDownloadLimitKbps ?? 0,
+      activeConversions: status.activeConversions ?? 0,
+      proxyEnabled: Boolean(status.proxy?.enabled && status.proxy?.host),
     });
   } catch {
     if (force) buildTrayMenu();
@@ -444,7 +571,7 @@ function createTray(iconPath: string): void {
   if (trayRefreshTimer) clearInterval(trayRefreshTimer);
   trayRefreshTimer = setInterval(() => {
     void refreshTrayMenu();
-  }, 2500);
+  }, 3000);
 }
 
 function showMainWindow(): void {
@@ -628,6 +755,18 @@ function registerIpcHandlers(): void {
       return { ok: false, message: 'Unsupported queue completion action.' };
     },
   );
+
+  ipcMain.handle('app:retry-backend', async () => {
+    if (!serverProcess || backendExitedPermanently) {
+      startBackendServer();
+    }
+    const status = await waitForServer(12000);
+    if (status.ok && mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(`http://127.0.0.1:${DEFAULT_PORT}`);
+      return { ok: true };
+    }
+    return { ok: false, error: status.error || 'Local engine is still unavailable.' };
+  });
 }
 
 const NATIVE_HOST_NAME = 'com.vektor.downloadmanager';
@@ -799,9 +938,128 @@ async function registerBrowserHost(extensionId?: string): Promise<{
   }
 }
 
-async function createMainWindow(): Promise<void> {
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showWindowSafely(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (showFallbackTimer) {
+    clearTimeout(showFallbackTimer);
+    showFallbackTimer = null;
+  }
+  if (!windowShownOnce || !mainWindow.isVisible()) {
+    windowShownOnce = true;
+    mainWindow.show();
+    if (pendingMaximizeOnShow) {
+      pendingMaximizeOnShow = false;
+      mainWindow.maximize();
+    }
+    mainWindow.focus();
+  }
+}
+
+async function loadRecoveryPage(title: string, message: string, details?: string): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const logTail = details || backendLogBuffer.slice(-18).join('\n');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RJSP Download Manager — Recovery</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    background: #17191d; color: #f3f4f6;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  header {
+    height: 44px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between;
+    background: #111317; border-bottom: 1px solid #2b303a; -webkit-app-region: drag;
+    font-size: 13px; font-weight: 600;
+  }
+  header button {
+    -webkit-app-region: no-drag; background: #242830; color: #e5e7eb; border: 1px solid #343a43;
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  main {
+    flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .card {
+    width: 100%; max-width: 540px; background: #202329; border: 1px solid #343a43;
+    border-radius: 12px; padding: 24px;
+  }
+  h1 { margin: 0 0 8px; font-size: 16px; }
+  p { margin: 0 0 16px; font-size: 13px; color: #9ca3af; line-height: 1.5; }
+  pre {
+    margin: 0 0 16px; padding: 12px; border-radius: 8px; background: #14161a; border: 1px solid #2b303a;
+    color: #cbd5e1; font-family: Consolas, monospace; font-size: 11px; max-height: 180px;
+    overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  .actions { display: flex; gap: 10px; align-items: center; }
+  .primary {
+    background: #38bdf8; color: #0b1120; border: 0; border-radius: 8px;
+    padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .secondary {
+    background: #2b303a; color: #e5e7eb; border: 1px solid #3b4250; border-radius: 8px;
+    padding: 8px 14px; font-size: 13px; cursor: pointer;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <span>RJSP Download Manager</span>
+    <button onclick="window.vektorDesktop?.close?.()">Close</button>
+  </header>
+  <main>
+    <div class="card">
+      <h1>${escapeHtmlText(title)}</h1>
+      <p>${escapeHtmlText(message)}</p>
+      ${logTail ? `<pre>${escapeHtmlText(logTail)}</pre>` : ''}
+      <div class="actions">
+        <button id="retryBtn" class="primary">Retry Startup</button>
+        <button class="secondary" onclick="window.location.href='http://127.0.0.1:${DEFAULT_PORT}'">Reload App</button>
+      </div>
+    </div>
+  </main>
+  <script>
+    const btn = document.getElementById('retryBtn');
+    btn?.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Restarting Engine…';
+      try {
+        if (window.vektorDesktop?.retryBackend) {
+          const res = await window.vektorDesktop.retryBackend();
+          if (!res?.ok) {
+            btn.disabled = false;
+            btn.textContent = 'Retry Startup';
+          }
+        } else {
+          window.location.href = 'http://127.0.0.1:${DEFAULT_PORT}';
+        }
+      } catch {
+        window.location.href = 'http://127.0.0.1:${DEFAULT_PORT}';
+      }
+    });
+  </script>
+</body>
+</html>`;
+  await mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  showWindowSafely();
+}
+
+async function createMainWindow(initialBootError?: string | null): Promise<void> {
   const iconPath = resolveIconPath();
   const bounds = loadWindowBounds();
+  pendingMaximizeOnShow = Boolean(bounds.maximized);
+  windowShownOnce = false;
 
   mainWindow = new BrowserWindow({
     x: bounds.x,
@@ -816,30 +1074,69 @@ async function createMainWindow(): Promise<void> {
     icon: iconPath,
     title: 'RJSP Download Manager',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: resolvePreloadPath(),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
 
-  if (bounds.maximized) mainWindow.maximize();
+  const emitDisplayMetrics = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
+    }
+  };
 
-  mainWindow.on('maximize', () => mainWindow?.webContents.send('window:state', { maximized: true }));
-  mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window:state', { maximized: false }));
-  mainWindow.on('resize', saveWindowBounds);
+  mainWindow.on('maximize', () => {
+    mainWindow?.webContents.send('window:state', { maximized: true });
+    emitDisplayMetrics();
+  });
+  mainWindow.on('unmaximize', () => {
+    mainWindow?.webContents.send('window:state', { maximized: false });
+    emitDisplayMetrics();
+  });
+  mainWindow.on('resize', () => {
+    saveWindowBounds();
+    emitDisplayMetrics();
+  });
   mainWindow.on('move', () => {
     saveWindowBounds();
-    mainWindow?.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
+    emitDisplayMetrics();
   });
 
-  mainWindow.webContents.on('did-finish-load', () => {
+  const applyCrispZoomAndShow = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.webContents.setZoomFactor(1);
     void mainWindow.webContents.setVisualZoomLevelLimits(1, 1);
-    mainWindow.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
+    emitDisplayMetrics();
+  };
+
+  mainWindow.webContents.on('dom-ready', applyCrispZoomAndShow);
+  mainWindow.webContents.on('did-finish-load', () => {
+    applyCrispZoomAndShow();
+    showWindowSafely();
   });
 
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || validatedURL.startsWith('data:')) return;
+    appendBackendLog('did-fail-load', `${errorCode} ${errorDescription} (${validatedURL})`);
+    void loadRecoveryPage(
+      'Unable to display RJSP Download Manager interface',
+      `Failed to load local UI (${errorDescription || `Error ${errorCode}`}). Offline mode is supported — click Retry Startup below.`,
+    );
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    appendBackendLog('renderer-gone', `reason=${details.reason} exitCode=${details.exitCode}`);
+    if (details.reason !== 'clean-exit') {
+      void loadRecoveryPage(
+        'Renderer process stopped unexpectedly',
+        `Window renderer terminated (${details.reason}). Click Reload App to restore the interface.`,
+      );
+    }
+  });
+
+  screen.on('display-added', enforceDisplayWorkAreaFit);
   screen.on('display-metrics-changed', enforceDisplayWorkAreaFit);
   screen.on('display-removed', enforceDisplayWorkAreaFit);
 
@@ -852,15 +1149,35 @@ async function createMainWindow(): Promise<void> {
   });
 
   mainWindow.on('closed', () => {
+    if (showFallbackTimer) {
+      clearTimeout(showFallbackTimer);
+      showFallbackTimer = null;
+    }
+    screen.removeListener('display-added', enforceDisplayWorkAreaFit);
     screen.removeListener('display-metrics-changed', enforceDisplayWorkAreaFit);
     screen.removeListener('display-removed', enforceDisplayWorkAreaFit);
   });
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
+    showWindowSafely();
   });
 
-  await mainWindow.loadURL(`http://127.0.0.1:${DEFAULT_PORT}`);
+  // Safety net: ensure a frameless window never remains stuck hidden on Windows
+  showFallbackTimer = setTimeout(() => {
+    showWindowSafely();
+  }, 3500);
+
+  if (initialBootError) {
+    await loadRecoveryPage('Local Download Engine Startup Issue', initialBootError);
+    return;
+  }
+
+  try {
+    await mainWindow.loadURL(`http://127.0.0.1:${DEFAULT_PORT}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to connect to local engine.';
+    await loadRecoveryPage('Unable to load RJSP Download Manager', msg);
+  }
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -895,11 +1212,11 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     startBackendServer();
-    await waitForServer();
+    const serverStatus = await waitForServer();
     registerIpcHandlers();
     createTray(resolveIconPath());
-    await createMainWindow();
-    if (queuedExternalArgs.length > 0) {
+    await createMainWindow(serverStatus.ok ? null : serverStatus.error);
+    if (serverStatus.ok && queuedExternalArgs.length > 0) {
       void handleExternalLaunchArgs(queuedExternalArgs.splice(0));
     }
   });

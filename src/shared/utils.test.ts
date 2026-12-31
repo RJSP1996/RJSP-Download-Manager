@@ -1047,6 +1047,17 @@ test('computeAdaptiveRootFontSize scales smoothly down on lower resolutions and 
   assert.equal(fullHd, 16);
   assert.equal(mobile, 14);
 
+  const laptopDpi125 = computeAdaptiveRootFontSize({
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    devicePixelRatio: 1.25,
+    preference: 'auto',
+  });
+  const monitor4k = computeAdaptiveRootFontSize({ viewportWidth: 3840, viewportHeight: 2160, preference: 'auto' });
+
+  assert.ok(laptopDpi125 <= hd720 && laptopDpi125 >= 13.5, `Expected crisp DPI scaling at 125%, got ${laptopDpi125}`);
+  assert.ok(monitor4k > fullHd && monitor4k <= 16.5, `Expected subtle 4K boost <= 16.5px, got ${monitor4k}`);
+
   // Explicit presets override auto scaling
   assert.equal(computeAdaptiveRootFontSize({ viewportWidth: 1920, viewportHeight: 1080, preference: 'compact' }), 13);
   assert.equal(computeAdaptiveRootFontSize({ viewportWidth: 1024, viewportHeight: 600, preference: 'balanced' }), 14.25);
