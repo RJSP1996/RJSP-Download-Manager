@@ -33,7 +33,15 @@ import type {
   VideoPreset,
   YouTubeFormat,
 } from '../src/shared/types';
-import { formatDateKey } from '../src/shared/utils';
+import { formatDateKey, MAX_ETA_SECONDS } from '../src/shared/utils';
+import {
+  coerceSqliteNumber,
+  openSafeSqliteDatabase,
+  sanitizeDbEta,
+  sanitizeDbNonNegInt,
+} from './sqliteSafe';
+
+export { coerceSqliteNumber, openSafeSqliteDatabase, sanitizeDbEta, sanitizeDbNonNegInt };
 
 export const DATA_DIR = path.resolve(
   process.env.VEKTOR_DATA_DIR || process.env.RJSP_DATA_DIR || path.join(process.cwd(), 'data'),
@@ -179,7 +187,7 @@ class VektorDatabase {
   }
 
   private openAndInit(): DatabaseSync {
-    const db = new DatabaseSync(DB_PATH);
+    const db = openSafeSqliteDatabase(DB_PATH);
     this.db = db;
     this.stmtCache.clear();
     try {
@@ -194,8 +202,36 @@ class VektorDatabase {
     db.exec('PRAGMA synchronous = NORMAL;');
     db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+    this.repairOversizedIntegers();
     this.seedDefaultsIfNeeded();
     return db;
+  }
+
+  private repairOversizedIntegers(): void {
+    try {
+      this.db.exec(`
+        UPDATE torrents
+        SET eta_seconds = NULL
+        WHERE eta_seconds IS NOT NULL AND (eta_seconds < 0 OR eta_seconds > ${MAX_ETA_SECONDS});
+        UPDATE downloads
+        SET eta_seconds = NULL
+        WHERE eta_seconds IS NOT NULL AND (eta_seconds < 0 OR eta_seconds > ${MAX_ETA_SECONDS});
+        UPDATE conversion_jobs
+        SET eta_seconds = NULL
+        WHERE eta_seconds IS NOT NULL AND (eta_seconds < 0 OR eta_seconds > ${MAX_ETA_SECONDS});
+        UPDATE torrents
+        SET down_speed_bps = 0
+        WHERE down_speed_bps < 0 OR down_speed_bps > 100000000000000;
+        UPDATE torrents
+        SET up_speed_bps = 0
+        WHERE up_speed_bps < 0 OR up_speed_bps > 100000000000000;
+        UPDATE downloads
+        SET speed_bps = 0
+        WHERE speed_bps < 0 OR speed_bps > 100000000000000;
+      `);
+    } catch {
+      // Ignore cleanup errors on read-only edge cases
+    }
   }
 
   private prepareCached(sql: string): ReturnType<DatabaseSync['prepare']> {
@@ -595,10 +631,10 @@ class VektorDatabase {
       category: String(row.category) as DownloadCategory,
       protocol: String(row.protocol) as LinkType,
       destinationDir: String(row.destination_dir),
-      totalBytes: Number(row.total_bytes),
-      downloadedBytes: Number(row.downloaded_bytes),
-      speedBps: Number(row.speed_bps),
-      etaSeconds: row.eta_seconds === null ? null : Number(row.eta_seconds),
+      totalBytes: sanitizeDbNonNegInt(row.total_bytes),
+      downloadedBytes: sanitizeDbNonNegInt(row.downloaded_bytes),
+      speedBps: sanitizeDbNonNegInt(row.speed_bps),
+      etaSeconds: sanitizeDbEta(row.eta_seconds),
       status: String(row.status) as DownloadStatus,
       connections: Number(row.connections),
       activeConnections: Number(row.active_connections),
@@ -679,7 +715,11 @@ class VektorDatabase {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       item.id, item.url, item.filename, item.category, item.protocol, item.destinationDir,
-      item.totalBytes, item.downloadedBytes, item.speedBps, item.etaSeconds, item.status,
+      sanitizeDbNonNegInt(item.totalBytes),
+      sanitizeDbNonNegInt(item.downloadedBytes),
+      sanitizeDbNonNegInt(item.speedBps),
+      sanitizeDbEta(item.etaSeconds),
+      item.status,
       item.connections, item.activeConnections, item.supportsResume ? 1 : 0, item.priority, item.queuePosition,
       item.retries, item.maxRetries, item.checksumExpected, item.checksumActual,
       item.checksumVerified === null ? null : (item.checksumVerified ? 1 : 0),
@@ -736,7 +776,10 @@ class VektorDatabase {
         fields.push(`${col} = ?`);
         const raw = (patch as Record<string, unknown>)[key];
         if (typeof raw === 'boolean') values.push(raw ? 1 : 0);
-        else values.push((raw as string | number | null) ?? null);
+        else if (key === 'etaSeconds') values.push(sanitizeDbEta(raw));
+        else if (key === 'totalBytes' || key === 'downloadedBytes' || key === 'speedBps') {
+          values.push(sanitizeDbNonNegInt(raw));
+        } else values.push((raw as string | number | null) ?? null);
       }
     }
     if ('customHeaders' in patch) {
@@ -955,16 +998,16 @@ class VektorDatabase {
       magnetUri: row.magnet_uri ? String(row.magnet_uri) : null,
       sourceType: String(row.source_type) as TorrentItem['sourceType'],
       savePath: String(row.save_path),
-      totalBytes: Number(row.total_bytes),
-      downloadedBytes: Number(row.downloaded_bytes),
-      uploadedBytes: Number(row.uploaded_bytes),
-      downSpeedBps: Number(row.down_speed_bps),
-      upSpeedBps: Number(row.up_speed_bps),
+      totalBytes: sanitizeDbNonNegInt(row.total_bytes),
+      downloadedBytes: sanitizeDbNonNegInt(row.downloaded_bytes),
+      uploadedBytes: sanitizeDbNonNegInt(row.uploaded_bytes),
+      downSpeedBps: sanitizeDbNonNegInt(row.down_speed_bps),
+      upSpeedBps: sanitizeDbNonNegInt(row.up_speed_bps),
       ratio: Number(row.ratio),
       seeds: Number(row.seeds),
       peers: Number(row.peers),
       availability: Number(row.availability),
-      etaSeconds: row.eta_seconds === null ? null : Number(row.eta_seconds),
+      etaSeconds: sanitizeDbEta(row.eta_seconds),
       status: String(row.status) as TorrentStatus,
       trackerStatus: String(row.tracker_status),
       sequential: Boolean(row.sequential),
@@ -1009,8 +1052,14 @@ class VektorDatabase {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         item.id, item.infoHash.toLowerCase(), item.name, item.magnetUri, item.sourceType, item.savePath,
-        item.totalBytes, item.downloadedBytes, item.uploadedBytes, item.downSpeedBps, item.upSpeedBps,
-        item.ratio, item.seeds, item.peers, item.availability, item.etaSeconds, item.status, item.trackerStatus,
+        sanitizeDbNonNegInt(item.totalBytes),
+        sanitizeDbNonNegInt(item.downloadedBytes),
+        sanitizeDbNonNegInt(item.uploadedBytes),
+        sanitizeDbNonNegInt(item.downSpeedBps),
+        sanitizeDbNonNegInt(item.upSpeedBps),
+        item.ratio, item.seeds, item.peers, item.availability,
+        sanitizeDbEta(item.etaSeconds),
+        item.status, item.trackerStatus,
         item.sequential ? 1 : 0, item.ratioLimit, item.seedTimeLimitMinutes, item.pieceLength, item.pieceCount,
         item.piecesHex, item.errorMessage, item.createdAt, item.updatedAt, item.completedAt,
         item.downLimitKbps ?? 0,
@@ -1072,7 +1121,15 @@ class VektorDatabase {
         fields.push(`${col} = ?`);
         const raw = (patch as Record<string, unknown>)[k];
         if (typeof raw === 'boolean') values.push(raw ? 1 : 0);
-        else values.push((raw as string | number | null) ?? null);
+        else if (k === 'etaSeconds') values.push(sanitizeDbEta(raw));
+        else if (
+          k === 'downloadedBytes' ||
+          k === 'uploadedBytes' ||
+          k === 'downSpeedBps' ||
+          k === 'upSpeedBps'
+        ) {
+          values.push(sanitizeDbNonNegInt(raw));
+        } else values.push((raw as string | number | null) ?? null);
       }
     }
     if ('webSeeds' in patch) {
@@ -1571,9 +1628,9 @@ class VektorDatabase {
       status: String(r.status) as ConversionJobStatus,
       progressPct: Number(r.progress_pct ?? 0),
       speedMultiplier: Number(r.speed_multiplier ?? 0),
-      etaSeconds: r.eta_seconds === null ? null : Number(r.eta_seconds),
+      etaSeconds: sanitizeDbEta(r.eta_seconds),
       stageLabel: r.stage_label ? String(r.stage_label) : null,
-      outputBytes: Number(r.output_bytes ?? 0),
+      outputBytes: sanitizeDbNonNegInt(r.output_bytes ?? 0),
       errorMessage: r.error_message ? String(r.error_message) : null,
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
@@ -1597,9 +1654,9 @@ class VektorDatabase {
       status: String(r.status) as ConversionJobStatus,
       progressPct: Number(r.progress_pct ?? 0),
       speedMultiplier: Number(r.speed_multiplier ?? 0),
-      etaSeconds: r.eta_seconds === null ? null : Number(r.eta_seconds),
+      etaSeconds: sanitizeDbEta(r.eta_seconds),
       stageLabel: r.stage_label ? String(r.stage_label) : null,
-      outputBytes: Number(r.output_bytes ?? 0),
+      outputBytes: sanitizeDbNonNegInt(r.output_bytes ?? 0),
       errorMessage: r.error_message ? String(r.error_message) : null,
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
@@ -1617,7 +1674,7 @@ class VektorDatabase {
     `).run(
       job.id, job.sourceDownloadId ?? null, job.sourcePath, job.sourceName, job.outputFilename, job.outputPath,
       job.format, job.bitrateKbps, job.videoPreset, job.status, job.progressPct, job.speedMultiplier,
-      job.etaSeconds ?? null, job.stageLabel ?? null, job.outputBytes, job.errorMessage ?? null,
+      sanitizeDbEta(job.etaSeconds), job.stageLabel ?? null, sanitizeDbNonNegInt(job.outputBytes), job.errorMessage ?? null,
       job.createdAt, job.updatedAt, job.completedAt ?? null,
     );
   }
@@ -1638,7 +1695,10 @@ class VektorDatabase {
     for (const [k, col] of Object.entries(map)) {
       if (k in patch) {
         fields.push(`${col} = ?`);
-        values.push(((patch as Record<string, unknown>)[k] as string | number | null) ?? null);
+        const raw = (patch as Record<string, unknown>)[k];
+        if (k === 'etaSeconds') values.push(sanitizeDbEta(raw));
+        else if (k === 'outputBytes') values.push(sanitizeDbNonNegInt(raw));
+        else values.push((raw as string | number | null) ?? null);
       }
     }
     fields.push('updated_at = ?');

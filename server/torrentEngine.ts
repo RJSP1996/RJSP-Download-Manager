@@ -52,7 +52,7 @@ export class TorrentEngine {
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
-    this.peerId = Buffer.concat([Buffer.from('-VK1180-'), crypto.randomBytes(12)]);
+    this.peerId = Buffer.concat([Buffer.from('-VK1200-'), crypto.randomBytes(12)]);
     fs.mkdirSync(TORRENT_META_CACHE_DIR, { recursive: true });
     this.dht.setOnNodesChanged(() => this.onChange());
     this.startIncomingListener();
@@ -862,7 +862,7 @@ export class TorrentEngine {
       rootMap.set('announce-list', cleanTrackers.map((t) => [t]));
     }
     if (input.comment?.trim()) rootMap.set('comment', input.comment.trim());
-    rootMap.set('created by', 'RJSP Download Manager 1.19.0');
+    rootMap.set('created by', 'RJSP Download Manager 1.20.0');
     rootMap.set('creation date', Math.floor(Date.now() / 1000));
     rootMap.set('info', infoMap);
 
@@ -1231,7 +1231,7 @@ export class TorrentEngine {
         {
           timeout: 7000,
           headers: {
-            'User-Agent': 'RJSP-Download-Manager/1.19.0',
+            'User-Agent': 'RJSP-Download-Manager/1.20.0',
             Accept: '*/*',
           },
         },

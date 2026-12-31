@@ -107,7 +107,7 @@ async function checkHost() {
   const httpRes = await sendViaLocalHttp({ ping: true });
   if (httpRes.ok && httpRes.data) {
     const data = httpRes.data;
-    badgeEl.textContent = `v${data.version || '1.19.0'}`;
+    badgeEl.textContent = `v${data.version || '1.20.0'}`;
     badgeEl.classList.add('ok');
 
     speedsEl.textContent = `↓ ${formatRate(data.totalDownloadBps)} · ↑ ${formatRate(data.totalUploadBps)}`;

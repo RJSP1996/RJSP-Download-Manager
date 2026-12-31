@@ -290,7 +290,9 @@ export function parseMagnetUri(rawUri: string): ParsedMagnet | null {
   );
 
   const xlRaw = params.get('xl');
-  const exactLength = xlRaw && /^\d+$/.test(xlRaw) ? Number(xlRaw) : null;
+  const xlParsed = xlRaw && /^\d+$/.test(xlRaw) ? Number(xlRaw) : null;
+  const exactLength =
+    xlParsed !== null && Number.isSafeInteger(xlParsed) && xlParsed > 0 ? xlParsed : null;
 
   return { infoHash, name, trackers: Array.from(new Set(trackers)), webSeeds, exactLength };
 }
@@ -406,10 +408,14 @@ export function computeOverallProgress(downloadedBytes: number, totalBytes: numb
   return Math.min(100, Math.round(pct * 10) / 10);
 }
 
+export const MAX_ETA_SECONDS = 315_360_000; // 10 years
+
 export function computeEtaSeconds(remainingBytes: number, speedBps: number): number | null {
   if (!Number.isFinite(remainingBytes) || remainingBytes <= 0) return 0;
-  if (!Number.isFinite(speedBps) || speedBps <= 0) return null;
-  return Math.ceil(remainingBytes / speedBps);
+  if (!Number.isFinite(speedBps) || speedBps < 1) return null;
+  const eta = Math.ceil(remainingBytes / speedBps);
+  if (!Number.isFinite(eta) || eta > MAX_ETA_SECONDS) return null;
+  return eta;
 }
 
 export function formatRelativeTime(timestamp: number | null | undefined): string {
@@ -905,7 +911,10 @@ export function formatDateKey(timestamp = Date.now()): string {
 export function smoothSpeedBps(prevSmoothed: number, sampleBps: number, alpha = 0.28): number {
   const cleanSample = Number.isFinite(sampleBps) && sampleBps > 0 ? sampleBps : 0;
   if (!Number.isFinite(prevSmoothed) || prevSmoothed <= 0) return cleanSample;
-  if (cleanSample === 0) return Math.round(prevSmoothed * (1 - alpha));
+  if (cleanSample === 0) {
+    const decayed = Math.floor(prevSmoothed * (1 - alpha));
+    return decayed < 1 ? 0 : decayed;
+  }
   return Math.round(prevSmoothed * (1 - alpha) + cleanSample * alpha);
 }
 

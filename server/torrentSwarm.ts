@@ -921,7 +921,7 @@ export class TorrentSwarmSession {
     const dict: Record<string, unknown> = {
       m: { ut_metadata: 1, ut_pex: 2 },
       p: settings.incomingPort,
-      v: 'RJSP Download Manager 1.19.0',
+      v: 'RJSP Download Manager 1.20.0',
     };
     if (this.infoBytes) {
       dict.metadata_size = this.infoBytes.length;
@@ -1543,7 +1543,7 @@ export class TorrentSwarmSession {
         maxBytes: Math.max(1024 * 1024, endByte - startByte + 4096),
         headers: {
           Range: `bytes=${startByte}-${endByte}`,
-          'User-Agent': 'RJSP-Download-Manager/1.19.0',
+          'User-Agent': 'RJSP-Download-Manager/1.20.0',
         },
       });
       if (resp.statusCode !== 206 && resp.statusCode !== 200) {
@@ -1558,7 +1558,7 @@ export class TorrentSwarmSession {
         {
           headers: {
             Range: `bytes=${startByte}-${endByte}`,
-            'User-Agent': 'RJSP-Download-Manager/1.19.0',
+            'User-Agent': 'RJSP-Download-Manager/1.20.0',
           },
           timeout: 10000,
         },
@@ -1773,9 +1773,12 @@ export class TorrentSwarmSession {
     let totalPieceHits = 0;
 
     for (const peer of this.activePeers.values()) {
-      peer.downSpeedBps =
+      const nextDown =
         peer.downSpeedBps === 0 ? peer.downBytesTick : peer.downSpeedBps * 0.6 + peer.downBytesTick * 0.4;
-      peer.upSpeedBps = peer.upSpeedBps === 0 ? peer.upBytesTick : peer.upSpeedBps * 0.6 + peer.upBytesTick * 0.4;
+      const nextUp =
+        peer.upSpeedBps === 0 ? peer.upBytesTick : peer.upSpeedBps * 0.6 + peer.upBytesTick * 0.4;
+      peer.downSpeedBps = peer.downBytesTick === 0 && nextDown < 1 ? 0 : nextDown;
+      peer.upSpeedBps = peer.upBytesTick === 0 && nextUp < 1 ? 0 : nextUp;
       downBps += peer.downSpeedBps;
       upBps += peer.upSpeedBps;
       peer.downBytesTick = 0;
@@ -1807,8 +1810,9 @@ export class TorrentSwarmSession {
     }
 
     for (const ws of this.webSeeds) {
-      ws.downSpeedBps =
+      const nextWsDown =
         ws.downSpeedBps === 0 ? ws.downBytesTick : ws.downSpeedBps * 0.6 + ws.downBytesTick * 0.4;
+      ws.downSpeedBps = ws.downBytesTick === 0 && nextWsDown < 1 ? 0 : nextWsDown;
       downBps += ws.downSpeedBps;
       ws.downBytesTick = 0;
     }

@@ -232,7 +232,7 @@ export async function fetchUrlBuffer(
   const useProxy = isProxyActiveFor(options?.proxy, options?.scope ?? 'direct', parsed.hostname);
 
   const reqHeaders: Record<string, string> = {
-    'User-Agent': 'RJSP-Download-Manager/1.19.0',
+    'User-Agent': 'RJSP-Download-Manager/1.20.0',
     ...(options?.headers ?? {}),
   };
 

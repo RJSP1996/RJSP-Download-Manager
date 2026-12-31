@@ -66,7 +66,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.19.0';
+  return '1.20.0';
 }
 
 const APP_VERSION = readAppVersion();

@@ -72,6 +72,13 @@ import {
   sortMuxedForAudio,
 } from '../../server/youtubeClient';
 import type { SitePreset } from './types';
+import {
+  openSafeSqliteDatabase,
+  sanitizeDbEta,
+  sanitizeDbNonNegInt,
+} from '../../server/sqliteSafe';
+import { DatabaseSync } from 'node:sqlite';
+import { MAX_ETA_SECONDS } from './utils';
 
 test('detectLinkType identifies supported protocols accurately', () => {
   assert.equal(detectLinkType('https://example.com/archive.zip'), 'https');
@@ -1142,6 +1149,58 @@ test('compareXorDistance and xorDistance sort Kademlia nodes closest-first', () 
   assert.equal(sorted[1], mid);
   assert.equal(sorted[2], far);
 });
+
+test('computeEtaSeconds and smoothSpeedBps prevent >MAX_SAFE_INTEGER ETA values', () => {
+  // Decaying speed below 1 B/s must snap to 0 instead of lingering at 1e-7 B/s
+  let speed = 1000;
+  for (let i = 0; i < 60; i++) {
+    speed = smoothSpeedBps(speed, 0, 0.25);
+  }
+  assert.equal(speed, 0);
+
+  // Tiny sub-1 B/s speed or huge remaining/speed ratio returns null rather than overflowing SQLite ints
+  assert.equal(computeEtaSeconds(5_000_000_000, 0.0000003425), null);
+  assert.equal(computeEtaSeconds(5_000_000_000_000, 1), null);
+  assert.equal(computeEtaSeconds(1000, 10), 100);
+  assert.ok(MAX_ETA_SECONDS <= 315_360_000);
+
+  // Oversized xl parameter in magnet URI should be ignored cleanly
+  const badMagnet = parseMagnetUri(
+    'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xl=99999999999999999999',
+  );
+  assert.ok(badMagnet);
+  assert.equal(badMagnet.exactLength, null);
+});
+
+test('openSafeSqliteDatabase reads oversized >MAX_SAFE_INTEGER SQLite rows without ERR_OUT_OF_RANGE', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rjsp-sqlite-safe-'));
+  const dbFile = path.join(tmpDir, 'test.db');
+  try {
+    // Seed a database with the exact huge integer value from the reported crash
+    const rawDb = new DatabaseSync(dbFile);
+    rawDb.exec('CREATE TABLE torrents (id TEXT PRIMARY KEY, eta_seconds INTEGER, total_bytes INTEGER, created_at INTEGER)');
+    rawDb.prepare('INSERT INTO torrents VALUES (?, ?, ?, ?)').run('tor_1', 14597858859343020n, 4294967296n, 1798613611287n);
+    rawDb.close();
+
+    // Default DatabaseSync without readBigInts would throw RangeError ERR_OUT_OF_RANGE here
+    const safeDb = openSafeSqliteDatabase(dbFile);
+    const rows = safeDb.prepare('SELECT * FROM torrents ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+    assert.equal(rows.length, 1);
+    assert.equal(typeof rows[0].eta_seconds, 'number');
+    assert.equal(rows[0].eta_seconds, Number.MAX_SAFE_INTEGER);
+    assert.equal(sanitizeDbEta(rows[0].eta_seconds), null);
+    assert.equal(sanitizeDbNonNegInt(rows[0].total_bytes), 4294967296);
+
+    // Repair SQL sets out-of-range eta_seconds to NULL
+    safeDb.exec(`UPDATE torrents SET eta_seconds = NULL WHERE eta_seconds IS NOT NULL AND (eta_seconds < 0 OR eta_seconds > ${MAX_ETA_SECONDS})`);
+    const repaired = safeDb.prepare('SELECT * FROM torrents WHERE id = ?').get('tor_1') as Record<string, unknown>;
+    assert.equal(repaired.eta_seconds, null);
+    safeDb.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
