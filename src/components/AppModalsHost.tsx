@@ -197,7 +197,12 @@ export function AppModalsHost({
             open={Boolean(pendingSaveTarget)}
             target={pendingSaveTarget}
             settings={snapshot.settings}
-            onCancel={() => onSetPendingSaveTarget(null)}
+            onCancel={() => {
+              if (pendingSaveTarget.kind === 'magnet' && pendingSaveTarget.promptId) {
+                void api.dismissSavePrompt(pendingSaveTarget.promptId).catch(() => {});
+              }
+              onSetPendingSaveTarget(null);
+            }}
             onConfirmDirect={async (payload, dontAskAgain) => {
               const added = await api.addDownload(payload);
               if (dontAskAgain) {
@@ -211,10 +216,14 @@ export function AppModalsHost({
               notify(`Started: ${added.filename}`, 'success');
             }}
             onConfirmMagnet={async (payload, dontAskAgain) => {
+              const activePromptId = pendingSaveTarget.kind === 'magnet' ? pendingSaveTarget.promptId : undefined;
               await api.addMagnet(payload.magnetUri, {
                 sequential: payload.sequential,
                 saveDir: payload.saveDir,
               });
+              if (activePromptId) {
+                void api.dismissSavePrompt(activePromptId).catch(() => {});
+              }
               if (dontAskAgain) {
                 await onUpdateSettings({
                   askSaveLocation: false,

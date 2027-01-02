@@ -28,6 +28,12 @@ export async function desktopClose(): Promise<void> {
   if (window.vektorDesktop) await window.vektorDesktop.close();
 }
 
+export async function desktopFocusWindow(): Promise<void> {
+  if (window.vektorDesktop?.focusWindow) {
+    await window.vektorDesktop.focusWindow();
+  }
+}
+
 export async function desktopSelectFolder(defaultPath?: string): Promise<string | null> {
   if (window.vektorDesktop) return window.vektorDesktop.selectFolder(defaultPath);
   return null;
@@ -112,7 +118,7 @@ export async function desktopSelectTorrentSource(mode: 'file' | 'folder'): Promi
 }
 
 export function desktopOnExternalTorrent(
-  cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void,
+  cb: (payload: { type: 'magnet' | 'torrent-file'; value: string; prompted?: boolean }) => void,
 ): () => void {
   if (window.vektorDesktop?.onExternalTorrent) {
     return window.vektorDesktop.onExternalTorrent(cb);

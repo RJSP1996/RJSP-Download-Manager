@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, Folder, FolderOpen, HardDrive, Magnet, Music, Video, X } from 'lucide-react';
 import type {
   AppSettings,
@@ -40,6 +40,7 @@ export type PendingSaveTarget =
       kind: 'magnet';
       magnetUri: string;
       sequential?: boolean;
+      promptId?: string;
     }
   | {
       kind: 'torrent-file';
@@ -119,6 +120,11 @@ export function SaveLocationModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const initializedTargetRef = useRef<PendingSaveTarget | null>(null);
+  const customDirTouchedRef = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
   const isTorrent = target?.kind === 'magnet' || target?.kind === 'torrent-file';
   const directProtocol = target?.kind === 'direct' ? detectLinkType(target.url) : 'unknown';
   const isYouTube = target?.kind === 'direct' && directProtocol === 'youtube';
@@ -128,9 +134,20 @@ export function SaveLocationModal({
     [target],
   );
 
-  // Initialize fields whenever a new save target opens
+  // Initialize fields once per opened target so live SSE snapshot updates never overwrite chosen folders
   useEffect(() => {
-    if (!open || !target) return;
+    if (!open || !target) {
+      initializedTargetRef.current = null;
+      customDirTouchedRef.current = false;
+      return;
+    }
+    if (initializedTargetRef.current === target) {
+      return;
+    }
+    initializedTargetRef.current = target;
+    customDirTouchedRef.current = false;
+
+    const currentSettings = settingsRef.current;
     setError(null);
     setProbe(null);
     setCustomDirTouched(false);
@@ -138,40 +155,44 @@ export function SaveLocationModal({
     setSubmitting(false);
 
     if (target.kind === 'magnet' || target.kind === 'torrent-file') {
-      setSaveDir(settings.defaultTorrentDir);
+      const magnetInfo = target.kind === 'magnet' ? parseMagnetUri(target.magnetUri) : null;
+      setSaveDir(currentSettings.defaultTorrentDir);
       setSequential(Boolean(target.sequential));
-      setFilename(target.kind === 'magnet' ? parsedMagnet?.name || 'Torrent' : target.fileName.replace(/\.torrent$/i, ''));
+      setFilename(target.kind === 'magnet' ? magnetInfo?.name || 'Torrent' : target.fileName.replace(/\.torrent$/i, ''));
       return;
     }
 
     const fmt = target.youtubeFormat ?? 'mp4';
     const qual = target.youtubeQuality || (fmt === 'mp3' ? '320kbps' : 'best');
+    const proto = detectLinkType(target.url);
     setYoutubeFormat(fmt);
     setYoutubeQuality(qual);
     setConflictPolicy(target.conflictPolicy ?? 'default');
 
     const initialName = target.filename?.trim() || extractFilenameFromUrl(target.url);
-    const cleanName = directProtocol === 'youtube' ? ensureMediaExtension(initialName, fmt) : initialName;
+    const cleanName = proto === 'youtube' ? ensureMediaExtension(initialName, fmt) : initialName;
     setFilename(cleanName);
 
     const cat: DownloadCategory =
-      directProtocol === 'youtube' ? (fmt === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(cleanName);
-    setSaveDir(resolveDefaultCategoryFolder(settings, cat));
+      proto === 'youtube' ? (fmt === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(cleanName);
+    setSaveDir(resolveDefaultCategoryFolder(currentSettings, cat));
 
     let cancelled = false;
     setProbing(true);
     void api
-      .probeUrl(target.url, target.customHeaders ?? null, directProtocol === 'youtube' ? fmt : undefined)
+      .probeUrl(target.url, target.customHeaders ?? null, proto === 'youtube' ? fmt : undefined)
       .then((res) => {
         if (cancelled) return;
         setProbe(res);
         if (res.filename && !target.filename) {
           const nextName =
-            directProtocol === 'youtube' ? ensureMediaExtension(res.filename, fmt) : res.filename;
+            proto === 'youtube' ? ensureMediaExtension(res.filename, fmt) : res.filename;
           setFilename(nextName);
-          const nextCat: DownloadCategory =
-            directProtocol === 'youtube' ? (fmt === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(nextName);
-          setSaveDir((prev) => (prev ? resolveDefaultCategoryFolder(settings, nextCat) : prev));
+          if (!customDirTouchedRef.current) {
+            const nextCat: DownloadCategory =
+              proto === 'youtube' ? (fmt === 'mp3' ? 'Audio' : 'Videos') : categorizeFile(nextName);
+            setSaveDir((prev) => (prev ? resolveDefaultCategoryFolder(settingsRef.current, nextCat) : prev));
+          }
         }
       })
       .catch(() => {
@@ -184,7 +205,7 @@ export function SaveLocationModal({
     return () => {
       cancelled = true;
     };
-  }, [open, target, directProtocol, parsedMagnet?.name, settings]);
+  }, [open, target]);
 
   // Check free space at current saveDir
   useEffect(() => {
@@ -454,6 +475,7 @@ export function SaveLocationModal({
                   onChange={(e) => {
                     setSaveDir(e.target.value);
                     setCustomDirTouched(true);
+                    customDirTouchedRef.current = true;
                   }}
                   className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
                 />
@@ -476,6 +498,7 @@ export function SaveLocationModal({
                       onClick={() => {
                         setSaveDir(qf.path);
                         setCustomDirTouched(true);
+                        customDirTouchedRef.current = true;
                       }}
                       className={`vk-btn px-2 py-0.5 rounded-md border text-[10px] flex items-center gap-1 ${
                         active
@@ -581,6 +604,7 @@ export function SaveLocationModal({
         onSelect={(picked) => {
           setSaveDir(picked);
           setCustomDirTouched(true);
+          customDirTouchedRef.current = true;
           setPickerOpen(false);
         }}
       />

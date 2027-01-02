@@ -21,6 +21,7 @@ import type {
   FileConflictPolicy,
   FilePriority,
   MediaConvertFormat,
+  PendingSavePrompt,
   ProxySettings,
   RssFeed,
   ScheduleRule,
@@ -35,6 +36,7 @@ import {
   extractDownloadLinksFromText,
   findMatchingSitePreset,
   matchAutoRule,
+  parseMagnetUri,
   sanitizeFilename,
 } from './src/shared/utils';
 import { isSupportedArchive } from './server/archiveExtractor';
@@ -67,7 +69,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.22.0';
+  return '1.23.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -214,6 +216,21 @@ const sseKeepAlives = new Set<NodeJS.Timeout>();
 let broadcastTimer: NodeJS.Timeout | null = null;
 let lastBroadcastTs = 0;
 
+// Pending save-location prompts triggered by clicking external magnet links
+let pendingSavePrompts: PendingSavePrompt[] = [];
+const PROMPT_TTL_MS = 15 * 60 * 1000;
+
+function prunePendingSavePrompts(): PendingSavePrompt[] {
+  const cutoff = Date.now() - PROMPT_TTL_MS;
+  pendingSavePrompts = pendingSavePrompts.filter((p) => p.createdAt >= cutoff);
+  return pendingSavePrompts;
+}
+
+function clearPendingPromptsForHash(infoHash: string): void {
+  const lower = infoHash.toLowerCase();
+  pendingSavePrompts = pendingSavePrompts.filter((p) => p.infoHash.toLowerCase() !== lower);
+}
+
 let storageCache: { dir: string; expiresAt: number; info: StorageInfo } | null = null;
 let analyticsCache: { expiresAt: number; summary: ReturnType<typeof db.getAnalyticsSummary> } | null = null;
 let browserHostCache: {
@@ -354,6 +371,7 @@ function buildSnapshot(): AppSnapshot {
     rssFeeds,
     conversionJobs,
     analyticsSummary,
+    pendingSavePrompts: prunePendingSavePrompts(),
     settings,
     speedHistory,
     storage,
@@ -848,9 +866,60 @@ async function startServer(): Promise<void> {
 
       const isMagnet = /^magnet:\?/i.test(normalizedUrl) || normalizedUrl.includes('xt=urn:btih:');
       if (isMagnet) {
+        const explicitSaveDir = typeof req.body?.saveDir === 'string' && req.body.saveDir.trim() ? req.body.saveDir.trim() : null;
+        const parsedMagnet = parseMagnetUri(normalizedUrl);
+        if (!parsedMagnet) {
+          res.status(400).json({ error: 'Invalid magnet link. Expected magnet:?xt=urn:btih:<40-hex-or-32-base32>.' });
+          return;
+        }
+        const existingTorrent = db.findTorrentByHash(parsedMagnet.infoHash);
+        if (existingTorrent) {
+          res.status(400).json({ error: `Torrent "${existingTorrent.name}" is already in your list.` });
+          return;
+        }
+
+        const settings = db.getSettings();
+        if (!explicitSaveDir && settings.askSaveLocation && !req.body?.skipPrompt) {
+          prunePendingSavePrompts();
+          const existingPrompt = pendingSavePrompts.find((p) => p.infoHash === parsedMagnet.infoHash);
+          if (existingPrompt) {
+            recentIntercepts.set(normalizedUrl, { ts: now, engine: 'torrent', id: existingPrompt.id });
+            res.status(202).json({
+              ok: true,
+              engine: 'torrent',
+              prompted: true,
+              deduplicated: true,
+              promptId: existingPrompt.id,
+              name: existingPrompt.name,
+            });
+            return;
+          }
+          const prompt: PendingSavePrompt = {
+            id: `prompt_${crypto.randomUUID().slice(0, 10)}`,
+            kind: 'magnet',
+            url: normalizedUrl,
+            name: parsedMagnet.name,
+            infoHash: parsedMagnet.infoHash,
+            exactLength: parsedMagnet.exactLength ?? null,
+            createdAt: now,
+          };
+          pendingSavePrompts.push(prompt);
+          recentIntercepts.set(normalizedUrl, { ts: now, engine: 'torrent', id: prompt.id });
+          scheduleBroadcast();
+          res.status(202).json({
+            ok: true,
+            engine: 'torrent',
+            prompted: true,
+            promptId: prompt.id,
+            name: prompt.name,
+          });
+          return;
+        }
+
         const item = await torrentEngine.addMagnet(normalizedUrl, {
-          saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
+          saveDir: explicitSaveDir,
         });
+        clearPendingPromptsForHash(item.infoHash);
         recentIntercepts.set(normalizedUrl, { ts: now, engine: 'torrent', id: item.id });
         res.status(201).json({ ok: true, engine: 'torrent', item });
         return;
@@ -912,6 +981,17 @@ async function startServer(): Promise<void> {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Could not intercept download.' });
     }
+  });
+
+  app.post('/api/prompts/:id/dismiss', (req, res) => {
+    const targetId = req.params.id;
+    const removed = pendingSavePrompts.find((p) => p.id === targetId);
+    pendingSavePrompts = pendingSavePrompts.filter((p) => p.id !== targetId);
+    if (removed) {
+      recentIntercepts.delete(removed.url);
+    }
+    scheduleBroadcast();
+    res.json({ ok: true });
   });
 
   app.post('/api/downloads/:id/priority', (req, res) => {
@@ -1289,6 +1369,8 @@ async function startServer(): Promise<void> {
         seedTimeLimitMinutes: typeof req.body?.seedTimeLimitMinutes === 'number' ? req.body.seedTimeLimitMinutes : undefined,
         saveDir: typeof req.body?.saveDir === 'string' ? req.body.saveDir : null,
       });
+      clearPendingPromptsForHash(item.infoHash);
+      scheduleBroadcast();
       res.status(201).json(item);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid magnet link.' });
@@ -1777,7 +1859,22 @@ async function startServer(): Promise<void> {
         : settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR;
 
       const safeDir = assertAllowedStorageDir(requested, configuredRoots);
-      if (!fs.existsSync(safeDir) && (safeDir === path.resolve(settings.defaultDownloadDir) || safeDir === path.resolve(settings.defaultTorrentDir) || safeDir === DEFAULT_DOWNLOADS_DIR)) {
+      const dlRootPath = path.resolve(settings.defaultDownloadDir || DEFAULT_DOWNLOADS_DIR);
+      const torRootPath = path.resolve(settings.defaultTorrentDir || path.join(DEFAULT_DOWNLOADS_DIR, 'Torrents'));
+      const autoCreatableDirs = new Set<string>([
+        dlRootPath,
+        torRootPath,
+        DEFAULT_DOWNLOADS_DIR,
+        path.join(dlRootPath, 'Videos'),
+        path.join(dlRootPath, 'Audio'),
+        path.join(dlRootPath, 'Documents'),
+        path.join(dlRootPath, 'Programs'),
+        path.join(dlRootPath, 'Compressed'),
+        ...Object.values(settings.categoryFolderMap ?? {})
+          .filter((d): d is string => Boolean(d && d.trim()))
+          .map((d) => path.resolve(d.trim())),
+      ]);
+      if (!fs.existsSync(safeDir) && autoCreatableDirs.has(safeDir)) {
         fs.mkdirSync(safeDir, { recursive: true });
       }
       if (!fs.existsSync(safeDir)) {

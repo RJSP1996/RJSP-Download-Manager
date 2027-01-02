@@ -60,6 +60,7 @@ export function FolderPickerOverlay({
     if (!open) return;
     setNewFolderOpen(false);
     setNewFolderName('');
+    setPathDraft(initialDir?.trim() || '');
     void loadDir(initialDir?.trim() || undefined);
   }, [open, initialDir, loadDir]);
 
@@ -315,8 +316,8 @@ export function FolderPickerOverlay({
             </button>
             <button
               type="button"
-              disabled={!data?.currentDir && !pathDraft.trim()}
-              onClick={() => onSelect((data?.currentDir || pathDraft).trim())}
+              disabled={!pathDraft.trim() && !data?.currentDir}
+              onClick={() => onSelect((pathDraft.trim() || data?.currentDir || '').trim())}
               className="vk-btn h-8 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50"
             >
               <Check className="w-3.5 h-3.5" />

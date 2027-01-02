@@ -189,6 +189,11 @@ export const api = {
       body: JSON.stringify({ magnetUri, ...opts }),
     }),
 
+  dismissSavePrompt: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/prompts/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+    }),
+
   uploadTorrent: (
     contentBase64: string,
     opts?: { sequential?: boolean; ratioLimit?: number; seedTimeLimitMinutes?: number; saveDir?: string | null },

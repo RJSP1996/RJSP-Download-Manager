@@ -138,6 +138,7 @@ readMessage((msg) => {
           reachable: true,
           status: res.statusCode,
           engine: parsed && parsed.engine ? parsed.engine : isMagnet ? 'torrent' : 'direct',
+          prompted: Boolean(parsed && parsed.prompted),
           error: !ok ? (parsed && parsed.error ? parsed.error : `HTTP ${res.statusCode}`) : undefined,
         });
       });

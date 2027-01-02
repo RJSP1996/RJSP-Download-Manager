@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   maximizeOrRestore: () => ipcRenderer.invoke('window:maximize-or-restore'),
   isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
   close: () => ipcRenderer.invoke('window:close'),
+  focusWindow: () => ipcRenderer.invoke('window:focus'),
   onWindowStateChange: (cb: (state: { maximized: boolean }) => void) => {
     const listener = (_evt: unknown, state: { maximized: boolean }) => cb(state);
     ipcRenderer.on('window:state', listener);
@@ -47,8 +48,8 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   setProgressBar: (progress: number) => ipcRenderer.invoke('window:set-progress-bar', progress),
   setMiniMode: (enabled: boolean) => ipcRenderer.invoke('window:set-mini-mode', enabled),
   selectTorrentSource: (mode: 'file' | 'folder') => ipcRenderer.invoke('dialog:select-torrent-source', mode),
-  onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => {
-    const listener = (_evt: unknown, payload: { type: 'magnet' | 'torrent-file'; value: string }) => cb(payload);
+  onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string; prompted?: boolean }) => void) => {
+    const listener = (_evt: unknown, payload: { type: 'magnet' | 'torrent-file'; value: string; prompted?: boolean }) => cb(payload);
     ipcRenderer.on('external:torrent-opened', listener);
     return () => ipcRenderer.removeListener('external:torrent-opened', listener);
   },

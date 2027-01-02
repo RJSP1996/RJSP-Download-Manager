@@ -24,6 +24,7 @@ import {
 import { api } from './lib/api';
 import { Upload } from 'lucide-react';
 import {
+  desktopFocusWindow,
   desktopGetDisplayMetrics,
   desktopOnDisplayMetricsChanged,
   desktopOnExternalTorrent,
@@ -115,6 +116,7 @@ export default function App() {
   const firstSnapshotRef = useRef(true);
   const hadActiveQueueRef = useRef(false);
   const seenClipboardRef = useRef<Set<string>>(new Set());
+  const seenPromptIdsRef = useRef<Set<string>>(new Set());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const notify = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
@@ -354,7 +356,14 @@ export default function App() {
     }, []),
     onCloseShortcuts: useCallback(() => setShortcutsOpen(false), []),
     onCloseCommandPalette: useCallback(() => setCommandPaletteOpen(false), []),
-    onClosePendingSaveTarget: useCallback(() => setPendingSaveTarget(null), []),
+    onClosePendingSaveTarget: useCallback(() => {
+      setPendingSaveTarget((prev) => {
+        if (prev?.kind === 'magnet' && prev.promptId) {
+          void api.dismissSavePrompt(prev.promptId).catch(() => {});
+        }
+        return null;
+      });
+    }, []),
     onClosePreviewDownload: useCallback(() => setPreviewDownloadId(null), []),
     onCloseAddModal: useCallback(() => setAddModalOpen(false), []),
     onCloseSelectedDownload: useCallback(() => setSelectedDownloadId(null), []),
@@ -421,16 +430,33 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [queueCompleteCountdown, snapshot?.settings.onQueueCompleteAction, snapshot?.settings.onQueueCompleteScript, notify]);
 
+  // Open Save Location overlay automatically when an external magnet link click is intercepted
+  useEffect(() => {
+    const prompts = snapshot?.pendingSavePrompts;
+    if (!prompts || prompts.length === 0 || pendingSaveTarget) return;
+    const nextPrompt = prompts.find((p) => !seenPromptIdsRef.current.has(p.id));
+    if (!nextPrompt) return;
+    seenPromptIdsRef.current.add(nextPrompt.id);
+    setPendingSaveTarget({
+      kind: 'magnet',
+      magnetUri: nextPrompt.url,
+      promptId: nextPrompt.id,
+    });
+    void desktopFocusWindow();
+  }, [snapshot?.pendingSavePrompts, pendingSaveTarget]);
+
   // Listen for external magnet:// or .torrent OS launches and tray actions forwarded by Electron
   useEffect(() => {
     const offExt = desktopOnExternalTorrent((payload) => {
-      setActiveNav('torrents');
-      notify(
-        payload.type === 'magnet'
-          ? 'Opened magnet link from Windows shell.'
-          : 'Opened .torrent file from Windows Explorer.',
-        'success',
-      );
+      if (!payload.prompted) {
+        setActiveNav('torrents');
+        notify(
+          payload.type === 'magnet'
+            ? 'Opened magnet link from Windows shell.'
+            : 'Opened .torrent file from Windows Explorer.',
+          'success',
+        );
+      }
       void refreshSnapshot();
     });
     const offTrayAdd = desktopOnTrayOpenAddModal(() => {
@@ -712,6 +738,24 @@ export default function App() {
       [notify],
     ),
   });
+
+  // Intercept any clickable magnet: anchor inside the app UI so it opens the Save Location overlay
+  useEffect(() => {
+    const onDocumentClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const rawHref = (anchor.getAttribute('href') || anchor.href || '').trim();
+      if (!rawHref || detectLinkType(rawHref) !== 'magnet') return;
+      e.preventDefault();
+      void quickAddRef.current(rawHref).catch((err) =>
+        notify(err instanceof Error ? err.message : 'Invalid magnet link.', 'error'),
+      );
+    };
+    document.addEventListener('click', onDocumentClick);
+    return () => document.removeEventListener('click', onDocumentClick);
+  }, [notify]);
 
   const filteredDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

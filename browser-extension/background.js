@@ -164,6 +164,7 @@ async function sendViaLocalHttp(payload) {
 
     const interceptBody = {
       url,
+      source: payload?.source || undefined,
       filename: payload?.filename ? Rules.extractBasename(payload.filename) || undefined : undefined,
       referrer: payload?.referrer || undefined,
       cookie: payload?.cookie || undefined,
@@ -217,7 +218,13 @@ async function sendViaLocalHttp(payload) {
       return { ok: false, reachable: true, error: errData.error || `HTTP ${resp.status}` };
     }
     const data = await resp.json().catch(() => ({}));
-    return { ok: true, via: 'http', engine: data.engine || (isMagnet ? 'torrent' : 'direct'), deduplicated: Boolean(data.deduplicated) };
+    return {
+      ok: true,
+      via: 'http',
+      engine: data.engine || (isMagnet ? 'torrent' : 'direct'),
+      deduplicated: Boolean(data.deduplicated),
+      prompted: Boolean(data.prompted),
+    };
   } catch {
     return { ok: false, reachable: false, error: 'RJSP desktop app is not running.' };
   }
@@ -444,6 +451,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     markForwarded(rawUrl);
     sendToDesktopApp({
       url: rawUrl,
+      source: message.source || undefined,
       referrer: message.referrer || sender?.tab?.url || undefined,
       filename: message.filename || undefined,
       mimeType: message.mimeType || undefined,

@@ -496,6 +496,16 @@ export interface RuntimeInfo {
   dhtNodes?: number;
 }
 
+export interface PendingSavePrompt {
+  id: string;
+  kind: 'magnet';
+  url: string;
+  name: string;
+  infoHash: string;
+  exactLength: number | null;
+  createdAt: number;
+}
+
 export interface AppSnapshot {
   downloads: DownloadItem[];
   torrents: TorrentItem[];
@@ -506,6 +516,7 @@ export interface AppSnapshot {
   rssFeeds?: RssFeed[];
   conversionJobs?: ConversionJob[];
   analyticsSummary?: AnalyticsSummary;
+  pendingSavePrompts?: PendingSavePrompt[];
   settings: AppSettings;
   speedHistory: SpeedSample[];
   storage: StorageInfo;
@@ -570,6 +581,7 @@ export interface VektorDesktopAPI {
   maximizeOrRestore: () => Promise<boolean>;
   isMaximized: () => Promise<boolean>;
   close: () => Promise<void>;
+  focusWindow?: () => Promise<void>;
   onWindowStateChange: (cb: (state: { maximized: boolean }) => void) => () => void;
   getDisplayMetrics?: () => Promise<DesktopDisplayMetrics>;
   onDisplayMetricsChanged?: (cb: (metrics: DesktopDisplayMetrics) => void) => () => void;
@@ -585,7 +597,7 @@ export interface VektorDesktopAPI {
   setProgressBar: (progress: number) => Promise<void>;
   setMiniMode: (enabled: boolean) => Promise<boolean>;
   selectTorrentSource: (mode: 'file' | 'folder') => Promise<string | null>;
-  onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string }) => void) => () => void;
+  onExternalTorrent: (cb: (payload: { type: 'magnet' | 'torrent-file'; value: string; prompted?: boolean }) => void) => () => void;
   onTrayOpenAddModal?: (cb: () => void) => () => void;
   onTrayNavigate?: (cb: (section: NavSection) => void) => () => void;
   onMiniModeChanged?: (cb: (enabled: boolean) => void) => () => void;

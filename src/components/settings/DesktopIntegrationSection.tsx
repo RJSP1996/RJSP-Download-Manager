@@ -18,7 +18,7 @@ export function DesktopIntegrationSection({ runtime, native, onNotify }: Desktop
   const [registeringHost, setRegisteringHost] = useState(false);
   const [hostStatus, setHostStatus] = useState<BrowserHostStatus | null>(runtime.browserHostDetails ?? null);
 
-  const appVersion = runtime.appVersion || '1.22.0';
+  const appVersion = runtime.appVersion || '1.23.0';
   const kitFileName = runtime.buildKit?.fileName || `rjsp-download-manager-v${appVersion}-windows-buildkit.zip`;
   const kitSizeLabel = runtime.buildKit?.fileSizeFormatted || '2.2 MB';
 

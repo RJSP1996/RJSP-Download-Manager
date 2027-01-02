@@ -96,6 +96,7 @@ export function TorrentsView({
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId ?? torrents[0]?.id ?? null);
   const [magnetInput, setMagnetInput] = useState('');
   const [saveDir, setSaveDir] = useState<string>(defaultTorrentDir || '');
+  const [customSaveDirTouched, setCustomSaveDirTouched] = useState(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [sequentialInput, setSequentialInput] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -112,8 +113,8 @@ export function TorrentsView({
   }, [initialSelectedId]);
 
   useEffect(() => {
-    if (defaultTorrentDir && !saveDir) setSaveDir(defaultTorrentDir);
-  }, [defaultTorrentDir]);
+    if (defaultTorrentDir && !customSaveDirTouched) setSaveDir(defaultTorrentDir);
+  }, [defaultTorrentDir, customSaveDirTouched]);
 
   const filteredTorrents = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -196,7 +197,8 @@ export function TorrentsView({
     if (!magnetInput.trim()) return;
     setError(null);
     try {
-      await onAddMagnet(magnetInput.trim(), saveDir.trim() || null);
+      const chosenSaveDir = askSaveLocation && !customSaveDirTouched ? null : saveDir.trim() || null;
+      await onAddMagnet(magnetInput.trim(), chosenSaveDir);
       setMagnetInput('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to add magnet link.');
@@ -274,7 +276,8 @@ export function TorrentsView({
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (file) {
-                    void onUploadTorrent(file, saveDir.trim() || null).catch((err) =>
+                    const chosenSaveDir = askSaveLocation && !customSaveDirTouched ? undefined : saveDir.trim() || null;
+                    void onUploadTorrent(file, chosenSaveDir).catch((err) =>
                       setError(err instanceof Error ? err.message : 'Invalid .torrent file.'),
                     );
                   }
@@ -293,7 +296,10 @@ export function TorrentsView({
             <input
               type="text"
               value={saveDir}
-              onChange={(e) => setSaveDir(e.target.value)}
+              onChange={(e) => {
+                setSaveDir(e.target.value);
+                setCustomSaveDirTouched(true);
+              }}
               placeholder="Default torrents folder"
               className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-[var(--bg-input)] border border-[var(--border)] font-mono-tabular text-[11px] text-[var(--text-main)] focus:outline-none focus:border-[var(--accent)]"
             />
@@ -639,6 +645,7 @@ export function TorrentsView({
         onCancel={() => setFolderPickerOpen(false)}
         onSelect={(picked) => {
           setSaveDir(picked);
+          setCustomSaveDirTouched(true);
           setFolderPickerOpen(false);
         }}
       />

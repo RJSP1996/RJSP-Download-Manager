@@ -594,15 +594,21 @@ async function handleExternalLaunchArgs(args: string[]): Promise<void> {
     }
     if (arg.toLowerCase().startsWith('magnet:?') || arg.includes('xt=urn:btih:')) {
       try {
-        await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/torrents/magnet`, {
+        const resp = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/downloads/intercept`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ magnetUri: arg }),
+          body: JSON.stringify({ url: arg, source: 'os-protocol' }),
         });
-        mainWindow?.webContents.send('external:torrent-opened', { type: 'magnet', value: arg });
+        const data = (await resp.json().catch(() => ({}))) as { prompted?: boolean };
+        mainWindow?.webContents.send('external:torrent-opened', {
+          type: 'magnet',
+          value: arg,
+          prompted: Boolean(data?.prompted),
+        });
       } catch {
         // Ignore if server unavailable or duplicate
       }
+      if (isMiniMode) setMiniModeState(false, true);
       showMainWindow();
     } else if (arg.toLowerCase().endsWith('.torrent') && fs.existsSync(arg)) {
       try {
@@ -634,6 +640,10 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
   ipcMain.handle('window:close', () => mainWindow?.close());
+  ipcMain.handle('window:focus', () => {
+    if (isMiniMode) setMiniModeState(false, true);
+    showMainWindow();
+  });
   ipcMain.handle('screen:get-metrics', () => getCurrentDisplayMetrics());
 
   ipcMain.handle('dialog:select-folder', async (_evt, defaultPath?: string) => {

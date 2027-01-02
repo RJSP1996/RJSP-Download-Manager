@@ -386,7 +386,9 @@
             showNotification('RJSP App Closed', 'Continuing download in browser…', false, 3500);
             triggerNativeBrowserFallback(normalizedUrl, candidate.downloadFilename);
           } else {
-            const doneMsg = isMagnet || isTorrent || res.engine === 'torrent'
+            const doneMsg = res.prompted
+              ? `Choose save location for ${label}…`
+              : isMagnet || isTorrent || res.engine === 'torrent'
               ? `Torrent queued: ${label}`
               : `Download started: ${label}`;
             showNotification('RJSP Download Manager', doneMsg, true, 3500);
