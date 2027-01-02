@@ -68,38 +68,52 @@ async function getCookiesIfEnabled(url) {
   });
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sendViaLocalHttp(payload) {
   try {
     if (payload && payload.ping === true) {
-      const resp = await fetch(`${DESKTOP_API_BASE}/api/extension/status`, { cache: 'no-store' });
-      if (!resp.ok) return { ok: false };
+      const resp = await fetchWithTimeout(`${DESKTOP_API_BASE}/api/extension/status`, { cache: 'no-store' }, 2500);
+      if (!resp.ok) return { ok: false, reachable: true };
       const data = await resp.json();
       return { ok: true, data, via: 'http' };
     }
     const url = Rules.normalizeInterceptUrl(payload?.url || '');
     const isMagnet = Rules.isMagnetUrl(url);
     if (!isMagnet && !/^(https?|ftps?):\/\//i.test(url)) {
-      return { ok: false, error: 'Unsupported URL scheme.' };
+      return { ok: false, reachable: true, error: 'Unsupported URL scheme.' };
     }
     const cookie = await getCookiesIfEnabled(url);
-    const resp = await fetch(`${DESKTOP_API_BASE}/api/downloads/intercept`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url,
-        referrer: payload?.referrer || undefined,
-        cookie: cookie || undefined,
-        convertFormat: payload?.convertFormat || undefined,
-        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
-      }),
-    });
+    const resp = await fetchWithTimeout(
+      `${DESKTOP_API_BASE}/api/downloads/intercept`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url,
+          referrer: payload?.referrer || undefined,
+          cookie: cookie || undefined,
+          convertFormat: payload?.convertFormat || undefined,
+          userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+        }),
+      },
+      8000,
+    );
     if (!resp.ok) {
       const errData = await resp.json().catch(() => ({}));
-      return { ok: false, error: errData.error || `HTTP ${resp.status}` };
+      return { ok: false, reachable: true, error: errData.error || `HTTP ${resp.status}` };
     }
     return { ok: true, via: 'http' };
   } catch {
-    return { ok: false, error: 'Open RJSP Download Manager on Windows first.' };
+    return { ok: false, reachable: false, error: 'Open RJSP Download Manager on Windows first.' };
   }
 }
 
@@ -107,7 +121,7 @@ async function checkHost() {
   const httpRes = await sendViaLocalHttp({ ping: true });
   if (httpRes.ok && httpRes.data) {
     const data = httpRes.data;
-    badgeEl.textContent = `v${data.version || '1.20.0'}`;
+    badgeEl.textContent = `v${data.version || '1.22.0'}`;
     badgeEl.classList.add('ok');
 
     speedsEl.textContent = `↓ ${formatRate(data.totalDownloadBps)} · ↑ ${formatRate(data.totalUploadBps)}`;
@@ -196,7 +210,7 @@ siteToggle.addEventListener('change', () => {
 
 document.getElementById('pause-all').addEventListener('click', () => {
   statusEl.textContent = 'Pausing all transfers…';
-  fetch(`${DESKTOP_API_BASE}/api/downloads/pause-all`, { method: 'POST' })
+  fetchWithTimeout(`${DESKTOP_API_BASE}/api/downloads/pause-all`, { method: 'POST' }, 4000)
     .then((r) => {
       if (!r.ok) throw new Error('failed');
       statusEl.textContent = 'Paused all downloads & torrents.';
@@ -209,7 +223,7 @@ document.getElementById('pause-all').addEventListener('click', () => {
 
 document.getElementById('resume-all').addEventListener('click', () => {
   statusEl.textContent = 'Resuming transfers…';
-  fetch(`${DESKTOP_API_BASE}/api/downloads/resume-all`, { method: 'POST' })
+  fetchWithTimeout(`${DESKTOP_API_BASE}/api/downloads/resume-all`, { method: 'POST' }, 4000)
     .then((r) => {
       if (!r.ok) throw new Error('failed');
       statusEl.textContent = 'Resumed paused downloads.';
@@ -241,7 +255,7 @@ cookiesToggle.addEventListener('change', () => {
 async function dispatchUrl(url, referrer, convertFormat) {
   statusEl.textContent = 'Sending to RJSP Download Manager…';
   let res = await sendViaLocalHttp({ url, referrer, convertFormat });
-  if (!res.ok) {
+  if (!res.ok && !res.reachable) {
     res = await sendViaNativeHost({ url, referrer, convertFormat });
   }
   if (!res.ok) {
@@ -297,11 +311,15 @@ document.getElementById('sub-rss').addEventListener('click', () => {
       return;
     }
     statusEl.textContent = 'Subscribing RSS feed…';
-    fetch(`${DESKTOP_API_BASE}/api/rss`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: activeUrl, name: tabs[0]?.title || undefined }),
-    })
+    fetchWithTimeout(
+      `${DESKTOP_API_BASE}/api/rss`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: activeUrl, name: tabs[0]?.title || undefined }),
+      },
+      6000,
+    )
       .then((res) => res.json())
       .then((data) => {
         if (data && !data.error) {

@@ -1,28 +1,101 @@
 /**
  * RJSP Download Manager — In-Page Content Script
  * Intercepts clicks on magnet links, <a download> links, and direct file downloads
- * at document_start, with Alt+Click bypass and automatic fallback if the app is closed.
+ * at document_start, with Alt+Click bypass and loop-safe automatic fallback if the app is closed.
  */
 (() => {
   const Rules = globalThis.RJSPInterceptRules;
   if (!Rules) return;
 
+  const FALLBACK_BYPASS_MS = 15000;
+  const IN_FLIGHT_MAX_MS = 12000;
+  const MAX_VISIBLE_TOASTS = 3;
+
   let toastContainer = null;
   let cachedAutoIntercept = true;
+  let cachedExcludedHosts = [];
+  const bypassAnchors = new WeakSet();
+  const localBypassUrls = new Map(); // normalizedUrl -> expiryTimestamp
+  const inFlightUrls = new Map(); // normalizedUrl -> expiryTimestamp
+  let lastToastKey = '';
+  let lastToastTs = 0;
 
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    chrome.storage.local.get({ autoIntercept: true }, (items) => {
+    chrome.storage.local.get({ autoIntercept: true, excludedHosts: [] }, (items) => {
       void chrome.runtime.lastError;
       if (items && typeof items.autoIntercept === 'boolean') {
         cachedAutoIntercept = items.autoIntercept;
       }
+      if (items && Array.isArray(items.excludedHosts)) {
+        cachedExcludedHosts = items.excludedHosts;
+      }
     });
 
     chrome.storage.onChanged?.addListener((changes, areaName) => {
-      if (areaName === 'local' && changes.autoIntercept) {
+      if (areaName !== 'local') return;
+      if (changes.autoIntercept) {
         cachedAutoIntercept = Boolean(changes.autoIntercept.newValue);
       }
+      if (changes.excludedHosts) {
+        cachedExcludedHosts = Array.isArray(changes.excludedHosts.newValue)
+          ? changes.excludedHosts.newValue
+          : [];
+      }
     });
+  }
+
+  function pruneMap(map, now) {
+    for (const [key, ts] of map.entries()) {
+      if (ts <= now) map.delete(key);
+    }
+  }
+
+  function markLocalBypass(rawUrl, durationMs = FALLBACK_BYPASS_MS) {
+    const url = Rules.normalizeInterceptUrl(rawUrl);
+    if (!url) return;
+    const now = Date.now();
+    pruneMap(localBypassUrls, now);
+    localBypassUrls.set(url, now + durationMs);
+  }
+
+  function isLocallyBypassed(rawUrl) {
+    const url = Rules.normalizeInterceptUrl(rawUrl);
+    if (!url) return false;
+    const now = Date.now();
+    const expiry = localBypassUrls.get(url);
+    if (!expiry) return false;
+    if (expiry <= now) {
+      localBypassUrls.delete(url);
+      return false;
+    }
+    return true;
+  }
+
+  function markInFlight(rawUrl) {
+    const url = Rules.normalizeInterceptUrl(rawUrl);
+    if (!url) return;
+    const now = Date.now();
+    pruneMap(inFlightUrls, now);
+    inFlightUrls.set(url, now + IN_FLIGHT_MAX_MS);
+  }
+
+  function clearInFlight(rawUrl) {
+    const url = Rules.normalizeInterceptUrl(rawUrl);
+    if (!url) return;
+    inFlightUrls.delete(url);
+  }
+
+  function isInFlight(rawUrl) {
+    const url = Rules.normalizeInterceptUrl(rawUrl);
+    if (!url) return false;
+    const now = Date.now();
+    const expiry = inFlightUrls.get(url);
+    if (!expiry) return false;
+    if (expiry <= now) {
+      inFlightUrls.delete(url);
+      return false;
+    }
+    return true;
   }
 
   function getOrCreateToastContainer() {
@@ -53,6 +126,18 @@
     try {
       const container = getOrCreateToastContainer();
       if (!container) return;
+
+      const dedupKey = `${isSuccess ? 1 : 0}|${String(title || '')}|${String(message || '')}`;
+      const now = Date.now();
+      if (dedupKey === lastToastKey && now - lastToastTs < 1500) {
+        return;
+      }
+      lastToastKey = dedupKey;
+      lastToastTs = now;
+
+      while (container.children.length >= MAX_VISIBLE_TOASTS) {
+        container.firstElementChild?.remove();
+      }
 
       const toast = document.createElement('div');
       toast.style.cssText = [
@@ -159,12 +244,12 @@
         const hasDownloadAttr = el.hasAttribute('download');
         const downloadFilename = el.getAttribute('download') || '';
         if (href) {
-          return { href, hasDownloadAttr, downloadFilename };
+          return { el, href, hasDownloadAttr, downloadFilename };
         }
       }
       const dataMagnet = el.getAttribute?.('data-magnet') || el.getAttribute?.('data-uri');
       if (dataMagnet && Rules.isMagnetUrl(dataMagnet)) {
-        return { href: dataMagnet, hasDownloadAttr: false, downloadFilename: '' };
+        return { el, href: dataMagnet, hasDownloadAttr: false, downloadFilename: '' };
       }
     }
     return null;
@@ -172,17 +257,35 @@
 
   function triggerNativeBrowserFallback(url, filename) {
     if (!url || !/^(https?|ftps?):\/\//i.test(url)) return;
-    chrome.runtime.sendMessage({ action: 'BYPASS_URL', url, durationMs: 12000 }, () => {
-      void chrome.runtime.lastError;
+    // Mark bypassed locally BEFORE dispatching synthetic anchor click to prevent re-interception loops
+    markLocalBypass(url, FALLBACK_BYPASS_MS);
+
+    let dispatched = false;
+    const dispatchClick = () => {
+      if (dispatched) return;
+      dispatched = true;
       const a = document.createElement('a');
+      bypassAnchors.add(a);
       a.href = url;
       if (filename) a.setAttribute('download', filename);
       a.rel = 'noopener noreferrer';
       a.style.display = 'none';
       (document.body || document.documentElement).appendChild(a);
       a.click();
-      setTimeout(() => a.remove(), 100);
-    });
+      setTimeout(() => a.remove(), 150);
+    };
+
+    const fallbackTimer = setTimeout(dispatchClick, 250);
+    try {
+      chrome.runtime.sendMessage({ action: 'BYPASS_URL', url, durationMs: FALLBACK_BYPASS_MS }, () => {
+        void chrome.runtime.lastError;
+        clearTimeout(fallbackTimer);
+        dispatchClick();
+      });
+    } catch {
+      clearTimeout(fallbackTimer);
+      dispatchClick();
+    }
   }
 
   chrome.runtime?.onMessage?.addListener((message) => {
@@ -202,9 +305,26 @@
       const candidate = findLinkCandidate(e.target);
       if (!candidate) return;
 
+      // Never re-intercept synthetic fallback anchors created by this content script
+      if (candidate.el && bypassAnchors.has(candidate.el)) return;
+
+      const normalizedUrl = Rules.normalizeInterceptUrl(candidate.href);
+
+      // Respect active bypass window (Alt+Click or recent app-closed fallback)
+      if (isLocallyBypassed(normalizedUrl)) return;
+
+      // Respect user's excluded hosts list for both the link target and current page
+      if (
+        Rules.isHostExcluded(normalizedUrl, cachedExcludedHosts) ||
+        Rules.isHostExcluded(window.location.href, cachedExcludedHosts)
+      ) {
+        return;
+      }
+
       // Alt+Click power-user bypass: let the browser handle this download directly
       if (e.altKey) {
-        chrome.runtime.sendMessage({ action: 'BYPASS_URL', url: candidate.href, durationMs: 15000 }, () => {
+        markLocalBypass(normalizedUrl, FALLBACK_BYPASS_MS);
+        chrome.runtime.sendMessage({ action: 'BYPASS_URL', url: normalizedUrl, durationMs: FALLBACK_BYPASS_MS }, () => {
           void chrome.runtime.lastError;
         });
         return;
@@ -212,12 +332,15 @@
 
       if (!Rules.isDirectDownloadLinkClick(candidate)) return;
 
-      const normalizedUrl = Rules.normalizeInterceptUrl(candidate.href);
       const isMagnet = Rules.isMagnetUrl(normalizedUrl);
       const isTorrent = Rules.isTorrentFileUrl(normalizedUrl, candidate.downloadFilename);
 
       e.preventDefault();
       e.stopPropagation();
+
+      // Prevent duplicate rapid clicks while the exact same link is already being forwarded
+      if (isInFlight(normalizedUrl)) return;
+      markInFlight(normalizedUrl);
 
       const label =
         candidate.downloadFilename ||
@@ -234,19 +357,34 @@
           filename: candidate.downloadFilename || undefined,
         },
         (res) => {
+          clearInFlight(normalizedUrl);
           const err = chrome.runtime.lastError;
           if (err || !res || !res.ok) {
+            if (res && res.bypassed) {
+              triggerNativeBrowserFallback(normalizedUrl, candidate.downloadFilename);
+              return;
+            }
             if (isMagnet) {
               showNotification(
-                'Failed to add torrent',
+                res && res.reachable ? 'Could not add torrent' : 'Failed to add torrent',
                 (res && res.error) || (err && err.message) || 'RJSP Download Manager is not running.',
                 false,
                 5000,
               );
-            } else {
-              showNotification('RJSP App Closed', 'Continuing download in browser…', false, 3500);
-              triggerNativeBrowserFallback(normalizedUrl, candidate.downloadFilename);
+              return;
             }
+            if (res && res.reachable) {
+              showNotification(
+                'Download Rejected by RJSP',
+                res.error || 'Continuing download in browser…',
+                false,
+                4500,
+              );
+              triggerNativeBrowserFallback(normalizedUrl, candidate.downloadFilename);
+              return;
+            }
+            showNotification('RJSP App Closed', 'Continuing download in browser…', false, 3500);
+            triggerNativeBrowserFallback(normalizedUrl, candidate.downloadFilename);
           } else {
             const doneMsg = isMagnet || isTorrent || res.engine === 'torrent'
               ? `Torrent queued: ${label}`

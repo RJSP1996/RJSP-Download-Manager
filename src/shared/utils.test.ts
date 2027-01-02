@@ -1201,6 +1201,246 @@ test('openSafeSqliteDatabase reads oversized >MAX_SAFE_INTEGER SQLite rows witho
   }
 });
 
+test('browser-extension content.js fallback click never loops or re-intercepts when app is closed', async () => {
+  const vm = await import('node:vm');
+  const rulesCode = fs.readFileSync('browser-extension/intercept-rules.js', 'utf8');
+  const contentCode = fs.readFileSync('browser-extension/content.js', 'utf8');
+
+  const clickListeners: Array<(ev: Record<string, unknown>) => void> = [];
+  const messages: Array<Record<string, unknown>> = [];
+  let syntheticClicks = 0;
+
+  const makeElement = (tag: string, attrs: Record<string, string> = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      style: { cssText: '', display: '' },
+      children: [] as Array<Record<string, unknown>>,
+      parentElement: null,
+      get href() {
+        return attrMap.get('href') || '';
+      },
+      set href(v: string) {
+        attrMap.set('href', v);
+      },
+      getAttribute: (k: string) => attrMap.get(k) ?? null,
+      setAttribute: (k: string, v: string) => {
+        attrMap.set(k, v);
+      },
+      hasAttribute: (k: string) => attrMap.has(k),
+      appendChild: (child: Record<string, unknown>) => {
+        (el.children as Array<Record<string, unknown>>).push(child);
+        return child;
+      },
+      append: (...nodes: Array<Record<string, unknown>>) => {
+        (el.children as Array<Record<string, unknown>>).push(...nodes);
+      },
+      contains: () => true,
+      remove: () => {},
+      click: () => {
+        syntheticClicks += 1;
+        // Re-dispatch synchronously through capture-phase click listeners just like a real browser
+        for (const fn of clickListeners) {
+          fn({
+            button: 0,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            altKey: false,
+            defaultPrevented: false,
+            target: el,
+            preventDefault() {
+              this.defaultPrevented = true;
+            },
+            stopPropagation() {},
+          });
+        }
+      },
+    };
+    return el;
+  };
+
+  const body = makeElement('body');
+  const sandbox: Record<string, unknown> = {
+    URL,
+    Date,
+    Map,
+    Set,
+    WeakSet,
+    Array,
+    Boolean,
+    String,
+    Object,
+    window: { location: { href: 'https://downloads.example.com/page' } },
+    document: {
+      body,
+      documentElement: body,
+      createElement: (tag: string) => makeElement(tag),
+      createElementNS: (_ns: string, tag: string) => makeElement(tag),
+      addEventListener: (type: string, fn: (ev: Record<string, unknown>) => void) => {
+        if (type === 'click') clickListeners.push(fn);
+      },
+    },
+    requestAnimationFrame: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    chrome: {
+      storage: {
+        local: {
+          get: (_defaults: unknown, cb: (items: Record<string, unknown>) => void) => {
+            cb({ autoIntercept: true, excludedHosts: ['excluded.example.org'] });
+          },
+        },
+        onChanged: { addListener: () => {} },
+      },
+      runtime: {
+        lastError: null,
+        onMessage: { addListener: () => {} },
+        sendMessage: (msg: Record<string, unknown>, cb?: (res: Record<string, unknown>) => void) => {
+          messages.push(msg);
+          if (msg.action === 'INTERCEPT_DOWNLOAD') {
+            cb?.({ ok: false, reachable: false, error: 'RJSP desktop app is not running.' });
+          } else if (msg.action === 'BYPASS_URL') {
+            cb?.({ ok: true });
+          }
+        },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(rulesCode, sandbox);
+  vm.runInNewContext(contentCode, sandbox);
+
+  const Rules = sandbox.RJSPInterceptRules as {
+    isHostExcluded: (url: string, hosts: string[]) => boolean;
+  };
+  assert.equal(Rules.isHostExcluded('https://sub.excluded.example.org/file.exe', ['excluded.example.org']), true);
+  assert.equal(Rules.isHostExcluded('https://other.example.com/file.exe', ['excluded.example.org']), false);
+
+  const userAnchor = makeElement('a', { href: 'https://downloads.example.com/V380.2.0.9.exe' });
+  const dispatchUserClick = (target: Record<string, unknown>) => {
+    const ev = {
+      button: 0,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      defaultPrevented: false,
+      target,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    for (const fn of clickListeners) fn(ev);
+    return ev;
+  };
+
+  const firstEvent = dispatchUserClick(userAnchor);
+  assert.equal(firstEvent.defaultPrevented, true);
+  assert.equal(syntheticClicks, 1);
+  assert.equal(messages.filter((m) => m.action === 'INTERCEPT_DOWNLOAD').length, 1);
+  assert.equal(messages.filter((m) => m.action === 'BYPASS_URL').length, 1);
+
+  // Clicking the same URL again during the bypass window must pass straight through to the browser
+  const secondEvent = dispatchUserClick(userAnchor);
+  assert.equal(secondEvent.defaultPrevented, false);
+  assert.equal(messages.filter((m) => m.action === 'INTERCEPT_DOWNLOAD').length, 1);
+
+  // Excluded host link must never be intercepted
+  const excludedAnchor = makeElement('a', { href: 'https://sub.excluded.example.org/app.exe' });
+  const excludedEvent = dispatchUserClick(excludedAnchor);
+  assert.equal(excludedEvent.defaultPrevented, false);
+  assert.equal(messages.filter((m) => m.action === 'INTERCEPT_DOWNLOAD').length, 1);
+});
+
+test('browser-extension background.js does not pause excluded hosts on download start', async () => {
+  const vm = await import('node:vm');
+  const rulesCode = fs.readFileSync('browser-extension/intercept-rules.js', 'utf8');
+  const bgCode = fs.readFileSync('browser-extension/background.js', 'utf8');
+
+  let onCreatedHandler: ((item: Record<string, unknown>) => void) | null = null;
+  let onFilenameHandler: ((item: Record<string, unknown>, suggest: () => void) => boolean) | null = null;
+  let pauseCalls = 0;
+  let suggestCalls = 0;
+
+  const sandbox: Record<string, unknown> = {
+    URL,
+    Date,
+    Map,
+    Set,
+    Array,
+    Boolean,
+    String,
+    Object,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    AbortController,
+    fetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+    chrome: {
+      storage: {
+        local: {
+          get: (_defaults: unknown, cb: (items: Record<string, unknown>) => void) => {
+            cb({ autoIntercept: true, interceptCookies: true, excludedHosts: ['trusted.example.org'] });
+          },
+        },
+        onChanged: { addListener: () => {} },
+      },
+      runtime: {
+        lastError: null,
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onMessage: { addListener: () => {} },
+      },
+      contextMenus: { removeAll: () => {}, create: () => {}, onClicked: { addListener: () => {} } },
+      downloads: {
+        pause: () => {
+          pauseCalls += 1;
+        },
+        resume: () => {},
+        cancel: () => {},
+        erase: () => {},
+        onCreated: {
+          addListener: (fn: (item: Record<string, unknown>) => void) => {
+            onCreatedHandler = fn;
+          },
+        },
+        onDeterminingFilename: {
+          addListener: (fn: (item: Record<string, unknown>, suggest: () => void) => boolean) => {
+            onFilenameHandler = fn;
+          },
+        },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(rulesCode, sandbox);
+  vm.runInNewContext(bgCode, sandbox);
+
+  assert.ok(onCreatedHandler && onFilenameHandler);
+  const excludedItem = {
+    id: 42,
+    url: 'https://files.trusted.example.org/release.zip',
+    referrer: 'https://trusted.example.org/downloads',
+    filename: 'release.zip',
+    mime: 'application/zip',
+  };
+  (onCreatedHandler as (item: Record<string, unknown>) => void)(excludedItem);
+  assert.equal(pauseCalls, 0);
+
+  const handledAsync = (onFilenameHandler as (item: Record<string, unknown>, suggest: () => void) => boolean)(
+    excludedItem,
+    () => {
+      suggestCalls += 1;
+    },
+  );
+  assert.equal(handledAsync, false);
+  assert.equal(suggestCalls, 1);
+  assert.equal(pauseCalls, 0);
+});
+
 
 
 

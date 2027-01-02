@@ -74,6 +74,12 @@ function markForwarded(rawUrl) {
   recentlyForwarded.set(url, now + DEDUP_WINDOW_MS);
 }
 
+function unmarkForwarded(rawUrl) {
+  const url = Rules.normalizeInterceptUrl(rawUrl);
+  if (!url) return;
+  recentlyForwarded.delete(url);
+}
+
 function wasRecentlyForwarded(rawUrl) {
   const url = Rules.normalizeInterceptUrl(rawUrl);
   if (!url) return false;
@@ -172,7 +178,7 @@ async function sendViaLocalHttp(payload) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(interceptBody),
       },
-      4500,
+      8000,
     );
 
     if (resp.status === 404) {
@@ -197,23 +203,23 @@ async function sendViaLocalHttp(payload) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(fallbackBody),
         },
-        4500,
+        8000,
       );
       if (!fbResp.ok) {
         const errData = await fbResp.json().catch(() => ({}));
-        return { ok: false, error: errData.error || `HTTP ${fbResp.status}` };
+        return { ok: false, reachable: true, error: errData.error || `HTTP ${fbResp.status}` };
       }
       return { ok: true, via: 'http', engine: isMagnet ? 'torrent' : 'direct' };
     }
 
     if (!resp.ok) {
       const errData = await resp.json().catch(() => ({}));
-      return { ok: false, error: errData.error || `HTTP ${resp.status}` };
+      return { ok: false, reachable: true, error: errData.error || `HTTP ${resp.status}` };
     }
     const data = await resp.json().catch(() => ({}));
     return { ok: true, via: 'http', engine: data.engine || (isMagnet ? 'torrent' : 'direct'), deduplicated: Boolean(data.deduplicated) };
   } catch {
-    return { ok: false, error: 'RJSP desktop app is not running.' };
+    return { ok: false, reachable: false, error: 'RJSP desktop app is not running.' };
   }
 }
 
@@ -233,10 +239,10 @@ async function sendToDesktopApp(payload) {
 
   // Prefer instant local HTTP first (avoids native-host process spawn latency)
   const httpRes = await sendViaLocalHttp(enriched);
-  if (httpRes.ok) return httpRes;
+  if (httpRes.ok || httpRes.reachable) return httpRes;
 
   const nativeRes = await sendViaNativeHost(enriched);
-  if (nativeRes.ok) return { ...nativeRes, via: 'native' };
+  if (nativeRes.ok || nativeRes.reachable) return { ...nativeRes, via: 'native' };
 
   return httpRes;
 }
@@ -332,10 +338,19 @@ async function interceptBrowserDownloadItem(item, suggestCallback) {
     const label = baseFilename || (Rules.isTorrentFileUrl(targetUrl, baseFilename) ? 'Torrent' : 'Download');
     notifyActiveTab(item.tabId, 'RJSP Download Manager', `Intercepted: ${label}`, true);
   } else {
-    // App closed or unreachable — let browser finish the download cleanly
+    // App closed, unreachable, or rejected — clear dedup & bypass so the browser download completes cleanly
+    unmarkForwarded(targetUrl);
+    if (item.url && item.url !== targetUrl) unmarkForwarded(item.url);
+    markBypass(targetUrl);
+    if (item.url && item.url !== targetUrl) markBypass(item.url);
     if (typeof suggestCallback === 'function') suggestCallback();
     resumeBrowserDownload(id);
-    notifyActiveTab(item.tabId, 'RJSP App Closed', 'Continuing download in browser.', false);
+    notifyActiveTab(
+      item.tabId,
+      res.reachable ? 'Download Rejected by RJSP' : 'RJSP App Closed',
+      res.reachable ? (res.error || 'Continuing download in browser.') : 'Continuing download in browser.',
+      false,
+    );
   }
 }
 
@@ -434,8 +449,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       mimeType: message.mimeType || undefined,
       convertFormat: message.convertFormat || undefined,
     })
-      .then((res) => sendResponse(res))
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : 'Failed' }));
+      .then((res) => {
+        if (res.ok) {
+          markForwarded(rawUrl);
+        } else {
+          unmarkForwarded(rawUrl);
+          markBypass(rawUrl, BYPASS_WINDOW_MS);
+        }
+        sendResponse(res);
+      })
+      .catch((err) => {
+        unmarkForwarded(rawUrl);
+        markBypass(rawUrl, BYPASS_WINDOW_MS);
+        sendResponse({ ok: false, reachable: false, error: err instanceof Error ? err.message : 'Failed' });
+      });
     return true;
   }
 
@@ -485,7 +512,12 @@ if (chrome.contextMenus?.onClicked) {
           true,
         );
       } else {
-        notifyActiveTab(tab?.id, 'RJSP App Closed', res.error || 'Open RJSP Download Manager first.', false);
+        notifyActiveTab(
+          tab?.id,
+          res.reachable ? 'Download Rejected by RJSP' : 'RJSP App Closed',
+          res.error || 'Open RJSP Download Manager first.',
+          false,
+        );
       }
     });
   });
@@ -495,8 +527,15 @@ if (chrome.downloads?.onCreated) {
   chrome.downloads.onCreated.addListener((item) => {
     if (!cachedAutoIntercept) return;
     const targetUrl = item.finalUrl || item.url;
-    if (isBypassed(targetUrl) || isBypassed(item.url)) return;
-    if (Rules.shouldSkipIntercept(targetUrl, Rules.extractBasename(item.filename || ''), item.mime)) return;
+    if (
+      isBypassed(targetUrl) ||
+      isBypassed(item.url) ||
+      Rules.isHostExcluded(targetUrl, cachedExcludedHosts) ||
+      Rules.isHostExcluded(item.referrer || '', cachedExcludedHosts) ||
+      Rules.shouldSkipIntercept(targetUrl, Rules.extractBasename(item.filename || ''), item.mime)
+    ) {
+      return;
+    }
 
     // Immediately pause the browser download to prevent racing ahead or finishing small files
     chrome.downloads.pause(item.id, () => {
@@ -532,6 +571,8 @@ if (chrome.downloads?.onDeterminingFilename) {
     if (
       isBypassed(targetUrl) ||
       isBypassed(item.url) ||
+      Rules.isHostExcluded(targetUrl, cachedExcludedHosts) ||
+      Rules.isHostExcluded(item.referrer || '', cachedExcludedHosts) ||
       Rules.shouldSkipIntercept(targetUrl, baseFilename, item.mime)
     ) {
       suggest();

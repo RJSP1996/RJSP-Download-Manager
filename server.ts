@@ -56,6 +56,7 @@ const APP_ROOT = path.basename(__dirname) === 'dist-electron-main' ? path.dirnam
 
 const IS_ELECTRON = process.env.VEKTOR_ELECTRON === '1' || process.env.RJSP_ELECTRON === '1';
 const PORT = IS_ELECTRON ? Number(process.env.PORT || '37419') : 3000;
+const BIND_HOST = IS_ELECTRON ? '127.0.0.1' : '0.0.0.0';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 function readAppVersion(): string {
@@ -66,7 +67,7 @@ function readAppVersion(): string {
   } catch {
     // Fallback
   }
-  return '1.20.0';
+  return '1.22.0';
 }
 
 const APP_VERSION = readAppVersion();
@@ -489,8 +490,12 @@ async function startServer(): Promise<void> {
     const origin = req.headers.origin;
     if (typeof origin === 'string' && /^(chrome-extension|moz-extension|extension):\/\//i.test(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.headers['access-control-request-private-network']) {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -857,7 +862,7 @@ async function startServer(): Promise<void> {
         userAgent: req.body?.userAgent,
       });
       const filename = typeof req.body?.filename === 'string' && req.body.filename.trim()
-        ? path.basename(req.body.filename.replace(/\\/g, '/')).trim()
+        ? sanitizeFilename(req.body.filename.trim())
         : undefined;
       const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
       const pathnameLower = (() => {
@@ -1065,10 +1070,11 @@ async function startServer(): Promise<void> {
       const ext = path.extname(filePath).toLowerCase();
       const textLike = new Set(['.txt', '.log', '.md', '.csv', '.ini', '.conf', '.cfg', '.ts', '.tsx', '.js', '.jsx', '.py', '.sh', '.bat', '.ps1', '.sql', '.yaml', '.yml', '.env']);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'");
-      if (textLike.has(ext)) {
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      } else if (ext === '.html' || ext === '.htm') {
+      res.setHeader(
+        'Content-Security-Policy',
+        "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'",
+      );
+      if (textLike.has(ext) || ext === '.html' || ext === '.htm' || ext === '.xhtml' || ext === '.svg' || ext === '.xml') {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       }
       res.sendFile(filePath);
@@ -2321,7 +2327,7 @@ async function startServer(): Promise<void> {
         console.warn(`Port ${PORT} is busy, retrying bind (${attempts}/${maxListenRetries})...`);
         setTimeout(() => {
           if (!shuttingDown) {
-            server.listen(PORT, '0.0.0.0');
+            server.listen(PORT, BIND_HOST);
           }
         }, 350);
         return;
@@ -2335,7 +2341,7 @@ async function startServer(): Promise<void> {
       server.on('error', (err) => {
         console.error('HTTP server error:', err);
       });
-      console.log(`RJSP Download Manager v${APP_VERSION} server listening on http://localhost:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
+      console.log(`RJSP Download Manager v${APP_VERSION} server listening on http://${BIND_HOST === '0.0.0.0' ? 'localhost' : BIND_HOST}:${PORT} (${IS_ELECTRON ? 'electron-native' : 'web-preview'})`);
       db.addActivityLog({
         level: 'info',
         source: 'system',
@@ -2351,9 +2357,9 @@ async function startServer(): Promise<void> {
 
     server.on('error', onError);
     server.once('listening', onListening);
-    server.listen(PORT, '0.0.0.0');
+    server.listen(PORT, BIND_HOST);
   }).catch((err) => {
-    console.error(`Failed to bind server on 0.0.0.0:${PORT}:`, err instanceof Error ? err.message : err);
+    console.error(`Failed to bind server on ${BIND_HOST}:${PORT}:`, err instanceof Error ? err.message : err);
     stopServices();
     if (viteServer) {
       void viteServer.close().catch(() => {});
