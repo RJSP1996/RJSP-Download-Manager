@@ -942,14 +942,23 @@ export class DirectDownloadEngine {
   }
 
   private attachProgressTicker(item: DownloadItem, job: ActiveJob): NodeJS.Timeout {
+    let lastFlushTs = 0;
+    let lastWrittenBytes = -1;
+    let lastWrittenSpeed = -1;
+    let lastWrittenConns = -1;
     const timer = setInterval(() => {
       if (job.aborted || job.paused) return;
       const now = Date.now();
+      const settings = db.getSettings();
+      const minIntervalMs = settings.lowResourceMode ? 950 : 450;
+      if (lastFlushTs > 0 && now - lastFlushTs < minIntervalMs) return;
+
       const dtSec = Math.max(0.1, (now - job.lastTickTs) / 1000);
       const instant = job.bytesSinceLastTick / dtSec;
       job.smoothedSpeedBps = smoothSpeedBps(job.smoothedSpeedBps, instant, 0.25);
       job.bytesSinceLastTick = 0;
       job.lastTickTs = now;
+      lastFlushTs = now;
 
       let totalDownloaded = 0;
       const segUpdates: Array<{ segmentIndex: number; downloadedBytes: number; status: DownloadSegment['status'] }> = [];
@@ -959,6 +968,20 @@ export class DirectDownloadEngine {
           segUpdates.push({ segmentIndex: segIdx, downloadedBytes: bytes, status: 'active' });
         }
       }
+
+      const roundedSpeed = Math.round(job.smoothedSpeedBps);
+      const activeConns = job.activeSegments.size;
+      if (
+        totalDownloaded === lastWrittenBytes &&
+        roundedSpeed === lastWrittenSpeed &&
+        activeConns === lastWrittenConns
+      ) {
+        return;
+      }
+      lastWrittenBytes = totalDownloaded;
+      lastWrittenSpeed = roundedSpeed;
+      lastWrittenConns = activeConns;
+
       if (segUpdates.length > 0) {
         db.updateSegmentsBatch(item.id, segUpdates);
       }
@@ -969,13 +992,13 @@ export class DirectDownloadEngine {
 
       db.updateDownload(item.id, {
         downloadedBytes: totalDownloaded,
-        speedBps: Math.round(job.smoothedSpeedBps),
-        activeConnections: job.activeSegments.size,
+        speedBps: roundedSpeed,
+        activeConnections: activeConns,
         etaSeconds: eta,
         status: 'downloading',
       });
       this.onChange();
-    }, 350);
+    }, 500);
     job.timers.add(timer);
     return timer;
   }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpDown, Download } from 'lucide-react';
 import type { DownloadItem, LayoutDensity } from '../shared/types';
 import { sortDownloads } from '../shared/utils';
@@ -78,6 +78,102 @@ export function DownloadsTableView({
   const [speedCapOpenId, setSpeedCapOpenId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
+  const draggedIdRef = useRef<string | null>(null);
+  const dragOverIdRef = useRef<string | null>(null);
+  draggedIdRef.current = draggedId;
+  dragOverIdRef.current = dragOverId;
+
+  const callbacksRef = useRef({
+    onSelectDownload,
+    onPause,
+    onResume,
+    onCancel,
+    onRestart,
+    onRemoveRequest,
+    onRevealFolder,
+    onReorderQueue,
+    onSetSpeedLimit,
+    onVerify,
+    onCopy,
+    onPreview,
+  });
+  useEffect(() => {
+    callbacksRef.current = {
+      onSelectDownload,
+      onPause,
+      onResume,
+      onCancel,
+      onRestart,
+      onRemoveRequest,
+      onRevealFolder,
+      onReorderQueue,
+      onSetSpeedLimit,
+      onVerify,
+      onCopy,
+      onPreview,
+    };
+  });
+
+  const handleToggleSpeedCap = useCallback((id: string) => {
+    setSpeedCapOpenId((prev) => (prev === id ? null : id));
+  }, []);
+  const handleCloseSpeedCap = useCallback(() => setSpeedCapOpenId(null), []);
+  const handleDragStart = useCallback((id: string) => setDraggedId(id), []);
+  const handleDragOver = useCallback((id: string) => {
+    const active = draggedIdRef.current;
+    if (active && active !== id && dragOverIdRef.current !== id) setDragOverId(id);
+  }, []);
+  const handleDragLeave = useCallback((id: string) => {
+    if (dragOverIdRef.current === id) setDragOverId(null);
+  }, []);
+  const handleDrop = useCallback((targetItem: DownloadItem, targetIdx: number, transferredId: string) => {
+    const sourceId = draggedIdRef.current || transferredId;
+    setDraggedId(null);
+    setDragOverId(null);
+    const reorder = callbacksRef.current.onReorderQueue;
+    if (!reorder || !sourceId || sourceId === targetItem.id) return;
+    const targetPos = targetItem.queuePosition > 0 ? targetItem.queuePosition : targetIdx + 1;
+    void reorder(sourceId, targetPos);
+  }, []);
+  const handleDragEnd = useCallback(() => {
+    setDraggedId(null);
+    setDragOverId(null);
+  }, []);
+  const handleRowContextMenu = useCallback((target: DownloadItem, x: number, y: number) => {
+    setContextMenu({ item: target, x, y });
+  }, []);
+  const handleSelectRow = useCallback((item: DownloadItem) => callbacksRef.current.onSelectDownload(item), []);
+  const handlePauseRow = useCallback((id: string) => callbacksRef.current.onPause(id), []);
+  const handleResumeRow = useCallback((id: string) => callbacksRef.current.onResume(id), []);
+  const handleCancelRow = useCallback((id: string) => callbacksRef.current.onCancel(id), []);
+  const handleRestartRow = useCallback((id: string) => callbacksRef.current.onRestart(id), []);
+  const handleRemoveRow = useCallback((item: DownloadItem) => callbacksRef.current.onRemoveRequest(item), []);
+  const handleRevealRow = useCallback((item: DownloadItem) => callbacksRef.current.onRevealFolder(item), []);
+  const handleReorderRow = useCallback(
+    (id: string, target: 'up' | 'down' | number) =>
+      callbacksRef.current.onReorderQueue ? callbacksRef.current.onReorderQueue(id, target) : Promise.resolve(),
+    [],
+  );
+  const handleSpeedLimitRow = useCallback(
+    (id: string, kbps: number) =>
+      callbacksRef.current.onSetSpeedLimit ? callbacksRef.current.onSetSpeedLimit(id, kbps) : Promise.resolve(),
+    [],
+  );
+  const handleRenameRow = useCallback((target: DownloadItem) => setRenameItems([target]), []);
+  const handleVerifyRow = useCallback(
+    (id: string) => (callbacksRef.current.onVerify ? callbacksRef.current.onVerify(id) : Promise.resolve()),
+    [],
+  );
+  const handleCopyRow = useCallback((text: string, label: string) => callbacksRef.current.onCopy?.(text, label), []);
+  const handlePreviewRow = useCallback((item: DownloadItem) => callbacksRef.current.onPreview?.(item), []);
+
+  const hasReorder = Boolean(onReorderQueue);
+  const hasSpeedLimit = Boolean(onSetSpeedLimit);
+  const hasBatchRename = Boolean(onBatchRename);
+  const hasVerify = Boolean(onVerify);
+  const hasCopy = Boolean(onCopy);
+  const hasPreview = Boolean(onPreview);
+
   const hasActiveFilters =
     filterQuery.trim() !== '' ||
     statusFilter !== 'all' ||
@@ -151,14 +247,14 @@ export function DownloadsTableView({
     }
   };
 
-  const toggleOne = (id: string) => {
+  const toggleOne = useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
   const clearFilters = () => {
     setFilterQuery('');
@@ -320,41 +416,27 @@ export function DownloadsTableView({
                     isDropTarget={dragOverId === item.id && draggedId !== item.id}
                     speedCapOpen={speedCapOpenId === item.id}
                     onToggleOne={toggleOne}
-                    onToggleSpeedCap={(id) => setSpeedCapOpenId((prev) => (prev === id ? null : id))}
-                    onCloseSpeedCap={() => setSpeedCapOpenId(null)}
-                    onDragStart={setDraggedId}
-                    onDragOver={(id) => {
-                      if (draggedId && draggedId !== id && dragOverId !== id) setDragOverId(id);
-                    }}
-                    onDragLeave={(id) => {
-                      if (dragOverId === id) setDragOverId(null);
-                    }}
-                    onDrop={(targetItem, targetIdx, transferredId) => {
-                      const sourceId = draggedId || transferredId;
-                      setDraggedId(null);
-                      setDragOverId(null);
-                      if (!onReorderQueue || !sourceId || sourceId === targetItem.id) return;
-                      const targetPos = targetItem.queuePosition > 0 ? targetItem.queuePosition : targetIdx + 1;
-                      void onReorderQueue(sourceId, targetPos);
-                    }}
-                    onDragEnd={() => {
-                      setDraggedId(null);
-                      setDragOverId(null);
-                    }}
-                    onContextMenu={(target, x, y) => setContextMenu({ item: target, x, y })}
-                    onSelect={onSelectDownload}
-                    onPause={onPause}
-                    onResume={onResume}
-                    onCancel={onCancel}
-                    onRestart={onRestart}
-                    onRemoveRequest={onRemoveRequest}
-                    onRevealFolder={onRevealFolder}
-                    onReorderQueue={onReorderQueue}
-                    onSetSpeedLimit={onSetSpeedLimit}
-                    onRename={onBatchRename ? (target) => setRenameItems([target]) : undefined}
-                    onVerify={onVerify}
-                    onCopy={onCopy}
-                    onPreview={onPreview}
+                    onToggleSpeedCap={handleToggleSpeedCap}
+                    onCloseSpeedCap={handleCloseSpeedCap}
+                    onDragStart={handleDragStart}
+                    onDragOver={handleDragOver}
+                    onDragLeave={handleDragLeave}
+                    onDrop={handleDrop}
+                    onDragEnd={handleDragEnd}
+                    onContextMenu={handleRowContextMenu}
+                    onSelect={handleSelectRow}
+                    onPause={handlePauseRow}
+                    onResume={handleResumeRow}
+                    onCancel={handleCancelRow}
+                    onRestart={handleRestartRow}
+                    onRemoveRequest={handleRemoveRow}
+                    onRevealFolder={handleRevealRow}
+                    onReorderQueue={hasReorder ? handleReorderRow : undefined}
+                    onSetSpeedLimit={hasSpeedLimit ? handleSpeedLimitRow : undefined}
+                    onRename={hasBatchRename ? handleRenameRow : undefined}
+                    onVerify={hasVerify ? handleVerifyRow : undefined}
+                    onCopy={hasCopy ? handleCopyRow : undefined}
+                    onPreview={hasPreview ? handlePreviewRow : undefined}
                   />
                 ))}
               </tbody>

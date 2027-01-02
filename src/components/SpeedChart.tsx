@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import type { SpeedSample } from '../shared/types';
 import { formatSpeed } from '../shared/utils';
 
@@ -7,37 +8,60 @@ interface SpeedChartProps {
   showLegend?: boolean;
 }
 
-export function SpeedChart({ samples, height = 140, showLegend = true }: SpeedChartProps) {
-  const width = 640;
-  const padTop = 10;
-  const padBottom = 18;
-  const chartH = height - padTop - padBottom;
+const CHART_WIDTH = 640;
+const PAD_TOP = 10;
+const PAD_BOTTOM = 18;
 
-  const data = samples.length >= 2
-    ? samples
-    : [
-        { timestamp: Date.now() - 4000, downloadBps: 0, uploadBps: 0 },
-        { timestamp: Date.now(), downloadBps: samples[0]?.downloadBps ?? 0, uploadBps: samples[0]?.uploadBps ?? 0 },
-      ];
+export const SpeedChart = memo(function SpeedChart({
+  samples,
+  height = 140,
+  showLegend = true,
+}: SpeedChartProps) {
+  const chart = useMemo(() => {
+    const chartH = height - PAD_TOP - PAD_BOTTOM;
+    const data =
+      samples.length >= 2
+        ? samples
+        : [
+            { timestamp: 0, downloadBps: 0, uploadBps: 0 },
+            { timestamp: 4000, downloadBps: samples[0]?.downloadBps ?? 0, uploadBps: samples[0]?.uploadBps ?? 0 },
+          ];
 
-  const maxRaw = data.reduce(
-    (m, s) => Math.max(m, s.downloadBps, s.uploadBps),
-    0,
-  );
-  const maxVal = Math.max(maxRaw * 1.15, 256 * 1024);
+    let maxRaw = 0;
+    for (let i = 0; i < data.length; i++) {
+      const s = data[i];
+      if (s.downloadBps > maxRaw) maxRaw = s.downloadBps;
+      if (s.uploadBps > maxRaw) maxRaw = s.uploadBps;
+    }
+    const maxVal = Math.max(maxRaw * 1.15, 256 * 1024);
+    const denom = Math.max(1, data.length - 1);
+    const baseline = PAD_TOP + chartH;
 
-  const toX = (i: number) => (i / Math.max(1, data.length - 1)) * width;
-  const toY = (v: number) => padTop + chartH - (v / maxVal) * chartH;
+    let upPath = '';
+    let downPath = '';
+    for (let i = 0; i < data.length; i++) {
+      const cmd = i === 0 ? 'M' : 'L';
+      const x = ((i / denom) * CHART_WIDTH).toFixed(1);
+      const upY = (baseline - (data[i].uploadBps / maxVal) * chartH).toFixed(1);
+      const downY = (baseline - (data[i].downloadBps / maxVal) * chartH).toFixed(1);
+      upPath += `${i === 0 ? '' : ' '}${cmd} ${x} ${upY}`;
+      downPath += `${i === 0 ? '' : ' '}${cmd} ${x} ${downY}`;
+    }
 
-  const buildPath = (key: 'downloadBps' | 'uploadBps') =>
-    data.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(pt[key]).toFixed(1)}`).join(' ');
+    const upArea = `${upPath} L ${CHART_WIDTH} ${baseline} L 0 ${baseline} Z`;
+    const downArea = `${downPath} L ${CHART_WIDTH} ${baseline} L 0 ${baseline} Z`;
 
-  const buildArea = (key: 'downloadBps' | 'uploadBps') => {
-    const line = buildPath(key);
-    return `${line} L ${width} ${padTop + chartH} L 0 ${padTop + chartH} Z`;
-  };
-
-  const latest = data[data.length - 1];
+    return {
+      chartH,
+      maxVal,
+      upPath,
+      upArea,
+      downPath,
+      downArea,
+      latest: data[data.length - 1],
+      spanSeconds: Math.round(data.length * 2),
+    };
+  }, [samples, height]);
 
   return (
     <div className="w-full">
@@ -48,26 +72,26 @@ export function SpeedChart({ samples, height = 140, showLegend = true }: SpeedCh
               <span className="w-2.5 h-0.5 rounded bg-[var(--accent)] inline-block" />
               <span>Download</span>
               <span className="font-mono-tabular text-[var(--text-main)] font-medium">
-                {formatSpeed(latest?.downloadBps ?? 0)}
+                {formatSpeed(chart.latest?.downloadBps ?? 0)}
               </span>
             </span>
             <span className="flex items-center gap-1.5 whitespace-nowrap">
               <span className="w-2.5 h-0.5 rounded bg-[var(--success)] inline-block" />
               <span>Upload</span>
               <span className="font-mono-tabular text-[var(--text-main)] font-medium">
-                {formatSpeed(latest?.uploadBps ?? 0)}
+                {formatSpeed(chart.latest?.uploadBps ?? 0)}
               </span>
             </span>
           </div>
           <span className="text-[0.6875rem] font-mono-tabular text-[var(--text-muted)] whitespace-nowrap">
-            Peak scale: {formatSpeed(maxVal)}
+            Peak scale: {formatSpeed(chart.maxVal)}
           </span>
         </div>
       )}
 
       <div className="w-full overflow-hidden rounded-lg bg-[var(--bg-secondary)] border border-[var(--border-subtle)] px-2 pt-1">
         <svg
-          viewBox={`0 0 ${width} ${height}`}
+          viewBox={`0 0 ${CHART_WIDTH} ${height}`}
           className="w-full h-auto max-h-[7.25rem] block"
           role="img"
           aria-label="Live network download and upload speed graph"
@@ -85,13 +109,13 @@ export function SpeedChart({ samples, height = 140, showLegend = true }: SpeedCh
           </defs>
 
           {[0, 0.33, 0.66, 1].map((frac) => {
-            const y = padTop + chartH * frac;
+            const y = PAD_TOP + chart.chartH * frac;
             return (
               <line
                 key={frac}
                 x1={0}
                 y1={y}
-                x2={width}
+                x2={CHART_WIDTH}
                 y2={y}
                 stroke="var(--border-subtle)"
                 strokeWidth={1}
@@ -100,20 +124,20 @@ export function SpeedChart({ samples, height = 140, showLegend = true }: SpeedCh
             );
           })}
 
-          <path d={buildArea('uploadBps')} fill="url(#vkUpGrad)" />
-          <path d={buildPath('uploadBps')} fill="none" stroke="var(--success)" strokeWidth={1.75} />
+          <path d={chart.upArea} fill="url(#vkUpGrad)" />
+          <path d={chart.upPath} fill="none" stroke="var(--success)" strokeWidth={1.75} />
 
-          <path d={buildArea('downloadBps')} fill="url(#vkDownGrad)" />
-          <path d={buildPath('downloadBps')} fill="none" stroke="var(--accent)" strokeWidth={2} />
+          <path d={chart.downArea} fill="url(#vkDownGrad)" />
+          <path d={chart.downPath} fill="none" stroke="var(--accent)" strokeWidth={2} />
 
           <text x={4} y={height - 4} fill="var(--text-muted)" fontSize={10} fontFamily="var(--font-mono)">
-            -{Math.round(data.length * 2)}s
+            -{chart.spanSeconds}s
           </text>
-          <text x={width - 28} y={height - 4} fill="var(--text-muted)" fontSize={10} fontFamily="var(--font-mono)">
+          <text x={CHART_WIDTH - 28} y={height - 4} fill="var(--text-muted)" fontSize={10} fontFamily="var(--font-mono)">
             Now
           </text>
         </svg>
       </div>
     </div>
   );
-}
+});

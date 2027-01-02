@@ -236,9 +236,9 @@ export function DashboardTransfersList({
                     </div>
                     <div className="h-2 w-full rounded-full bg-[var(--bg-secondary)] border border-[var(--border-subtle)] overflow-hidden">
                       <div
-                        className="h-full rounded-full transition-all duration-200"
+                        className="h-full w-full rounded-full origin-left transition-transform duration-200 will-change-transform"
                         style={{
-                          width: `${pct}%`,
+                          transform: `scaleX(${Math.max(0, Math.min(1, pct / 100))})`,
                           backgroundColor:
                             item.status === 'completed'
                               ? 'var(--success)'
@@ -398,9 +398,9 @@ export function DashboardTransfersList({
                   </div>
                   <div className="h-2 w-full rounded-full bg-[var(--bg-secondary)] border border-[var(--border-subtle)] overflow-hidden">
                     <div
-                      className="h-full rounded-full transition-all duration-200"
+                      className="h-full w-full rounded-full origin-left transition-transform duration-200 will-change-transform"
                       style={{
-                        width: `${pct}%`,
+                        transform: `scaleX(${Math.max(0, Math.min(1, pct / 100))})`,
                         backgroundColor:
                           t.status === 'seeding' || t.status === 'completed'
                             ? 'var(--success)'

@@ -117,7 +117,13 @@ export default function App() {
   const hadActiveQueueRef = useRef(false);
   const seenClipboardRef = useRef<Set<string>>(new Set());
   const seenPromptIdsRef = useRef<Set<string>>(new Set());
+  const downloadsRef = useRef<DownloadItem[]>([]);
+  const torrentsRef = useRef<TorrentItem[]>([]);
+  const lastTaskbarRatioRef = useRef<number>(-1);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  downloadsRef.current = snapshot?.downloads ?? [];
+  torrentsRef.current = snapshot?.torrents ?? [];
 
   const notify = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -291,8 +297,8 @@ export default function App() {
         if (!isPlaylist && (!check.valid || check.protocol === 'unknown' || check.protocol === 'internal-test')) return;
         // Skip if already present in downloads or torrents
         const exists =
-          snapshot?.downloads.some((d) => d.url === text) ||
-          snapshot?.torrents.some((t) => t.magnetUri === text);
+          downloadsRef.current.some((d) => d.url === text) ||
+          torrentsRef.current.some((t) => t.magnetUri === text);
         if (exists) {
           seenClipboardRef.current.add(text);
           return;
@@ -333,7 +339,7 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
       window.clearInterval(timer);
     };
-  }, [snapshot?.settings.clipboardMonitoring, snapshot?.downloads, snapshot?.torrents]);
+  }, [snapshot?.settings.clipboardMonitoring]);
 
   // Global keyboard shortcuts
   useKeyboardShortcuts({
@@ -369,29 +375,38 @@ export default function App() {
     onCloseSelectedDownload: useCallback(() => setSelectedDownloadId(null), []),
   });
 
-  // Windows taskbar progress bar synchronization
+  // Windows taskbar progress bar synchronization (deduped to avoid IPC spam)
   useEffect(() => {
     if (!snapshot || !isNativeDesktop()) return;
-    const activeDirect = snapshot.downloads.filter(
-      (d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying',
-    );
-    const activeTorrents = snapshot.torrents.filter((t) => t.status === 'downloading');
-    if (activeDirect.length === 0 && activeTorrents.length === 0) {
-      void desktopSetProgressBar(-1);
-      return;
-    }
     let total = 0;
     let done = 0;
-    for (const d of activeDirect) {
-      total += d.totalBytes;
-      done += d.downloadedBytes;
+    let activeCount = 0;
+    for (const d of snapshot.downloads) {
+      if (d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying') {
+        activeCount++;
+        total += d.totalBytes;
+        done += d.downloadedBytes;
+      }
     }
-    for (const t of activeTorrents) {
-      total += t.totalBytes;
-      done += t.downloadedBytes;
+    for (const t of snapshot.torrents) {
+      if (t.status === 'downloading') {
+        activeCount++;
+        total += t.totalBytes;
+        done += t.downloadedBytes;
+      }
+    }
+    if (activeCount === 0) {
+      if (lastTaskbarRatioRef.current !== -1) {
+        lastTaskbarRatioRef.current = -1;
+        void desktopSetProgressBar(-1);
+      }
+      return;
     }
     const ratio = total > 0 ? Math.max(0.02, Math.min(1, done / total)) : 0.05;
-    void desktopSetProgressBar(ratio);
+    if (lastTaskbarRatioRef.current < 0 || Math.abs(ratio - lastTaskbarRatioRef.current) >= 0.005) {
+      lastTaskbarRatioRef.current = ratio;
+      void desktopSetProgressBar(ratio);
+    }
   }, [snapshot]);
 
   // Queue completion watcher (triggers cancelable countdown when active+queued drops from >0 to 0)

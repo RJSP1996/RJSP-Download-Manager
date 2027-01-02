@@ -12,21 +12,21 @@ interface DashboardMetricsAndHealthProps {
 export function DashboardMetricsAndHealth({ snapshot, onNavigate }: DashboardMetricsAndHealthProps) {
   const { stats, storage } = snapshot;
 
-  const directDownBps = useMemo(
-    () =>
-      snapshot.downloads
-        .filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying')
-        .reduce((sum, d) => sum + (d.speedBps || 0), 0),
-    [snapshot.downloads],
-  );
-  const torrentDownBps = useMemo(
-    () => snapshot.torrents.reduce((sum, t) => sum + (t.downSpeedBps || 0), 0),
-    [snapshot.torrents],
-  );
-  const queuedTorrentsCount = useMemo(
-    () => snapshot.torrents.filter((t) => t.status === 'queued').length,
-    [snapshot.torrents],
-  );
+  const { directDownBps, torrentDownBps, queuedTorrentsCount } = useMemo(() => {
+    let direct = 0;
+    for (const d of snapshot.downloads) {
+      if (d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying') {
+        direct += d.speedBps || 0;
+      }
+    }
+    let torrent = 0;
+    let queued = 0;
+    for (const t of snapshot.torrents) {
+      torrent += t.downSpeedBps || 0;
+      if (t.status === 'queued') queued++;
+    }
+    return { directDownBps: direct, torrentDownBps: torrent, queuedTorrentsCount: queued };
+  }, [snapshot.downloads, snapshot.torrents]);
 
   const storageUsedPct =
     storage.totalBytes > 0 ? Math.min(100, Math.round((storage.usedBytes / storage.totalBytes) * 100)) : 0;
@@ -154,9 +154,9 @@ export function DashboardMetricsAndHealth({ snapshot, onNavigate }: DashboardMet
               </div>
               <div className="h-2 w-full rounded-full bg-[var(--bg-secondary)] border border-[var(--border-subtle)] overflow-hidden">
                 <div
-                  className="h-full rounded-full transition-all duration-300"
+                  className="h-full w-full rounded-full origin-left transition-transform duration-300"
                   style={{
-                    width: `${storageUsedPct}%`,
+                    transform: `scaleX(${Math.max(0, Math.min(1, storageUsedPct / 100))})`,
                     backgroundColor: storageUsedPct > 90 ? 'var(--error)' : 'var(--accent)',
                   }}
                 />

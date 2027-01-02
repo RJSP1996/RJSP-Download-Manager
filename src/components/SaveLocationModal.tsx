@@ -120,7 +120,7 @@ export function SaveLocationModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const initializedTargetRef = useRef<PendingSaveTarget | null>(null);
+  const initializedTargetKeyRef = useRef<string | null>(null);
   const customDirTouchedRef = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -134,17 +134,25 @@ export function SaveLocationModal({
     [target],
   );
 
+  const targetKey = !target
+    ? null
+    : target.kind === 'magnet'
+      ? `magnet:${target.promptId ?? ''}:${target.magnetUri}`
+      : target.kind === 'torrent-file'
+        ? `torrent:${target.fileName}:${target.totalBytes ?? 0}`
+        : `direct:${target.url}:${target.filename ?? ''}`;
+
   // Initialize fields once per opened target so live SSE snapshot updates never overwrite chosen folders
   useEffect(() => {
-    if (!open || !target) {
-      initializedTargetRef.current = null;
+    if (!open || !target || !targetKey) {
+      initializedTargetKeyRef.current = null;
       customDirTouchedRef.current = false;
       return;
     }
-    if (initializedTargetRef.current === target) {
+    if (initializedTargetKeyRef.current === targetKey) {
       return;
     }
-    initializedTargetRef.current = target;
+    initializedTargetKeyRef.current = targetKey;
     customDirTouchedRef.current = false;
 
     const currentSettings = settingsRef.current;
@@ -205,7 +213,7 @@ export function SaveLocationModal({
     return () => {
       cancelled = true;
     };
-  }, [open, target]);
+  }, [open, target, targetKey]);
 
   // Check free space at current saveDir
   useEffect(() => {

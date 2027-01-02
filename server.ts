@@ -322,7 +322,7 @@ function buildSnapshot(): AppSnapshot {
     ...t,
     peerList: torrentEngine.getLivePeerList(t.id),
     speedHistory: torrentEngine.getLiveSpeedHistory(t.id),
-    hasTorrentFile: torrentEngine.hasTorrentFile(t.infoHash),
+    hasTorrentFile: torrentEngine.hasTorrentFileByHash(t.infoHash),
   }));
   const history = db.listHistory(250);
   const schedules = db.listSchedules();
@@ -342,21 +342,60 @@ function buildSnapshot(): AppSnapshot {
   }
   const analyticsSummary = analyticsCache.summary;
 
+  let activeDownloads = 0;
+  let completedDownloads = 0;
+  let pausedDownloads = 0;
+  let failedDownloads = 0;
+  let queuedDownloads = 0;
+  let scheduledDownloads = 0;
+  for (const d of downloads) {
+    if (d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying') activeDownloads++;
+    else if (d.status === 'completed') completedDownloads++;
+    else if (d.status === 'paused') pausedDownloads++;
+    else if (d.status === 'failed' || d.status === 'cancelled') failedDownloads++;
+    else if (d.status === 'queued') queuedDownloads++;
+    else if (d.status === 'scheduled') scheduledDownloads++;
+  }
+
+  let activeTorrents = 0;
+  let seedingTorrents = 0;
+  for (const t of torrents) {
+    if (t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking') activeTorrents++;
+    else if (t.status === 'seeding') seedingTorrents++;
+  }
+
+  let activeConversions = 0;
+  let queuedConversions = 0;
+  for (const j of conversionJobs) {
+    if (j.status === 'converting') activeConversions++;
+    else if (j.status === 'queued') queuedConversions++;
+  }
+
+  let enabledRules = 0;
+  for (const r of autoRules) {
+    if (r.enabled) enabledRules++;
+  }
+
+  let enabledRssFeeds = 0;
+  for (const f of rssFeeds) {
+    if (f.enabled) enabledRssFeeds++;
+  }
+
   const stats = {
-    activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
-    completedDownloads: downloads.filter((d) => d.status === 'completed').length,
-    pausedDownloads: downloads.filter((d) => d.status === 'paused').length,
-    failedDownloads: downloads.filter((d) => d.status === 'failed' || d.status === 'cancelled').length,
-    queuedDownloads: downloads.filter((d) => d.status === 'queued').length,
-    scheduledDownloads: downloads.filter((d) => d.status === 'scheduled').length,
-    activeTorrents: torrents.filter((t) => t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking').length,
-    seedingTorrents: torrents.filter((t) => t.status === 'seeding').length,
+    activeDownloads,
+    completedDownloads,
+    pausedDownloads,
+    failedDownloads,
+    queuedDownloads,
+    scheduledDownloads,
+    activeTorrents,
+    seedingTorrents,
     totalDownloadBps: directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps(),
     totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
-    activeConversions: conversionJobs.filter((j) => j.status === 'converting').length,
-    queuedConversions: conversionJobs.filter((j) => j.status === 'queued').length,
-    enabledRules: autoRules.filter((r) => r.enabled).length,
-    enabledRssFeeds: rssFeeds.filter((f) => f.enabled).length,
+    activeConversions,
+    queuedConversions,
+    enabledRules,
+    enabledRssFeeds,
   };
 
   const { browserIntegrationInstalled, detectedBrowsers, hostCmdPath } = getBrowserHostIntegrationStatus();
@@ -435,6 +474,14 @@ function flushBroadcast(): void {
   if (sseClients.size === 0) return;
   const payload = `data: ${JSON.stringify(buildSnapshot())}\n\n`;
   for (const res of sseClients) {
+    if (res.destroyed || res.writableEnded) {
+      sseClients.delete(res);
+      continue;
+    }
+    // Skip frame for severely backpressured/suspended clients to protect Node heap
+    if (res.writableLength > 512 * 1024) {
+      continue;
+    }
     try {
       res.write(payload);
     } catch {
@@ -476,11 +523,11 @@ directEngine.setOnCompleted((item) => {
   }
 });
 
-let lastTorrentUploadedTotal = db.listTorrents().reduce((sum, t) => sum + t.uploadedBytes, 0);
+let lastTorrentUploadedTotal = db.getTotalTorrentUploadedBytes();
 const analyticsTimer = setInterval(() => {
   const downBps = directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps();
   const upBps = torrentEngine.getTotalUpSpeedBps();
-  const currentUploadedTotal = db.listTorrents().reduce((sum, t) => sum + t.uploadedBytes, 0);
+  const currentUploadedTotal = db.getTotalTorrentUploadedBytes();
   const uploadDelta = Math.max(0, currentUploadedTotal - lastTorrentUploadedTotal);
   lastTorrentUploadedTotal = currentUploadedTotal;
   if (downBps > 0 || upBps > 0 || uploadDelta > 0) {
@@ -527,26 +574,22 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, version: APP_VERSION, mode: IS_ELECTRON ? 'electron-native' : 'web-preview' });
   });
 
-  // Compact live status endpoint for the browser extension popup
+  // Compact live status endpoint for the browser extension popup & Electron tray
   app.get('/api/extension/status', (_req, res) => {
     const settings = db.getSettings();
-    const downloads = db.listDownloads();
-    const torrents = db.listTorrents();
-    const jobs = db.listConversionJobs(60);
-    const rules = db.listAutoRules();
-    const feeds = db.listRssFeeds();
+    const counts = db.getExtensionStatusCounts();
     res.json({
       ok: true,
       version: APP_VERSION,
       mode: IS_ELECTRON ? 'electron-native' : 'web-preview',
       totalDownloadBps: directEngine.getTotalSpeedBps() + torrentEngine.getTotalDownSpeedBps(),
       totalUploadBps: torrentEngine.getTotalUpSpeedBps(),
-      activeDownloads: downloads.filter((d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying').length,
-      activeTorrents: torrents.filter((t) => t.status === 'downloading' || t.status === 'metadata' || t.status === 'checking').length,
-      seedingTorrents: torrents.filter((t) => t.status === 'seeding').length,
-      activeConversions: jobs.filter((j) => j.status === 'converting' || j.status === 'queued').length,
-      enabledRules: rules.filter((r) => r.enabled).length,
-      enabledRssFeeds: feeds.filter((f) => f.enabled).length,
+      activeDownloads: counts.activeDownloads,
+      activeTorrents: counts.activeTorrents,
+      seedingTorrents: counts.seedingTorrents,
+      activeConversions: counts.activeConversions,
+      enabledRules: counts.enabledRules,
+      enabledRssFeeds: counts.enabledRssFeeds,
       globalDownloadLimitKbps: settings.globalDownloadLimitKbps ?? 0,
       proxy: {
         enabled: Boolean(settings.proxy?.enabled && settings.proxy?.host),

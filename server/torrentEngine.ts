@@ -49,6 +49,7 @@ export class TorrentEngine {
   private watchTimer: NodeJS.Timeout | null = null;
   private watchScanning = false;
   private checkingIds = new Set<string>();
+  private knownTorrentFiles = new Map<string, boolean>();
 
   constructor(onChange: () => void) {
     this.onChange = onChange;
@@ -109,16 +110,16 @@ export class TorrentEngine {
     let imported = 0;
     try {
       const resolvedDir = path.resolve(watchDir);
-      fs.mkdirSync(resolvedDir, { recursive: true });
-      const entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+      await fs.promises.mkdir(resolvedDir, { recursive: true });
+      const entries = await fs.promises.readdir(resolvedDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.torrent')) continue;
         const fullPath = path.join(resolvedDir, entry.name);
         try {
-          const stat = fs.statSync(fullPath);
+          const stat = await fs.promises.stat(fullPath);
           if (stat.size <= 0 || stat.size > 15 * 1024 * 1024) continue;
-          const buf = fs.readFileSync(fullPath);
+          const buf = await fs.promises.readFile(fullPath);
           try {
             await this.addTorrentBuffer(buf);
             imported++;
@@ -129,10 +130,14 @@ export class TorrentEngine {
             }
           }
           if (settings.torrentWatchDeleteImported) {
-            fs.rmSync(fullPath, { force: true });
+            await fs.promises.rm(fullPath, { force: true });
           } else {
             const targetAdded = `${fullPath}.added`;
-            fs.renameSync(fullPath, fs.existsSync(targetAdded) ? `${fullPath}.${Date.now()}.added` : targetAdded);
+            const existsAdded = await fs.promises
+              .access(targetAdded)
+              .then(() => true)
+              .catch(() => false);
+            await fs.promises.rename(fullPath, existsAdded ? `${fullPath}.${Date.now()}.added` : targetAdded);
           }
         } catch {
           // ignore unreadable or partial watch file
@@ -146,17 +151,32 @@ export class TorrentEngine {
     return imported;
   }
 
+  hasTorrentFileByHash(infoHash: string): boolean {
+    const clean = infoHash.toLowerCase();
+    const cached = this.knownTorrentFiles.get(clean);
+    if (cached !== undefined) return cached;
+    const exists = fs.existsSync(this.getMetaCachePaths(clean).torrentPath);
+    this.knownTorrentFiles.set(clean, exists);
+    return exists;
+  }
+
   hasTorrentFile(idOrInfoHash: string): boolean {
+    const clean = idOrInfoHash.toLowerCase();
+    if (/^[a-f0-9]{40}$/.test(clean)) {
+      return this.hasTorrentFileByHash(clean);
+    }
     const t = db.getTorrent(idOrInfoHash);
     const hash = t ? t.infoHash : idOrInfoHash;
-    return fs.existsSync(this.getMetaCachePaths(hash).torrentPath);
+    return this.hasTorrentFileByHash(hash);
   }
 
   getTorrentFilePath(id: string): string | null {
     const t = db.getTorrent(id);
     if (!t) return null;
     const p = this.getMetaCachePaths(t.infoHash).torrentPath;
-    return fs.existsSync(p) ? p : null;
+    const exists = fs.existsSync(p);
+    this.knownTorrentFiles.set(t.infoHash.toLowerCase(), exists);
+    return exists ? p : null;
   }
 
   getDhtNodeCount(): number {
@@ -385,21 +405,12 @@ export class TorrentEngine {
           const cur = db.getTorrent(torrent.id);
           if (!cur || cur.status === 'paused' || cur.status === 'checking' || cur.status === 'queued') return;
           const prevStatus = cur.status;
+          const nextStatus = patch.status ?? cur.status;
+          const nextSeeds = Math.max(cur.seeds, patch.seeds);
+          const nextPeers = Math.max(patch.peers, cur.peers);
+          const nextCompletedAt = patch.completedAt ?? cur.completedAt;
           const ratio = patch.downloadedBytes > 0 ? Math.round((patch.uploadedBytes / patch.downloadedBytes) * 100) / 100 : 0;
-          db.updateTorrent(torrent.id, {
-            downloadedBytes: patch.downloadedBytes,
-            uploadedBytes: patch.uploadedBytes,
-            downSpeedBps: patch.downSpeedBps,
-            upSpeedBps: patch.upSpeedBps,
-            etaSeconds: patch.etaSeconds,
-            seeds: Math.max(cur.seeds, patch.seeds),
-            peers: Math.max(patch.peers, cur.peers),
-            availability: patch.availability,
-            piecesHex: patch.piecesHex,
-            ratio,
-            status: patch.status ?? cur.status,
-            completedAt: patch.completedAt ?? cur.completedAt,
-          });
+
           const fileUpdates = new Map<number, number>();
           for (const [fIdx, dlBytes] of patch.fileDownloadedBytes.entries()) {
             if (lastFileBytes.get(fIdx) !== dlBytes) {
@@ -407,6 +418,38 @@ export class TorrentEngine {
               fileUpdates.set(fIdx, dlBytes);
             }
           }
+
+          // Skip redundant SQLite writes & SSE broadcasts when idle/unchanged
+          const unchanged =
+            fileUpdates.size === 0 &&
+            cur.downloadedBytes === patch.downloadedBytes &&
+            cur.uploadedBytes === patch.uploadedBytes &&
+            cur.downSpeedBps === patch.downSpeedBps &&
+            cur.upSpeedBps === patch.upSpeedBps &&
+            cur.etaSeconds === patch.etaSeconds &&
+            cur.seeds === nextSeeds &&
+            cur.peers === nextPeers &&
+            cur.availability === patch.availability &&
+            cur.piecesHex === patch.piecesHex &&
+            cur.ratio === ratio &&
+            prevStatus === nextStatus &&
+            cur.completedAt === nextCompletedAt;
+          if (unchanged) return;
+
+          db.updateTorrent(torrent.id, {
+            downloadedBytes: patch.downloadedBytes,
+            uploadedBytes: patch.uploadedBytes,
+            downSpeedBps: patch.downSpeedBps,
+            upSpeedBps: patch.upSpeedBps,
+            etaSeconds: patch.etaSeconds,
+            seeds: nextSeeds,
+            peers: nextPeers,
+            availability: patch.availability,
+            piecesHex: patch.piecesHex,
+            ratio,
+            status: nextStatus,
+            completedAt: nextCompletedAt,
+          });
           if (fileUpdates.size > 0) {
             db.updateTorrentFilesBatch(torrent.id, fileUpdates);
           }
@@ -684,6 +727,7 @@ export class TorrentEngine {
     db.insertTorrent(item);
     try {
       fs.writeFileSync(this.getMetaCachePaths(infoHash).torrentPath, buffer);
+      this.knownTorrentFiles.set(infoHash.toLowerCase(), true);
     } catch {
       // ignore
     }
@@ -1566,6 +1610,7 @@ export class TorrentEngine {
       fs.rmSync(cache.piecesPath, { force: true });
       fs.rmSync(cache.torrentPath, { force: true });
       fs.rmSync(cache.havePath, { force: true });
+      this.knownTorrentFiles.delete(t.infoHash.toLowerCase());
       this.lpd.unregisterInfoHash(t.infoHash);
       this.dhtPeerCounts.delete(id);
       if (deleteFiles && t.savePath) {

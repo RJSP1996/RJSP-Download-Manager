@@ -29,13 +29,20 @@ let isQuitting = false;
 let isMiniMode = false;
 let fullWindowBoundsBeforeMini: Electron.Rectangle | null = null;
 let fullWindowWasMaximized = false;
-let trayRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let trayRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let saveBoundsTimer: ReturnType<typeof setTimeout> | null = null;
+let metricsEmitTimer: ReturnType<typeof setTimeout> | null = null;
+let lastEmittedMetricsKey = '';
 let lastTrayMenuKey = '';
+let lastTrayWasActive = false;
 let pendingMaximizeOnShow = false;
 let windowShownOnce = false;
 let showFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 let backendExitedPermanently = false;
 let backendErrorMessage: string | null = null;
+let backendLogDirReady = false;
+let backendLogQueue: string[] = [];
+let backendLogFlushing = false;
 const backendLogBuffer: string[] = [];
 const queuedExternalArgs: string[] = [...process.argv];
 
@@ -115,6 +122,10 @@ function enforceDisplayWorkAreaFit(): void {
 
 function saveWindowBounds(): void {
   if (!mainWindow || mainWindow.isDestroyed() || isMiniMode) return;
+  if (saveBoundsTimer) {
+    clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = null;
+  }
   try {
     const bounds = mainWindow.getNormalBounds();
     const payload: WindowBounds = {
@@ -128,6 +139,15 @@ function saveWindowBounds(): void {
   } catch {
     // Ignore write failure on shutdown
   }
+}
+
+function scheduleSaveWindowBounds(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || isMiniMode) return;
+  if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+  saveBoundsTimer = setTimeout(() => {
+    saveBoundsTimer = null;
+    saveWindowBounds();
+  }, 250);
 }
 
 function resolveIconPath(): string {
@@ -159,6 +179,32 @@ function resolveBundledFfmpegPath(): string | null {
   return null;
 }
 
+function flushBackendLogQueue(): void {
+  if (backendLogFlushing || backendLogQueue.length === 0) return;
+  backendLogFlushing = true;
+  const payload = backendLogQueue.join('');
+  backendLogQueue = [];
+  try {
+    const logPath = path.join(app.getPath('userData'), 'backend.log');
+    const ensureDir = backendLogDirReady
+      ? Promise.resolve()
+      : fs.promises.mkdir(path.dirname(logPath), { recursive: true }).then(() => {
+          backendLogDirReady = true;
+        });
+    void ensureDir
+      .then(() => fs.promises.appendFile(logPath, payload, 'utf8'))
+      .catch(() => {
+        // Ignore log file write error
+      })
+      .finally(() => {
+        backendLogFlushing = false;
+        if (backendLogQueue.length > 0) flushBackendLogQueue();
+      });
+  } catch {
+    backendLogFlushing = false;
+  }
+}
+
 function appendBackendLog(source: string, chunk: Buffer | string): void {
   const text = String(chunk || '').replace(/\r/g, '');
   for (const line of text.split('\n')) {
@@ -168,13 +214,11 @@ function appendBackendLog(source: string, chunk: Buffer | string): void {
     backendLogBuffer.push(entry);
     if (backendLogBuffer.length > 80) backendLogBuffer.shift();
   }
-  try {
-    const logPath = path.join(app.getPath('userData'), 'backend.log');
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    fs.appendFileSync(logPath, text.endsWith('\n') ? text : `${text}\n`, 'utf8');
-  } catch {
-    // Ignore log file write error
+  backendLogQueue.push(text.endsWith('\n') ? text : `${text}\n`);
+  if (backendLogQueue.length > 200) {
+    backendLogQueue.splice(0, backendLogQueue.length - 200);
   }
+  flushBackendLogQueue();
 }
 
 function resolvePreloadPath(): string {
@@ -550,6 +594,7 @@ async function refreshTrayMenu(force = false): Promise<void> {
       (status.activeDownloads ?? 0) +
       (status.activeTorrents ?? 0) +
       (status.seedingTorrents ?? 0);
+    lastTrayWasActive = activeCount > 0 || (status.activeConversions ?? 0) > 0;
     buildTrayMenu({
       activeCount,
       downBps: status.totalDownloadBps ?? 0,
@@ -559,8 +604,26 @@ async function refreshTrayMenu(force = false): Promise<void> {
       proxyEnabled: Boolean(status.proxy?.enabled && status.proxy?.host),
     });
   } catch {
+    lastTrayWasActive = false;
     if (force) buildTrayMenu();
   }
+}
+
+function scheduleNextTrayRefresh(): void {
+  if (trayRefreshTimer) {
+    clearTimeout(trayRefreshTimer);
+    trayRefreshTimer = null;
+  }
+  if (!tray || isQuitting) return;
+  const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized());
+  // Poll promptly when transfers are running; back off when completely idle to save CPU
+  const delayMs = lastTrayWasActive ? 3000 : visible ? 8000 : 12000;
+  trayRefreshTimer = setTimeout(() => {
+    trayRefreshTimer = null;
+    void refreshTrayMenu().finally(() => {
+      scheduleNextTrayRefresh();
+    });
+  }, delayMs);
 }
 
 function createTray(iconPath: string): void {
@@ -568,10 +631,7 @@ function createTray(iconPath: string): void {
   tray = new Tray(image);
   buildTrayMenu();
   tray.on('double-click', () => showMainWindow());
-  if (trayRefreshTimer) clearInterval(trayRefreshTimer);
-  trayRefreshTimer = setInterval(() => {
-    void refreshTrayMenu();
-  }, 3000);
+  scheduleNextTrayRefresh();
 }
 
 function showMainWindow(): void {
@@ -1091,27 +1151,38 @@ async function createMainWindow(initialBootError?: string | null): Promise<void>
     },
   });
 
-  const emitDisplayMetrics = () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('display:metrics-changed', getCurrentDisplayMetrics());
-    }
+  const emitDisplayMetrics = (force = false) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const metrics = getCurrentDisplayMetrics();
+    const key = `${metrics.scaleFactor}|${metrics.workAreaWidth}x${metrics.workAreaHeight}|${metrics.boundsWidth}x${metrics.boundsHeight}`;
+    if (!force && key === lastEmittedMetricsKey) return;
+    lastEmittedMetricsKey = key;
+    mainWindow.webContents.send('display:metrics-changed', metrics);
+  };
+
+  const scheduleEmitDisplayMetrics = () => {
+    if (metricsEmitTimer) return;
+    metricsEmitTimer = setTimeout(() => {
+      metricsEmitTimer = null;
+      emitDisplayMetrics();
+    }, 100);
   };
 
   mainWindow.on('maximize', () => {
     mainWindow?.webContents.send('window:state', { maximized: true });
-    emitDisplayMetrics();
+    emitDisplayMetrics(true);
   });
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window:state', { maximized: false });
-    emitDisplayMetrics();
+    emitDisplayMetrics(true);
   });
   mainWindow.on('resize', () => {
-    saveWindowBounds();
-    emitDisplayMetrics();
+    scheduleSaveWindowBounds();
+    scheduleEmitDisplayMetrics();
   });
   mainWindow.on('move', () => {
-    saveWindowBounds();
-    emitDisplayMetrics();
+    scheduleSaveWindowBounds();
+    scheduleEmitDisplayMetrics();
   });
 
   const applyCrispZoomAndShow = () => {
@@ -1162,6 +1233,14 @@ async function createMainWindow(initialBootError?: string | null): Promise<void>
     if (showFallbackTimer) {
       clearTimeout(showFallbackTimer);
       showFallbackTimer = null;
+    }
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    }
+    if (metricsEmitTimer) {
+      clearTimeout(metricsEmitTimer);
+      metricsEmitTimer = null;
     }
     screen.removeListener('display-added', enforceDisplayWorkAreaFit);
     screen.removeListener('display-metrics-changed', enforceDisplayWorkAreaFit);
@@ -1234,8 +1313,16 @@ if (!gotLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     if (trayRefreshTimer) {
-      clearInterval(trayRefreshTimer);
+      clearTimeout(trayRefreshTimer);
       trayRefreshTimer = null;
+    }
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    }
+    if (metricsEmitTimer) {
+      clearTimeout(metricsEmitTimer);
+      metricsEmitTimer = null;
     }
     saveWindowBounds();
     serverProcess?.kill();

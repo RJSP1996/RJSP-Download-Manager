@@ -200,6 +200,9 @@ class VektorDatabase {
       }
     }
     db.exec('PRAGMA synchronous = NORMAL;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA temp_store = MEMORY;');
+    db.exec('PRAGMA cache_size = -8000;'); // Bounded 8 MB page cache for fast reads with low RAM footprint
     db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
     this.repairOversizedIntegers();
@@ -665,12 +668,17 @@ class VektorDatabase {
   }
 
   listDownloads(): DownloadItem[] {
-    const rows = this.db.prepare('SELECT * FROM downloads ORDER BY queue_position ASC, created_at DESC').all() as Array<Record<string, unknown>>;
-    const segRows = this.db.prepare('SELECT * FROM download_segments ORDER BY download_id, segment_index').all() as Array<Record<string, unknown>>;
+    const rows = this.prepareCached('SELECT * FROM downloads ORDER BY queue_position ASC, created_at DESC').all() as Array<Record<string, unknown>>;
+    if (rows.length === 0) return [];
+    const segRows = this.prepareCached('SELECT * FROM download_segments ORDER BY download_id, segment_index').all() as Array<Record<string, unknown>>;
     const segMap = new Map<string, DownloadSegment[]>();
     for (const s of segRows) {
       const dlId = String(s.download_id);
-      const list = segMap.get(dlId) ?? [];
+      let list = segMap.get(dlId);
+      if (!list) {
+        list = [];
+        segMap.set(dlId, list);
+      }
       list.push({
         id: Number(s.id),
         downloadId: dlId,
@@ -680,7 +688,6 @@ class VektorDatabase {
         downloadedBytes: Number(s.downloaded_bytes),
         status: String(s.status) as DownloadSegment['status'],
       });
-      segMap.set(dlId, list);
     }
     return rows.map((r) => {
       const item = this.mapDownload(r);
@@ -689,8 +696,68 @@ class VektorDatabase {
     });
   }
 
+  listDownloadQueueMeta(): Array<{
+    id: string;
+    status: DownloadStatus;
+    scheduledAt: number | null;
+    priority: number;
+    queuePosition: number;
+  }> {
+    const rows = this.prepareCached(
+      'SELECT id, status, scheduled_at, priority, queue_position FROM downloads WHERE status IN (\'scheduled\', \'queued\') ORDER BY priority ASC, queue_position ASC',
+    ).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      status: String(r.status) as DownloadStatus,
+      scheduledAt: r.scheduled_at === null ? null : Number(r.scheduled_at),
+      priority: Number(r.priority),
+      queuePosition: Number(r.queue_position),
+    }));
+  }
+
+  getTotalTorrentUploadedBytes(): number {
+    const row = this.prepareCached('SELECT COALESCE(SUM(uploaded_bytes), 0) as total FROM torrents').get() as { total?: number } | undefined;
+    return sanitizeDbNonNegInt(row?.total ?? 0);
+  }
+
+  getExtensionStatusCounts(): {
+    activeDownloads: number;
+    activeTorrents: number;
+    seedingTorrents: number;
+    activeConversions: number;
+    enabledRules: number;
+    enabledRssFeeds: number;
+  } {
+    const dl = this.prepareCached(
+      "SELECT COUNT(*) as c FROM downloads WHERE status IN ('downloading', 'connecting', 'verifying')",
+    ).get() as { c?: number } | undefined;
+    const torActive = this.prepareCached(
+      "SELECT COUNT(*) as c FROM torrents WHERE status IN ('downloading', 'metadata', 'checking')",
+    ).get() as { c?: number } | undefined;
+    const torSeed = this.prepareCached(
+      "SELECT COUNT(*) as c FROM torrents WHERE status = 'seeding'",
+    ).get() as { c?: number } | undefined;
+    const conv = this.prepareCached(
+      "SELECT COUNT(*) as c FROM conversion_jobs WHERE status IN ('converting', 'queued')",
+    ).get() as { c?: number } | undefined;
+    const rules = this.prepareCached(
+      'SELECT COUNT(*) as c FROM auto_rules WHERE enabled = 1',
+    ).get() as { c?: number } | undefined;
+    const feeds = this.prepareCached(
+      'SELECT COUNT(*) as c FROM rss_feeds WHERE enabled = 1',
+    ).get() as { c?: number } | undefined;
+    return {
+      activeDownloads: Number(dl?.c ?? 0),
+      activeTorrents: Number(torActive?.c ?? 0),
+      seedingTorrents: Number(torSeed?.c ?? 0),
+      activeConversions: Number(conv?.c ?? 0),
+      enabledRules: Number(rules?.c ?? 0),
+      enabledRssFeeds: Number(feeds?.c ?? 0),
+    };
+  }
+
   getDownload(id: string): DownloadItem | null {
-    const row = this.db.prepare('SELECT * FROM downloads WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const row = this.prepareCached('SELECT * FROM downloads WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     if (!row) return null;
     const item = this.mapDownload(row);
     item.segments = this.getSegments(id);
@@ -698,7 +765,7 @@ class VektorDatabase {
   }
 
   findDownloadByUrl(url: string): DownloadItem | null {
-    const row = this.db.prepare('SELECT * FROM downloads WHERE url = ? ORDER BY created_at DESC LIMIT 1').get(url) as Record<string, unknown> | undefined;
+    const row = this.prepareCached('SELECT * FROM downloads WHERE url = ? ORDER BY created_at DESC LIMIT 1').get(url) as Record<string, unknown> | undefined;
     return row ? this.mapDownload(row) : null;
   }
 
@@ -796,7 +863,7 @@ class VektorDatabase {
     values.push(Date.now());
     values.push(id);
 
-    this.db.prepare(`UPDATE downloads SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    this.prepareCached(`UPDATE downloads SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   }
 
   reorderDownloadQueue(id: string, target: 'up' | 'down' | number): boolean {
@@ -839,12 +906,12 @@ class VektorDatabase {
   }
 
   deleteDownload(id: string): void {
-    this.db.prepare('DELETE FROM downloads WHERE id = ?').run(id);
+    this.prepareCached('DELETE FROM downloads WHERE id = ?').run(id);
   }
 
   // --- Segments ---
   getSegments(downloadId: string): DownloadSegment[] {
-    const rows = this.db.prepare('SELECT * FROM download_segments WHERE download_id = ? ORDER BY segment_index').all(downloadId) as Array<Record<string, unknown>>;
+    const rows = this.prepareCached('SELECT * FROM download_segments WHERE download_id = ? ORDER BY segment_index').all(downloadId) as Array<Record<string, unknown>>;
     return rows.map((s) => ({
       id: Number(s.id),
       downloadId: String(s.download_id),
@@ -1140,7 +1207,7 @@ class VektorDatabase {
     fields.push('updated_at = ?');
     values.push(Date.now());
     values.push(id);
-    this.db.prepare(`UPDATE torrents SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    this.prepareCached(`UPDATE torrents SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   }
 
   updateTorrentMetadata(
@@ -1205,13 +1272,13 @@ class VektorDatabase {
   }
 
   updateTorrentFilePriority(torrentId: string, fileIndex: number, priority: FilePriority): void {
-    this.db.prepare(`
+    this.prepareCached(`
       UPDATE torrent_files SET priority = ? WHERE torrent_id = ? AND file_index = ?
     `).run(priority, torrentId, fileIndex);
   }
 
   updateTorrentTracker(torrentId: string, url: string, patch: Partial<TorrentTracker>): void {
-    this.db.prepare(`
+    this.prepareCached(`
       UPDATE torrent_trackers
       SET status = COALESCE(?, status),
           peers = COALESCE(?, peers),
@@ -1233,19 +1300,19 @@ class VektorDatabase {
   }
 
   addTorrentTracker(torrentId: string, url: string): void {
-    this.db.prepare(`
+    this.prepareCached(`
       INSERT OR IGNORE INTO torrent_trackers (torrent_id, url, tier, status, peers, seeds, leechers, last_announce, message)
       VALUES (?, ?, 0, 'idle', 0, 0, 0, NULL, 'Added by user')
     `).run(torrentId, url.trim());
   }
 
   deleteTorrent(id: string): void {
-    this.db.prepare('DELETE FROM torrents WHERE id = ?').run(id);
+    this.prepareCached('DELETE FROM torrents WHERE id = ?').run(id);
   }
 
   // --- History ---
   listHistory(limit = 200): HistoryEntry[] {
-    const rows = this.db.prepare('SELECT * FROM history ORDER BY completed_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
+    const rows = this.prepareCached('SELECT * FROM history ORDER BY completed_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       itemId: String(r.item_id),
@@ -1262,7 +1329,7 @@ class VektorDatabase {
   }
 
   addHistory(entry: HistoryEntry): void {
-    this.db.prepare(`
+    this.prepareCached(`
       INSERT INTO history (id, item_id, engine, name, url_or_hash, category, size_bytes, status, destination, checksum, completed_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
@@ -1273,11 +1340,11 @@ class VektorDatabase {
   }
 
   deleteHistoryEntry(id: string): void {
-    this.db.prepare('DELETE FROM history WHERE id = ?').run(id);
+    this.prepareCached('DELETE FROM history WHERE id = ?').run(id);
   }
 
   clearHistory(): void {
-    this.db.prepare('DELETE FROM history').run();
+    this.prepareCached('DELETE FROM history').run();
   }
 
   // --- Schedules ---

@@ -19,24 +19,25 @@ export function MiniSpeedOverlay({
   onRestoreFull,
   onCloseOverlay,
 }: MiniSpeedOverlayProps) {
-  const activeDirect = snapshot.downloads.filter(
-    (d) => d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying',
-  );
-  const activeTorrents = snapshot.torrents.filter((t) => t.status === 'downloading');
-
   let totalBytes = 0;
   let downloadedBytes = 0;
-  for (const d of activeDirect) {
-    totalBytes += d.totalBytes;
-    downloadedBytes += d.downloadedBytes;
+  let activeCount = 0;
+  for (const d of snapshot.downloads) {
+    if (d.status === 'downloading' || d.status === 'connecting' || d.status === 'verifying') {
+      activeCount++;
+      totalBytes += d.totalBytes;
+      downloadedBytes += d.downloadedBytes;
+    }
   }
-  for (const t of activeTorrents) {
-    totalBytes += t.totalBytes;
-    downloadedBytes += t.downloadedBytes;
+  for (const t of snapshot.torrents) {
+    if (t.status === 'downloading') {
+      activeCount++;
+      totalBytes += t.totalBytes;
+      downloadedBytes += t.downloadedBytes;
+    }
   }
 
   const pct = totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 1000) / 10) : 0;
-  const activeCount = activeDirect.length + activeTorrents.length;
 
   return (
     <aside
@@ -110,9 +111,9 @@ export function MiniSpeedOverlay({
         </div>
         <div className="h-1.5 w-full rounded-full bg-[var(--bg-secondary)] overflow-hidden">
           <div
-            className="h-full rounded-full transition-all duration-200"
+            className="h-full w-full rounded-full origin-left transition-transform duration-200 will-change-transform"
             style={{
-              width: `${pct}%`,
+              transform: `scaleX(${Math.max(0, Math.min(1, pct / 100))})`,
               backgroundColor: activeCount > 0 ? 'var(--accent)' : 'var(--border)',
             }}
           />

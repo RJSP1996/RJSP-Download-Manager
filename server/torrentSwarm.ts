@@ -326,6 +326,9 @@ export class TorrentSwarmSession {
   private piecePriorities: Uint8Array = new Uint8Array(0);
   private pieceAvailability: Uint16Array = new Uint16Array(0);
   private ensuredDirs = new Set<string>();
+  private fileHandlePool = new Map<string, { handle: fs.promises.FileHandle; mode: 'r' | 'r+' }>();
+  private fileHandleOpening = new Map<string, Promise<fs.promises.FileHandle>>();
+  private readonly maxOpenFileHandles = 16;
   private pieceBuffers = new Map<
     number,
     { buf: Buffer; receivedBlocks: Set<number>; totalBlocks: number; lastActivity: number }
@@ -555,8 +558,70 @@ export class TorrentSwarmSession {
     this.activePeers.clear();
     this.pieceBuffers.clear();
     this.globalBlockRequested.clear();
+    this.closeAllFileHandles();
     this.currentDownBps = 0;
     this.currentUpBps = 0;
+  }
+
+  private closeAllFileHandles(): void {
+    for (const entry of this.fileHandlePool.values()) {
+      void entry.handle.close().catch(() => {});
+    }
+    this.fileHandlePool.clear();
+    this.fileHandleOpening.clear();
+  }
+
+  private async acquireFileHandle(diskPath: string, neededMode: 'r' | 'r+'): Promise<fs.promises.FileHandle> {
+    const existing = this.fileHandlePool.get(diskPath);
+    if (existing && (neededMode === 'r' || existing.mode === 'r+')) {
+      // Refresh LRU order
+      this.fileHandlePool.delete(diskPath);
+      this.fileHandlePool.set(diskPath, existing);
+      return existing.handle;
+    }
+    if (existing && neededMode === 'r+' && existing.mode === 'r') {
+      this.fileHandlePool.delete(diskPath);
+      await existing.handle.close().catch(() => {});
+    }
+    const inflight = this.fileHandleOpening.get(diskPath);
+    if (inflight) {
+      return inflight;
+    }
+    const promise = (async () => {
+      let openMode: 'r' | 'r+' = neededMode;
+      let handle: fs.promises.FileHandle;
+      if (neededMode === 'r+') {
+        try {
+          handle = await fs.promises.open(diskPath, 'r+');
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            handle = await fs.promises.open(diskPath, 'w+');
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        handle = await fs.promises.open(diskPath, 'r');
+        openMode = 'r';
+      }
+      if (this.stopped) {
+        await handle.close().catch(() => {});
+        throw new Error('Swarm stopped');
+      }
+      while (this.fileHandlePool.size >= this.maxOpenFileHandles) {
+        const oldestKey = this.fileHandlePool.keys().next().value as string | undefined;
+        if (!oldestKey) break;
+        const oldest = this.fileHandlePool.get(oldestKey);
+        this.fileHandlePool.delete(oldestKey);
+        if (oldest) void oldest.handle.close().catch(() => {});
+      }
+      this.fileHandlePool.set(diskPath, { handle, mode: openMode });
+      return handle;
+    })().finally(() => {
+      this.fileHandleOpening.delete(diskPath);
+    });
+    this.fileHandleOpening.set(diskPath, promise);
+    return promise;
   }
 
   setSequential(seq: boolean): void {
@@ -976,6 +1041,13 @@ export class TorrentSwarmSession {
       const msgId = frame[0];
       const payload = frame.subarray(1);
       this.handlePeerMessage(conn, msgId, payload);
+    }
+
+    // Release large underlying ArrayBuffer slabs once drained or mostly consumed
+    if (conn.rxBuffer.length === 0) {
+      conn.rxBuffer = Buffer.alloc(0);
+    } else if (conn.rxBuffer.buffer.byteLength > 65536 && conn.rxBuffer.byteLength * 4 < conn.rxBuffer.buffer.byteLength) {
+      conn.rxBuffer = Buffer.from(conn.rxBuffer);
     }
   }
 
@@ -1453,15 +1525,19 @@ export class TorrentSwarmSession {
     if (this.downLimitKbps > 0 && this.downBytesThisSecond >= this.downLimitKbps * 1024) return;
 
     const now = Date.now();
+    let activeWsCount = 0;
+    for (const w of this.webSeeds) {
+      if (w.activePiece !== null) activeWsCount++;
+    }
     for (const ws of this.webSeeds) {
       if (ws.activePiece !== null || now < ws.backoffUntil) continue;
-      const activeWsCount = this.webSeeds.filter((w) => w.activePiece !== null).length;
       if (activeWsCount >= 2) break;
 
       const pieceIdx = this.pickNextWebSeedPiece();
       if (pieceIdx === -1) break;
 
       ws.activePiece = pieceIdx;
+      activeWsCount++;
       this.webSeedPiecesInFlight.add(pieceIdx);
       void this.runWebSeedPiece(ws, pieceIdx).finally(() => {
         ws.activePiece = null;
@@ -1639,16 +1715,11 @@ export class TorrentSwarmSession {
 
       const dir = path.dirname(span.diskPath);
       if (!this.ensuredDirs.has(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+        await fs.promises.mkdir(dir, { recursive: true });
         this.ensuredDirs.add(dir);
       }
-      const exists = fs.existsSync(span.diskPath);
-      const fd = await fs.promises.open(span.diskPath, exists ? 'r+' : 'w+');
-      try {
-        await fd.write(buf, bufOffset, writeLen, fileOffset);
-      } finally {
-        await fd.close();
-      }
+      const fd = await this.acquireFileHandle(span.diskPath, 'r+');
+      await fd.write(buf, bufOffset, writeLen, fileOffset);
     }
   }
 
@@ -1669,7 +1740,6 @@ export class TorrentSwarmSession {
 
     for (const span of this.fileSpans) {
       if (span.offsetEnd <= pieceGlobalStart || span.offsetStart >= pieceGlobalEnd) continue;
-      if (!fs.existsSync(span.diskPath)) return;
       const overlapStart = Math.max(pieceGlobalStart, span.offsetStart);
       const overlapEnd = Math.min(pieceGlobalEnd, span.offsetEnd);
       const readLen = overlapEnd - overlapStart;
@@ -1677,11 +1747,11 @@ export class TorrentSwarmSession {
 
       const fileOffset = overlapStart - span.offsetStart;
       const bufOffset = overlapStart - pieceGlobalStart;
-      const fd = await fs.promises.open(span.diskPath, 'r');
       try {
+        const fd = await this.acquireFileHandle(span.diskPath, 'r');
         await fd.read(outBuf, bufOffset, readLen, fileOffset);
-      } finally {
-        await fd.close();
+      } catch {
+        return;
       }
     }
 
@@ -1847,6 +1917,11 @@ export class TorrentSwarmSession {
       }
     }
 
+    let activeWebSeeds = 0;
+    for (const w of this.webSeeds) {
+      if (w.activePiece !== null) activeWebSeeds++;
+    }
+
     this.callbacks.onProgress({
       downloadedBytes: this.downloadedBytes,
       uploadedBytes: this.uploadedBytes,
@@ -1854,7 +1929,7 @@ export class TorrentSwarmSession {
       upSpeedBps: Math.round(upBps),
       etaSeconds: eta,
       seeds: seedPeers,
-      peers: this.activePeers.size + this.webSeeds.filter((w) => w.activePiece !== null).length,
+      peers: this.activePeers.size + activeWebSeeds,
       availability,
       piecesHex: this.buildDisplayBitfieldHex(),
       status: nextStatus,

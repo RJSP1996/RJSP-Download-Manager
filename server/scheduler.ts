@@ -98,9 +98,9 @@ export class DownloadScheduler {
 
     this.direct.setEffectiveDownloadLimitKbps(effectiveDownKbps);
 
-    // 2. Launch due scheduled direct downloads (single DB fetch)
-    const downloads = db.listDownloads();
-    for (const dl of downloads) {
+    // 2. Launch due scheduled direct downloads using lightweight queue-metadata query (no segment joins)
+    const queueMeta = db.listDownloadQueueMeta();
+    for (const dl of queueMeta) {
       if (dl.status === 'scheduled' && dl.scheduledAt && dl.scheduledAt <= nowTs) {
         db.updateDownload(dl.id, { status: 'queued', scheduledAt: null });
         dl.status = 'queued';
@@ -114,10 +114,7 @@ export class DownloadScheduler {
       : settings.maxSimultaneousDownloads;
 
     if (this.direct.getActiveCount() < maxSim) {
-      const queued = downloads
-        .filter((d) => d.status === 'queued')
-        .sort((a, b) => a.priority - b.priority || a.queuePosition - b.queuePosition);
-
+      const queued = queueMeta.filter((d) => d.status === 'queued');
       const slots = Math.max(0, maxSim - this.direct.getActiveCount());
       for (const next of queued.slice(0, slots)) {
         void this.direct.startDownload(next.id);

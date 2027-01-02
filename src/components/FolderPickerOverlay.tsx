@@ -235,7 +235,10 @@ export function FolderPickerOverlay({
                   <button
                     key={root.path}
                     type="button"
-                    onClick={() => void loadDir(root.path)}
+                    onClick={() => {
+                      setPathDraft(root.path);
+                      void loadDir(root.path);
+                    }}
                     className={`vk-btn w-full text-left px-2.5 py-1.5 rounded-md flex items-center gap-2 transition-colors ${
                       active
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
@@ -273,7 +276,10 @@ export function FolderPickerOverlay({
                   <button
                     key={folder.path}
                     type="button"
-                    onClick={() => void loadDir(folder.path)}
+                    onClick={() => {
+                      setPathDraft(folder.path);
+                      void loadDir(folder.path);
+                    }}
                     className="vk-btn px-2.5 py-2 rounded-lg bg-[var(--bg-secondary)]/55 border border-[var(--border-subtle)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)] text-left flex items-center gap-2 transition-colors"
                   >
                     <Folder className="w-4 h-4 text-[var(--accent)] shrink-0" />
@@ -316,7 +322,7 @@ export function FolderPickerOverlay({
             </button>
             <button
               type="button"
-              disabled={!pathDraft.trim() && !data?.currentDir}
+              disabled={loading || (!pathDraft.trim() && !data?.currentDir)}
               onClick={() => onSelect((pathDraft.trim() || data?.currentDir || '').trim())}
               className="vk-btn h-8 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-contrast)] font-semibold flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50"
             >

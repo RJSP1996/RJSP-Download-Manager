@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -63,7 +64,7 @@ interface DownloadRowProps {
   onPreview?: (item: DownloadItem) => void;
 }
 
-export function DownloadRow({
+export const DownloadRow = memo(function DownloadRow({
   item,
   index,
   density,
@@ -189,9 +190,9 @@ export function DownloadRow({
         <div className="flex items-center gap-2">
           <div className="flex-1 h-2 rounded-full bg-[var(--bg-secondary)] border border-[var(--border-subtle)] overflow-hidden">
             <div
-              className="h-full rounded-full transition-all duration-200"
+              className="h-full w-full rounded-full origin-left transition-transform duration-200 will-change-transform"
               style={{
-                width: `${pct}%`,
+                transform: `scaleX(${Math.max(0, Math.min(1, pct / 100))})`,
                 backgroundColor:
                   item.status === 'completed'
                     ? 'var(--success)'
@@ -448,4 +449,4 @@ export function DownloadRow({
       </td>
     </tr>
   );
-}
+});
